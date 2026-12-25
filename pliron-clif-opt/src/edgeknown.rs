@@ -1005,12 +1005,20 @@ fn param_known(
     Some(a)
 }
 
+std::thread_local! {
+    /// Whether `PLIRON_SELKNOWN_VEC` applies to the target being compiled
+    /// (`pipeline::selknown_vec_target` sets it per call: not on x86-64
+    /// unless `PLIRON_SELKNOWN_VEC_X64=1`; callers outside the pipeline keep
+    /// the knob as is).
+    pub static SK_VEC_TGT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 /// `PLIRON_SELKNOWN_VEC=1`: `PLIRON_SELKNOWN_COND`'s fold, only for loop
 /// exit conditions of loops loopvec could take.
 pub(crate) fn selknown_vec() -> bool {
     static ON: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SELKNOWN_VEC", "1"));
-    *ON
+    *ON && SK_VEC_TGT.with(|c| c.get())
 }
 
 /// Exit conditions that `selects` may treat as decided facts under

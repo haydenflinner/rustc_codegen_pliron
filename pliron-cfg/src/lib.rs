@@ -31,7 +31,7 @@ pub struct PassConfig {
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
 /// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`,
-/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD`, `PLIRON_A64_PMULL_LANE`, `PLIRON_A64_UABDL`, `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT`, `PLIRON_A64_FLAGDUP`, `PLIRON_A64_NEGSHL`, `PLIRON_A64_TLSOUT` and `PLIRON_SHRINKWRAP_FRAME` (aarch64; its unset value is mode `2`), `PLIRON_X64_SSE2SHUF` (x86-64 without SSSE3), and the vendored
+/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD`, `PLIRON_A64_PMULL_LANE`, `PLIRON_A64_UABDL`, `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT`, `PLIRON_A64_FLAGDUP`, `PLIRON_A64_NEGSHL` and `PLIRON_A64_TLSOUT` (aarch64), `PLIRON_X64_SSE2SHUF` (x86-64 without SSSE3), and the vendored
 /// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`,
 /// `PLIRON_WTREE_EFFECT`, `PLIRON_WDCE`, `PLIRON_WIVREBASE`
 /// (and `PLIRON_WBRIF`, whose unset value is the `lean` mode), and
@@ -148,7 +148,10 @@ pub const DEFAULT_ON: &[&str] = &[
     // `BrotliCreateHqZopfliBackwardReferences` goes to another value and
     // `max_backward + gap` is reloaded per `ComputeDistanceShortcut`; an
     // unrelated `stack_addr` remat change gives the same reload). Off
-    // switches: `=0` each.
+    // switches: `=0` each. `SELKNOWN_VEC` is not used on x86-64 (the
+    // pipeline asks `PLIRON_SELKNOWN_VEC_X64=1` there): appbench-ext lz4
+    // +8.4%, regex_search +1.0% exact instructions, nothing better
+    // (`docs/history/2026-12-25-x64-num-bigint.md` §13).
     "PLIRON_SELKNOWN_VEC",
     "PLIRON_VEC_NARROWLD",
     "PLIRON_VEC_ILV",

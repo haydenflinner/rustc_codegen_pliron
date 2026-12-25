@@ -5082,20 +5082,6 @@ fn s_guardsink(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
-fn s_loadsink(p: &mut Pipe, an: &mut Analysis) -> usize {
-    if an.shape_bits(&p.clctx.func) & shape::LOAD == 0 {
-        return 0;
-    }
-    let k = crate::guardsink::run_loads(&mut p.clctx.func);
-    if k > 0 {
-        an.invalidate(&p.clctx.func);
-        if p.dump {
-            p.dump("loadsink");
-        }
-    }
-    k
-}
-
 fn s_coldstore(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = crate::guardsink::cold_stores(&mut p.clctx.func);
     if k > 0 {
@@ -5135,7 +5121,17 @@ fn s_esplit(p: &mut Pipe, an: &mut Analysis) -> usize {
 // Selects whose condition a dominating branch or the loop's edges
 // decided — `edgeknown::selects`, straight after if-conversion made
 // them, so the induction-variable passes see the loop without them.
+/// `PLIRON_SELKNOWN_VEC` is not used on x86-64 unless
+/// `PLIRON_SELKNOWN_VEC_X64=1`: it was measured on aarch64 (image), and on
+/// x86-64 it costs appbench-ext lz4_roundtrip +8.4% and regex_search +1.0%
+/// exact instructions with no workload better
+/// (`docs/history/2026-12-25-x64-num-bigint.md` §13).
+fn selknown_vec_target(p: &Pipe) -> bool {
+    !p.target.is_x64() || pliron_cfg::env_is("PLIRON_SELKNOWN_VEC_X64", "1")
+}
+
 fn s_selknown(p: &mut Pipe, an: &mut Analysis) -> usize {
+    crate::edgeknown::SK_VEC_TGT.with(|c| c.set(selknown_vec_target(p)));
     // `PLIRON_SELKNOWN_VEC`: the loops whose exit selects fold here (read
     // before they fold).
     let hdrs = if crate::edgeknown::selknown_vec() {
@@ -6123,6 +6119,14 @@ fn s_slotmerge(p: &mut Pipe, _an: &mut Analysis) -> usize {
 // `call %Mem{cpy,move,set}(dst, src, iconst n)` for small n becomes inline
 // unaligned load/store chunks — rustc's element-wise copy intrinsics reach
 // CLIF with a runtime len that only folds to `iconst` here.
+/// `mintrip2`: only where `PLIRON_SELKNOWN_VEC` applies (`selknown_vec_target`).
+fn s_mintrip2(p: &mut Pipe, an: &mut Analysis) -> usize {
+    if !selknown_vec_target(p) {
+        return 0;
+    }
+    s_mintrip(p, an)
+}
+
 fn s_mintrip(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = crate::mintrip::run(&mut p.clctx.func, an);
     if k > 0 {
@@ -6849,7 +6853,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // `PLIRON_SELKNOWN_VEC` (opt-in): the exits `selknown` just made
         // affine (`zip(..).take(n)`'s two counters) get `mintrip`'s counted
         // pre-loop, which loopvec can take.
-        step("mintrip2", "mintrip", Gate::OptIn("PLIRON_SELKNOWN_VEC"), s_mintrip).needs(shape::LOOPS),
+        step("mintrip2", "mintrip", Gate::OptIn("PLIRON_SELKNOWN_VEC"), s_mintrip2).needs(shape::LOOPS),
         step("memcmpk", "memcmpk", Gate::Env("PLIRON_MEMCMPK"), s_memcmpk).needs(shape::CALL),
         cstep("loopversion", "loopversion", Gate::OptIn("PLIRON_LOOPVERSION"), s_loopversion)
             .needs(shape::LOOPS | shape::CONDBR | shape::MEM),
@@ -7580,10 +7584,6 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // made the zero-trip guard: sink them past the guard's `brif` into
         // the loop side (`PLIRON_GUARDSINK=1`).
         step("guardsink", "guardsink", Gate::OptIn("PLIRON_GUARDSINK"), s_guardsink).needs(shape::CONDBR),
-        // A `notrap` load that only one successor's region reads moves
-        // to that successor (`PLIRON_LOADSINK=1`): guardsink's walk for
-        // loads alone.
-        step("loadsink", "loadsink", Gate::OptIn("PLIRON_LOADSINK"), s_loadsink).needs(shape::CONDBR),
         // `acc + a + b + c` chains rooted at a block param keep only
         // one add on the loop-carried edge; runs late so it sees the
         // final chain shapes.
