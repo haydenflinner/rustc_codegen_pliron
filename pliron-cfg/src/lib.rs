@@ -3038,6 +3038,7 @@ fn unrecorded(k: &str) -> bool {
             | "PLIRON_STEPCACHE_MB"
             | "PLIRON_PIPECACHE"
             | "PLIRON_PIPECACHE_SLRANK"
+            | "PLIRON_PIPECACHE_LABRANK"
             | "PLIRON_CACHE_KEYDBG"
             | "PLIRON_CACHE_DBGFN"
             | "PLIRON_CACHE_DIR"

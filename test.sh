@@ -1747,6 +1747,25 @@ t_cgucache() {
   ha=$(grep -c "stepcache .*pipe-hit" $d/sla1.log); hr=$(grep -c "stepcache .*pipe-hit" $d/slr1.log)
   echo "cgucache-slrank: pipe hits after the edit: absolute $ha, by rank $hr"
   [ "$hr" -gt "$ha" ] || { echo "cgucache-slrank: keys by rank replayed no more than absolute keys ($hr vs $ha)" >&2; return 1; }
+  # Leg `labrank`: the same at -Cdebuginfo=2, where functions carry value
+  # labels and variable slot keys (PLIRON_PIPECACHE_LABRANK=1: by rank;
+  # =0: such functions skip the whole-pipeline cache). The warm build after
+  # the edit must equal a cold one and replay more functions than =0.
+  CCG_G="-C debuginfo=2"
+  cp tests/cgucache/main.rs $d/m.rs
+  ccg lboff0 lbocache PLIRON_CGUCACHE=0 PLIRON_STEPCACHE=0 || return 1
+  ccg lbn0 lbncache PLIRON_CGUCACHE=0 PLIRON_PIPECACHE_LABRANK=0 || return 1
+  ccg lbr0 lbrcache PLIRON_CGUCACHE=0 PLIRON_PIPECACHE_LABRANK=1 || return 1
+  for n in lbn0 lbr0; do [ "$(ccg_objs lboff0)" = "$(ccg_objs $n)" ] || { echo "cgucache-labrank: the cold $n objects differ from the uncached build" >&2; return 1; }; done
+  perl -0pi -e 's|// EDIT_WRITE|// EDIT_WRITE\n        let x = std::hint::black_box(x);|' $d/m.rs
+  ccg lboff lbocache PLIRON_CGUCACHE=0 PLIRON_STEPCACHE=0 || return 1
+  ccg lbn1 lbncache PLIRON_CGUCACHE=0 PLIRON_PIPECACHE_LABRANK=0 PLIRON_TRACE=pliron::stepcache || return 1
+  ccg lbr1 lbrcache PLIRON_CGUCACHE=0 PLIRON_PIPECACHE_LABRANK=1 PLIRON_TRACE=pliron::stepcache || return 1
+  [ "$(ccg_objs lboff0)" != "$(ccg_objs lboff)" ] || { echo "cgucache-labrank: the edit changed no object" >&2; return 1; }
+  for n in lbn1 lbr1; do [ "$(ccg_objs lboff)" = "$(ccg_objs $n)" ] || { echo "cgucache-labrank: the $n objects differ from the uncached build" >&2; return 1; }; done
+  ha=$(grep -c "stepcache .*pipe-hit" $d/lbn1.log); hr=$(grep -c "stepcache .*pipe-hit" $d/lbr1.log)
+  echo "cgucache-labrank: pipe hits after the edit: labelled skipped $ha, by rank $hr"
+  [ "$hr" -gt "$ha" ] || { echo "cgucache-labrank: label ranks replayed no more than skipping ($hr vs $ha)" >&2; return 1; }
 }
 
 t_incrxfacts() {

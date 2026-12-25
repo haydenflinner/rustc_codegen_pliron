@@ -293,6 +293,133 @@ fn sl_decode(srclocs: &mut cranelift_codegen::entity::SecondaryMap<cranelift_cod
     Some(())
 }
 
+/// `PLIRON_PIPECACHE_LABRANK=1`: the pipe key reads a `-Cdebuginfo=2`
+/// function's value labels and variable slot keys by rank (`LabRank`).
+fn labrank_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| config().is("PLIRON_PIPECACHE_LABRANK", "1"));
+    *ON
+}
+
+/// A `-Cdebuginfo=2` function's CGU-numbered debug ids, sorted and
+/// distinct: value labels (`pliron_ir_opt::dbg::Piece` ids, in
+/// `values_labels` and `dbg_slots`) and variable slot keys (decl group +
+/// 1, in `sized_stack_slots` and `dbg_slots`). An edit renumbers them in
+/// every later function of its CGU, as it does srclocs (`sl_table`). As
+/// with srclocs no step computes with them: they are copied, looked up and
+/// compared (`clif-check slrank` checks it with a relabelling).
+pub(crate) struct LabRank {
+    lab: Vec<u32>,
+    key: Vec<u64>,
+}
+
+/// How a function's debug ids enter the pipe key.
+enum LabTable {
+    /// None: the key is as it always was.
+    Absolute,
+    /// By rank.
+    Rank(std::sync::Arc<LabRank>),
+    /// Not expressible (an alias label, a label with a source location, or
+    /// value labels with `PLIRON_PIPECACHE_LABRANK` off): no pipe tier.
+    Skip,
+}
+
+fn lab_table(f: &Function, ds: &crate::dbglabel::DbgSlots) -> LabTable {
+    lab_table_with(f, ds, labrank_on())
+}
+
+fn lab_table_with(f: &Function, ds: &crate::dbglabel::DbgSlots, on: bool) -> LabTable {
+    use cranelift_codegen::ir::ValueLabelAssignments;
+    let labelled = f.dfg.values_labels.is_some();
+    if !on {
+        return if labelled { LabTable::Skip } else { LabTable::Absolute };
+    }
+    let mut key: Vec<u64> = f.sized_stack_slots.values().filter_map(|d| d.key.map(|k| k.bits())).collect();
+    if !labelled && key.is_empty() && ds.is_empty() {
+        return LabTable::Absolute;
+    }
+    let mut lab: Vec<u32> = Vec::new();
+    for a in f.dfg.values_labels.iter().flat_map(|vl| vl.values()) {
+        match a {
+            ValueLabelAssignments::Starts(st) => {
+                for x in st {
+                    if !x.from.is_default() {
+                        return LabTable::Skip;
+                    }
+                    lab.push(x.label.as_u32());
+                }
+            }
+            ValueLabelAssignments::Alias { .. } => return LabTable::Skip,
+        }
+    }
+    for (&(k, _, _), ls) in ds {
+        key.push(k);
+        lab.extend_from_slice(ls);
+    }
+    lab.sort_unstable();
+    lab.dedup();
+    key.sort_unstable();
+    key.dedup();
+    LabTable::Rank(std::sync::Arc::new(LabRank { lab, key }))
+}
+
+impl LabRank {
+    fn lab(&self, l: u32, enc: bool) -> Option<u32> {
+        if enc {
+            self.lab.binary_search(&l).ok().map(|i| i as u32)
+        } else {
+            self.lab.get(l as usize).copied()
+        }
+    }
+
+    /// Ranks are kept off 0 (`StackSlotKey` 0 is not a key lowering makes).
+    fn key(&self, k: u64, enc: bool) -> Option<u64> {
+        if enc {
+            self.key.binary_search(&k).ok().map(|i| i as u64 + 1)
+        } else {
+            self.key.get((k as usize).checked_sub(1)?).copied()
+        }
+    }
+
+    /// Map `st`'s labels and slot keys to ranks (`enc`) or back. `None`
+    /// when one is not in the table (or is an alias label); `st` is then
+    /// partly mapped.
+    fn map(&self, st: &mut FunctionStencil, enc: bool) -> Option<()> {
+        use cranelift_codegen::ir::{ValueLabel, ValueLabelAssignments};
+        if let Some(vl) = st.dfg.values_labels.as_mut() {
+            for a in vl.values_mut() {
+                match a {
+                    ValueLabelAssignments::Starts(s) => {
+                        for x in s.iter_mut() {
+                            if !x.from.is_default() {
+                                return None;
+                            }
+                            x.label = ValueLabel::from_u32(self.lab(x.label.as_u32(), enc)?);
+                        }
+                    }
+                    ValueLabelAssignments::Alias { .. } => return None,
+                }
+            }
+        }
+        for d in st.sized_stack_slots.values_mut() {
+            if let Some(k) = d.key {
+                d.key = Some(cranelift_codegen::ir::StackSlotKey::new(self.key(k.bits(), enc)?));
+            }
+        }
+        Some(())
+    }
+
+    /// `ds` by rank (for the key).
+    fn slots(&self, ds: &crate::dbglabel::DbgSlots) -> Option<crate::dbglabel::DbgSlots> {
+        let mut out = crate::dbglabel::DbgSlots::default();
+        for (&(k, off, sz), ls) in ds {
+            let ls: Option<Vec<u32>> = ls.iter().map(|&l| self.lab(l, true)).collect();
+            out.insert((self.key(k, true)?, off, sz), ls?);
+        }
+        Some(out)
+    }
+}
+
 /// In-process whole-pipeline tier (`PLIRON_MEMCACHE`, default off; `=1` on):
 /// identical functions recur across CGUs in one compile — xcgu copies
 /// and rustc's own shared-generic duplicates — and each otherwise
@@ -379,6 +506,8 @@ pub struct Claim {
     filled: bool,
     /// The input's srcloc table when the key is by rank (`sl_table`).
     sl: Option<std::sync::Arc<Vec<u32>>>,
+    /// The input's debug id table when the key is by rank (`lab_table`).
+    lr: Option<std::sync::Arc<LabRank>>,
 }
 
 impl Claim {
@@ -390,6 +519,7 @@ impl Claim {
             pend: None,
             filled: false,
             sl: None,
+            lr: None,
         }
     }
 
@@ -399,6 +529,7 @@ impl Claim {
             pend: Some(pend),
             filled: false,
             sl: None,
+            lr: None,
         }
     }
 }
@@ -1016,7 +1147,16 @@ fn hash_mutable_facts(
 /// Everything a step can observe besides the function: the FnLower
 /// fact maps plus target/config fields. Hashed once per function.
 fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
-    if let Some(h) = an.fnh {
+    fn_inputs_with(p, an, None)
+}
+
+/// [`fn_inputs`] with `dbg_slots` in place of `p.dbg_slots` (by rank,
+/// `LabRank::slots`). Not memoized then: `an.fnh` is the step tier's, on
+/// absolute ids.
+fn fn_inputs_with(p: &Pipe, an: &mut Analysis, dbg_slots: Option<&crate::dbglabel::DbgSlots>) -> [u8; 32] {
+    if dbg_slots.is_none()
+        && let Some(h) = an.fnh
+    {
         return h;
     }
     let reps = region_reps(p);
@@ -1092,7 +1232,7 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     // builds sharing a disk cache must not collide.
     seq_hash(
         &mut h,
-        p.dbg_slots.iter().map(|(&k, v)| (k, v.as_slice())),
+        dbg_slots.unwrap_or(p.dbg_slots).iter().map(|(&k, v)| (k, v.as_slice())),
     );
     // Steps invoke `p.isa` directly (`egraph_pass`, `eliminate_unreachable_code`,
     // `memcmpk` endianness): pin both ISA-independent and ISA-dependent flags.
@@ -1118,7 +1258,9 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     // keying them here *by index* made every key in the module move when
     // an unrelated edit shifted data-object numbering.)
     let r = h.finish32();
-    an.fnh = Some(r);
+    if dbg_slots.is_none() {
+        an.fnh = Some(r);
+    }
     r
 }
 
@@ -1389,24 +1531,49 @@ fn apply_func(
 /// list (`PLIRON_PIPELINE`) — everything else is captured by variants.
 /// Also addresses the function's step file.
 // r[impl par.cache.key]
-fn pipe_key(p: &mut Pipe, an: &mut Analysis, sl: Option<&[u32]>) -> [u8; 32] {
+fn pipe_key(p: &mut Pipe, an: &mut Analysis, rk: Rk<'_>) -> [u8; 32] {
     let mut h = Sha::new();
     env!("PLIRON_BUILD_ID").hash(&mut h);
     let t0 = crate::pipeline::hk_t0();
-    let fnh = fn_inputs(p, an);
+    let fnh = match rk.lr.and_then(|r| r.slots(p.dbg_slots)) {
+        Some(ds) => {
+            "labrank".hash(&mut h);
+            fn_inputs_with(p, an, Some(&ds))
+        }
+        None => fn_inputs(p, an),
+    };
     crate::pipeline::hk_add(&crate::pipeline::HK_FNH, t0);
     let t1 = crate::pipeline::hk_t0();
-    let cur = match sl.and_then(|t| sl_encode(&p.clctx.func.stencil.srclocs, t)) {
-        // The state hash with srclocs by rank. Not `an.clif_hash`: the
-        // step chain (`PLIRON_STEPENTRIES`) stays on absolute ids.
-        Some(mut ranked) => {
-            std::mem::swap(&mut p.clctx.func.stencil.srclocs, &mut ranked);
-            let c = state_hash(p);
-            std::mem::swap(&mut p.clctx.func.stencil.srclocs, &mut ranked);
-            "slrank".hash(&mut h);
-            c
+    let mut sl_ranked = rk.sl.and_then(|t| sl_encode(&p.clctx.func.stencil.srclocs, t));
+    let cur = if sl_ranked.is_some() || rk.lr.is_some() {
+        // The state hash with srclocs and debug ids by rank. Not
+        // `an.clif_hash`: the step chain (`PLIRON_STEPENTRIES`) stays on
+        // absolute ids.
+        let st = &mut p.clctx.func.stencil;
+        let saved = rk.lr.map(|_| {
+            (st.dfg.values_labels.clone(), st.sized_stack_slots.values().map(|d| d.key).collect::<Vec<_>>())
+        });
+        let lab_ok = rk.lr.is_none_or(|r| r.map(st, true).is_some());
+        if let Some(r) = sl_ranked.as_mut() {
+            std::mem::swap(&mut st.srclocs, r);
         }
-        None => cur_hash(p, an),
+        let c = state_hash(p);
+        let st = &mut p.clctx.func.stencil;
+        if let Some(r) = sl_ranked.as_mut() {
+            std::mem::swap(&mut st.srclocs, r);
+            "slrank".hash(&mut h);
+        }
+        if let Some((vl, keys)) = saved {
+            st.dfg.values_labels = vl;
+            for (d, k) in st.sized_stack_slots.values_mut().zip(keys) {
+                d.key = k;
+            }
+        }
+        // A table built from this very function maps all of it; if not,
+        // the absolute hash under its own tag still names this function.
+        if lab_ok { c } else { "rankfail".hash(&mut h); cur_hash(p, an) }
+    } else {
+        cur_hash(p, an)
     };
     crate::pipeline::hk_add(&crate::pipeline::HK_CUR, t1);
     fnh.hash(&mut h);
@@ -1425,6 +1592,13 @@ fn pipe_key(p: &mut Pipe, an: &mut Analysis, sl: Option<&[u32]>) -> [u8; 32] {
         );
     }
     key
+}
+
+/// The rank tables a pipe key and its entry are written with.
+#[derive(Clone, Copy)]
+struct Rk<'a> {
+    sl: Option<&'a [u32]>,
+    lr: Option<&'a LabRank>,
 }
 
 pub enum PipeLookup {
@@ -1458,7 +1632,7 @@ fn pipe_apply(
     p: &mut Pipe,
     variants: &[PipeVariant],
     ran: &[&str],
-    sl: Option<&[u32]>,
+    rk: Rk<'_>,
 ) -> bool {
     let Some(v) = variants
         .iter()
@@ -1495,10 +1669,16 @@ fn pipe_apply(
     };
     dbgfn_hash("decoded", p.fname, &v.func);
     let mut func = v.func.clone();
-    if let Some(t) = sl
+    if let Some(t) = rk.sl
         && sl_decode(&mut func.0.srclocs, t).is_none()
     {
         log("pipe-apply-fail-srcloc");
+        return false;
+    }
+    if let Some(r) = rk.lr
+        && r.map(&mut func.0, false).is_none()
+    {
+        log("pipe-apply-fail-labels");
         return false;
     }
     if !apply_named(p, func, &v.derived, &v.names) {
@@ -1526,17 +1706,27 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
     if !enabled() && !mem_on() {
         return PipeLookup::Off;
     }
+    let lr = match lab_table(&p.clctx.func, p.dbg_slots) {
+        LabTable::Absolute => None,
+        LabTable::Rank(r) => Some(r),
+        LabTable::Skip => {
+            log("pipe-skip-labels");
+            return PipeLookup::Off;
+        }
+    };
     let sl = sl_table(&p.clctx.func);
-    match lookup_inner(p, an, sl.as_deref().map(Vec::as_slice)) {
+    let rk = Rk { sl: sl.as_deref().map(Vec::as_slice), lr: lr.as_deref() };
+    match lookup_inner(p, an, rk) {
         PipeLookup::Miss(mut c) => {
             c.sl = sl;
+            c.lr = lr;
             PipeLookup::Miss(c)
         }
         r => r,
     }
 }
 
-fn lookup_inner(p: &mut Pipe, an: &mut Analysis, sl: Option<&[u32]>) -> PipeLookup {
+fn lookup_inner(p: &mut Pipe, an: &mut Analysis, rk: Rk<'_>) -> PipeLookup {
     struct G(Option<std::time::Instant>, &'static std::sync::atomic::AtomicU64);
     impl Drop for G {
         fn drop(&mut self) {
@@ -1552,7 +1742,7 @@ fn lookup_inner(p: &mut Pipe, an: &mut Analysis, sl: Option<&[u32]>) -> PipeLook
         crate::config::env_is("PLIRON_MCPROF", "1").then(std::time::Instant::now),
         &crate::pipeline::MC_LOOKUP_T,
     );
-    let k = pipe_key(p, an, sl);
+    let k = pipe_key(p, an, rk);
     an.pk = Some(k);
     if crate::env_get("PLIRON_CACHE_DBGFN").is_some() {
         CUR_KEY.with(|c| {
@@ -1593,7 +1783,7 @@ fn lookup_inner(p: &mut Pipe, an: &mut Analysis, sl: Option<&[u32]>) -> PipeLook
         match got {
             Got::Ready(v) => {
                 let ta = crate::pipeline::hk_t0();
-                let ok = pipe_apply(p, &v, &ran, sl);
+                let ok = pipe_apply(p, &v, &ran, rk);
                 crate::pipeline::hk_add(&crate::pipeline::HK_APPLY, ta);
                 if ok {
                     log("mem-pipe-hit");
@@ -1621,7 +1811,7 @@ fn lookup_inner(p: &mut Pipe, an: &mut Analysis, sl: Option<&[u32]>) -> PipeLook
                 };
                 match done {
                     Some(v) => {
-                        if pipe_apply(p, &v, &ran, sl) {
+                        if pipe_apply(p, &v, &ran, rk) {
                             log("mem-pipe-hit");
                             log_fn("mem-pipe-hit-wait", p);
                             return PipeLookup::Hit;
@@ -1657,7 +1847,7 @@ fn lookup_inner(p: &mut Pipe, an: &mut Analysis, sl: Option<&[u32]>) -> PipeLook
                     let vs = postcard::from_bytes::<Vec<PipeVariant>>(&bytes).ok()?;
                     crate::pipeline::hk_add(&crate::pipeline::HK_DECODE, td);
                     let ta = crate::pipeline::hk_t0();
-                    let ok = pipe_apply(p, &vs, &ran, sl);
+                    let ok = pipe_apply(p, &vs, &ran, rk);
                     crate::pipeline::hk_add(&crate::pipeline::HK_APPLY, ta);
                     ok.then_some((vs, path))
                 })();
@@ -1688,7 +1878,7 @@ fn lookup_inner(p: &mut Pipe, an: &mut Analysis, sl: Option<&[u32]>) -> PipeLook
         let vs = postcard::from_bytes::<Vec<PipeVariant>>(&bytes).ok()?;
         crate::pipeline::hk_add(&crate::pipeline::HK_DECODE, td);
         let ta = crate::pipeline::hk_t0();
-        let ok = pipe_apply(p, &vs, &ran, sl);
+        let ok = pipe_apply(p, &vs, &ran, rk);
         crate::pipeline::hk_add(&crate::pipeline::HK_APPLY, ta);
         ok.then_some(path)
     })();
@@ -1756,6 +1946,12 @@ pub fn pipeline_store(
                 return;
             }
         }
+    }
+    if let Some(r) = &claim.lr
+        && r.map(&mut variant.func.0, true).is_none()
+    {
+        log("pipe-store-labels");
+        return;
     }
     dbgfn_hash("store", p.fname, &variant.func);
     if mem_on() {
@@ -2304,6 +2500,65 @@ mod tests {
             cur_step: "",
         };
         f(&mut p)
+    }
+
+    /// Two functions whose debug ids differ by an order-preserving
+    /// relabelling encode alike, and decoding gives each its own back.
+    #[test]
+    fn lab_rank_encodes_relabelled_functions_alike() {
+        use cranelift_codegen::ir::{
+            InstBuilder, StackSlotData, StackSlotKey, StackSlotKind, ValueLabelAssignments, types,
+        };
+        let mk = |g: &dyn Fn(u32) -> u32| {
+            let mut f = Function::new();
+            let b = f.dfg.make_block();
+            f.layout.append_block(b);
+            let ss = f.create_sized_stack_slot(StackSlotData::new_with_key(
+                StackSlotKind::ExplicitSlot,
+                8,
+                0,
+                StackSlotKey::new(g(4) as u64),
+            ));
+            use cranelift_codegen::cursor::Cursor;
+            let mut c = cranelift_codegen::cursor::FuncCursor::new(&mut f).at_bottom(b);
+            let v = c.ins().iconst(types::I32, 1);
+            let w = c.ins().iadd(v, v);
+            c.ins().stack_store(types::I32, w, ss, 0);
+            c.ins().return_(&[]);
+            crate::dbglabel::add(&mut f.dfg, &[(v, g(9)), (w, g(2)), (w, g(9))]);
+            let mut ds = crate::dbglabel::DbgSlots::default();
+            ds.insert((g(4) as u64, 0, 4), vec![g(12)]);
+            (f, ds)
+        };
+        let id = |x: u32| x;
+        let re = |x: u32| 5 * x + 3;
+        let (fa, da) = mk(&id);
+        let (fb, db) = mk(&re);
+        let (LabTable::Rank(ra), LabTable::Rank(rb)) = (lab_table_with(&fa, &da, true), lab_table_with(&fb, &db, true))
+        else {
+            panic!("no rank table")
+        };
+        let (mut ea, mut eb) = (fa.stencil.clone(), fb.stencil.clone());
+        ra.map(&mut ea, true).unwrap();
+        rb.map(&mut eb, true).unwrap();
+        assert_eq!(ea.dfg.values_labels, eb.dfg.values_labels);
+        assert_eq!(ea.sized_stack_slots.values().next().unwrap().key, eb.sized_stack_slots.values().next().unwrap().key);
+        let (sa, sb) = (ra.slots(&da).unwrap(), rb.slots(&db).unwrap());
+        assert_eq!(sa, sb);
+        // A hit replays `fa`'s entry into `fb`: decoded through `fb`'s table.
+        rb.map(&mut ea, false).unwrap();
+        assert_eq!(ea.dfg.values_labels, fb.stencil.dfg.values_labels);
+        let labs = |f: &FunctionStencil| -> Vec<u32> {
+            f.dfg.values_labels.iter().flat_map(|vl| vl.values()).flat_map(|a| match a {
+                ValueLabelAssignments::Starts(s) => s.iter().map(|x| x.label.as_u32()).collect(),
+                _ => vec![],
+            }).collect()
+        };
+        assert!(labs(&ea).contains(&re(9)) && !labs(&ea).contains(&9));
+        // A label the table does not hold is refused, not guessed.
+        let mut odd = fa.stencil.clone();
+        crate::dbglabel::add(&mut odd.dfg, &[(Value::from_u32(0), 77)]);
+        assert!(ra.map(&mut odd, true).is_none());
     }
 
     #[test]

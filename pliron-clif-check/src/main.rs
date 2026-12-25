@@ -427,7 +427,7 @@ fn with_pipe<R>(
     facts: &OwnedFacts,
     k: impl FnOnce(&mut Pipe) -> R,
 ) -> R {
-    with_pipe_lts(isa, func, facts, None, k)
+    with_pipe_lts(isa, func, facts, None, &Default::default(), k)
 }
 
 /// [`with_pipe`] with the lifetime markers given (`lts`) instead of read
@@ -440,6 +440,7 @@ fn with_pipe_lts<R>(
     func: Function,
     facts: &OwnedFacts,
     lts: Option<Lts>,
+    dbg_slots: &pliron_clif_opt::dbglabel::DbgSlots,
     k: impl FnOnce(&mut Pipe) -> R,
 ) -> R {
     let mut clctx = Context::for_function(func);
@@ -602,7 +603,7 @@ fn with_pipe_lts<R>(
         // is write-clean on replay). PLIRON_WRITEFX is a no-op here.
         wclean: &Default::default(),
         edge_kills: Vec::new(),
-        dbg_slots: &Default::default(),
+        dbg_slots,
         fn_names: &fn_names,
         target: if wasm_mode { pliron_clif_opt::target::Target::wasm32() } else { pliron_clif_opt::target::of_isa(isa) },
         corpus_syms: None,
@@ -648,7 +649,7 @@ fn run_one(
 ) -> (bool, Function) {
     let before = func.clone();
     let carried = lts.take();
-    let after = with_pipe_lts(isa, func, facts, carried, |p| {
+    let after = with_pipe_lts(isa, func, facts, carried, &Default::default(), |p| {
         // A saved `before.clif` comes from mid-pipeline, possibly with
         // edits the pipeline hadn't reaped yet: replay reap-gated steps
         // (`iconst128`'s `post_sweep`) as the pipeline would have, or a
@@ -990,14 +991,18 @@ fn report_one(isa: &dyn TargetIsa, root: &Path, file: &Path, o: &Opts, steps: &s
 /// loop depth. Exact pairs (same == total) are sound merge candidates
 /// webmerge missed; near pairs are diagnostic for congruence-shaped
 /// duplication. One JSON row per file on stdout.
-/// `slrank DIR`: the soundness check of `PLIRON_PIPECACHE_SLRANK`. Each
-/// corpus function gets synthetic source locations on base 0 (repeats,
-/// out of order, some instructions without), runs the pipeline as `a` and
-/// once more with every location `x` relabelled `3x + 7` as `b`. The
-/// order-preserving relabelling of `a`'s output must be `b`'s output, the
-/// map of every instruction's location included: what the rank-keyed
+/// `slrank DIR`: the soundness check of `PLIRON_PIPECACHE_SLRANK` and
+/// `PLIRON_PIPECACHE_LABRANK`. Each corpus function gets synthetic source
+/// locations on base 0 (repeats, out of order, some instructions
+/// without), and `-Cdebuginfo=2` ids: value labels on some values, keys
+/// on some stack slots and `dbg_slots` entries for every aligned field of
+/// a keyed slot (what slotprom labels a promoted field with). It runs the
+/// pipeline as `a` and once more with every location, label and key `x`
+/// relabelled `3x + 7` as `b`. The order-preserving relabelling of `a`'s
+/// output must be `b`'s output: its text, every instruction's location,
+/// every value's labels and every slot's key. That is what the rank-keyed
 /// whole-pipeline cache assumes when it replays an output stored for
-/// another function's location ids. Run with `PLIRON_STEPCACHE=0
+/// another function's ids. Run with `PLIRON_STEPCACHE=0
 /// PLIRON_MEMCACHE=0` (a cache hit would answer for both).
 fn slrank(isa: &std::sync::Arc<dyn TargetIsa>, dir: &Path, o: &Opts) -> bool {
     use cranelift_codegen::ir::{RelSourceLoc, SourceLoc};
@@ -1014,13 +1019,33 @@ fn slrank(isa: &std::sync::Arc<dyn TargetIsa>, dir: &Path, o: &Opts) -> bool {
         files = files.into_iter().skip(o.offset).step_by(o.every).collect();
     }
     files.truncate(o.limit);
+    use cranelift_codegen::ir::{StackSlotKey, ValueLabel, ValueLabelAssignments};
+    use pliron_clif_opt::dbglabel::DbgSlots;
     let relabel = |f: &mut Function, g: &dyn Fn(u32) -> u32| {
         for r in f.stencil.srclocs.values_mut() {
             if !r.is_default() {
                 *r = RelSourceLoc::new(g(r.expand(SourceLoc::new(0)).bits()));
             }
         }
+        for a in f.dfg.values_labels.iter_mut().flat_map(|vl| vl.values_mut()) {
+            if let ValueLabelAssignments::Starts(st) = a {
+                for x in st.iter_mut() {
+                    x.label = ValueLabel::from_u32(g(x.label.as_u32()));
+                }
+            }
+        }
+        for d in f.sized_stack_slots.values_mut() {
+            if let Some(k) = d.key {
+                d.key = Some(StackSlotKey::new(g(k.bits() as u32) as u64));
+            }
+        }
     };
+    let relabel_slots = |ds: &DbgSlots, g: &dyn Fn(u32) -> u32| -> DbgSlots {
+        ds.iter()
+            .map(|(&(k, off, sz), ls)| ((g(k as u32) as u64, off, sz), ls.iter().map(|&l| g(l)).collect()))
+            .collect()
+    };
+    let hsh = |k: u32| (k.wrapping_mul(2654435761) >> 7) as usize;
     std::panic::set_hook(Box::new(|_| {}));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let (ok, diff, panics, skipped) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
@@ -1044,19 +1069,57 @@ fn slrank(isa: &std::sync::Arc<dyn TargetIsa>, dir: &Path, o: &Opts) -> bool {
                             f.set_srcloc(inst, SourceLoc::new(x));
                         }
                     }
+                    // Value labels on every third instruction's first result.
+                    let labs: Vec<(cranelift_codegen::ir::Value, u32)> = insts
+                        .iter()
+                        .enumerate()
+                        .filter(|(k, _)| k % 3 == 0)
+                        .filter_map(|(k, &i)| f.dfg.inst_results(i).first().map(|&v| (v, 1 + (hsh(k as u32) % 19) as u32)))
+                        .collect();
+                    pliron_clif_opt::dbglabel::add(&mut f.dfg, &labs);
+                    // Keys on every other slot, and its aligned fields' labels.
+                    let mut ds = DbgSlots::default();
+                    let slots: Vec<_> = f.sized_stack_slots.keys().collect();
+                    for (j, ss) in slots.into_iter().enumerate() {
+                        if j % 2 == 1 {
+                            continue;
+                        }
+                        let key = 2 + 3 * j as u64;
+                        f.sized_stack_slots[ss].key = Some(StackSlotKey::new(key));
+                        let size = f.sized_stack_slots[ss].size as i64;
+                        let mut n = 0;
+                        for sz in [1i64, 2, 4, 8, 16] {
+                            let mut off = 0;
+                            while off + sz <= size && n < 64 {
+                                let h = hsh((j as u32) << 16 ^ (off as u32) << 5 ^ sz as u32);
+                                let mut ls = vec![1 + (h % 19) as u32];
+                                if h % 4 == 0 {
+                                    ls.push(1 + (h / 19 % 19) as u32);
+                                }
+                                ds.insert((key, off, sz as u32), ls);
+                                off += sz;
+                                n += 1;
+                            }
+                        }
+                    }
+                    let g = |x: u32| 3 * x + 7;
                     let mut fb = f.clone();
-                    relabel(&mut fb, &|x| 3 * x + 7);
-                    let run = |f: Function| {
-                        with_pipe(&**isa, f, &facts, |p| {
+                    relabel(&mut fb, &g);
+                    let dsb = relabel_slots(&ds, &g);
+                    let run = |f: Function, ds: &DbgSlots| {
+                        with_pipe_lts(&**isa, f, &facts, None, ds, |p| {
                             pipeline::run_pipeline(p);
                             p.clctx.func.clone()
                         })
                     };
-                    let mut a = run(f);
-                    let b = run(fb);
-                    relabel(&mut a, &|x| 3 * x + 7);
+                    let mut a = run(f, &ds);
+                    let b = run(fb, &dsb);
+                    relabel(&mut a, &g);
+                    let keys = |f: &Function| f.sized_stack_slots.values().map(|d| d.key).collect::<Vec<_>>();
                     let same = a.display().to_string() == b.display().to_string()
-                        && a.stencil.srclocs.values().eq(b.stencil.srclocs.values());
+                        && a.stencil.srclocs.values().eq(b.stencil.srclocs.values())
+                        && a.dfg.values_labels == b.dfg.values_labels
+                        && keys(&a) == keys(&b);
                     Some(same)
                 }));
                 match r {

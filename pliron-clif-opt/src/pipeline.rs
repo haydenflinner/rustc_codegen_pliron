@@ -1813,10 +1813,10 @@ fn run_steps(p: &mut Pipe, check_each: bool) -> bool {
     }
     lt_probe(p, "start");
     let mut an = Analysis::default();
-    // `-g` value labels name this CGU's variable pieces, and cache keys
-    // don't see them: a hit would replay another function's labels.
-    let labelled = p.clctx.func.dfg.values_labels.is_some();
-    let pk = if check_each || labelled || !crate::stepcache::pipe_tier(p.unopt) {
+    // `-Cdebuginfo=2` value labels name this CGU's variable pieces: the
+    // pipe tier takes such a function only with its labels by rank
+    // (`PLIRON_PIPECACHE_LABRANK`, `stepcache::lab_table`), else skips it.
+    let pk = if check_each || !crate::stepcache::pipe_tier(p.unopt) {
         None
     } else {
         match crate::stepcache::pipeline_lookup(p, &mut an) {

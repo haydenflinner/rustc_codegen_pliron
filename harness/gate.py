@@ -30,7 +30,8 @@ Runs, after one `cargo build`:
             about that many; `--full` replays all of it (~1 min more).
   slrank    `clif-check slrank` over every 4th std corpus function (`--full`:
             all): the pipeline commutes with relabelling source locations,
-            which the rank-keyed pipe cache (PLIRON_PIPECACHE_SLRANK) needs
+            value labels and variable slot keys, which the rank-keyed pipe
+            cache (PLIRON_PIPECACHE_SLRANK, PLIRON_PIPECACHE_LABRANK) needs
   rafuzz    harness/rafuzz.py quick (~15 s): fixed regalloc2 fuzz seeds under
             four knob combinations and the smoke corpus with regalloc2's
             checker; only when vendor/regalloc2, cranelift's machinst or the
@@ -298,9 +299,10 @@ def main():
         jobs.append(("rafuzz", lambda: run("rafuzz", [sys.executable, "-I", "harness/rafuzz.py", "quick",
                                                       "--if-changed", "--clif-check", CLIF_CHECK])))
     cdir = os.path.join(ROOT, "target/corpus")
-    # The rank-keyed whole-pipeline cache (`PLIRON_PIPECACHE_SLRANK`)
-    # assumes no step computes with a source location: the pipeline run on
-    # relabelled locations must be the relabelled run. `clif-check slrank`
+    # The rank-keyed whole-pipeline cache (`PLIRON_PIPECACHE_SLRANK`,
+    # `_LABRANK`) assumes no step computes with a source location, a value
+    # label or a variable slot key: the pipeline run on relabelled ids must
+    # be the relabelled run. `clif-check slrank`
     # checks it on the std corpus (every 4th function, ~2 s release); a
     # step that groups or orders by a location's value fails it.
     if want("slrank") and os.path.isdir(os.path.join(cdir, "std")):

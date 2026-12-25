@@ -1527,9 +1527,13 @@ time, memory, code size, stack frames) in ~20 min and writes
   `-Cdebuginfo=1`, CGU tier off: an edit 204.1G -> 138.7G (`-Cdebuginfo=0`
   about 131G), cold 242.6G -> 230.7G; the 14-edit sweep with the CGU tier
   on 1,079G -> 762G, every object equal to a cold build. Functions with
-  value labels (variables, `-Cdebuginfo=2`) skip the pipe tier whatever the
-  knob (`pipeline.rs`, `labelled`): rg at `-Cdebuginfo=2` an edit is a cold
-  build (227.9G).
+  value labels (variables, `-Cdebuginfo=2`) skip the pipe tier unless
+  `PLIRON_PIPECACHE_LABRANK=1` (opt-in, not keyed): their value labels and
+  variable slot keys (CGU-numbered piece ids and decl groups, in the
+  stencil and `dbg_slots`) are keyed by rank too (`stepcache::lab_table`;
+  an alias label or a label with a location still skips). `clif-check
+  slrank` relabels them as well (std 4,129, clcg 12,337 equal; slotprom
+  keeping only even labels fails 2); stanza `cgucache` leg `labrank`.
 - `harness/editsweep.py [--crate rg|syn] [--n N] [--kinds K,..] [--check]
   [--revert] [--same-line] [K=V..] [-- RUSTC ARGS]` — seeded one-line edits
   to a `capture.py` crate, `--n` per kind, each in its own function:
