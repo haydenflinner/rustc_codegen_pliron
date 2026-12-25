@@ -960,6 +960,37 @@ fn root_min(
     (Root::V(v), off)
 }
 
+/// Every value `root_min`'s bounded `iadd` peel can look up in `bnd`:
+/// both operands of each layout `iadd`, resolved, and each resolved
+/// value along their `ps` chains (`psrc` may stop anywhere on one,
+/// depending on the scope stops it is given).
+fn bnd_roots(func: &Function, ps: &VMap<Value>) -> Vec<Value> {
+    let mut out = Vec::new();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            let InstructionData::Binary {
+                opcode: Opcode::Iadd,
+                args,
+            } = func.dfg.insts[i]
+            else {
+                continue;
+            };
+            for a in args {
+                let mut v = a;
+                for _ in 0..64 {
+                    v = func.dfg.resolve_aliases(v);
+                    out.push(v);
+                    match ps.get(&v) {
+                        Some(&s) if s != v => v = s,
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Param-level `root_min`: `p`'s bound in `(root, min offset)` when
 /// every reachable in-edge source lower-bounds into the same root.
 /// `p + k` self-feeds with `k ≥ 0` are skipped — they can only push the
@@ -3455,7 +3486,7 @@ pub fn run_deref(
     let will_pre = crate::pass_enabled("PLIRON_LOADPRE") && !NO_PRE.with(|c| c.get()) && !probing;
     let pre_ms = pre_ms && will_pre;
     let bnd = if pre_ms || fwd_ms {
-        pliron_cfg::asite!("lf::bounds", || crate::proots::bounds(func, pf))
+        pliron_cfg::asite!("lf::bounds", || crate::proots::bounds_on(func, pf, &bnd_roots(func, ps)))
     } else {
         VMap::default()
     };

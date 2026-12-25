@@ -14,7 +14,7 @@
 use cranelift_codegen::entity::EntityRef;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::InstructionData;
-use cranelift_codegen::ir::{Block, BlockArg, Function, Inst, Opcode, Value};
+use cranelift_codegen::ir::{Block, BlockArg, Function, Inst, Opcode, Value, ValueDef};
 use crate::vmap::VMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
@@ -1623,6 +1623,200 @@ pub fn bounds(func: &Function, f: &Facts) -> VMap< u64> {
     bnd
 }
 
+/// `bounds` restricted to what lookups of `roots` can see: the
+/// returned map agrees with `bounds(func, f)` on every value reachable
+/// from `roots` through `bounds`' own dependencies (an evaluable def's
+/// operands, a param's edge sources) and holds nothing else. `bounds`
+/// computes the greatest solution of `b(v) = min(seed(v), eval(v))`
+/// under its seeds by chaotic iteration; `eval` is monotone, so the
+/// solution is unique whatever the order, and its restriction to a
+/// dependency-closed set is the same equation system's solution there.
+/// loadfwd asks only about `iadd` operands (`root_min`), usually a small
+/// part of the function.
+pub fn bounds_on(func: &Function, f: &Facts, roots: &[Value]) -> VMap<u64> {
+    let ra = |v: Value| func.dfg.resolve_aliases(v);
+    let tbound = |v: Value| {
+        let b = func.dfg.value_type(v).bits();
+        (b < 64).then(|| (1u64 << b) - 1)
+    };
+    let mut bnd: VMap<u64> = VMap::default();
+    if roots.is_empty() {
+        return bnd;
+    }
+    let mut edges: Vec<(Value, Value)> = f.edge.clone();
+    edges.sort_unstable_by_key(|&(p, _)| p);
+    let pargs = |v: Value| {
+        let lo = edges.partition_point(|&(p, _)| p < v);
+        let hi = lo + edges[lo..].partition_point(|&(p, _)| p == v);
+        (hi > lo).then(|| &edges[lo..hi])
+    };
+    let blocked: FxHashSet<Value> = f.blocked.iter().copied().collect();
+    let konst = |v: Value| {
+        let i = func.dfg.value_def(v).inst()?;
+        match func.dfg.insts[i] {
+            InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            } => u64::try_from(imm.bits()).ok(),
+            _ => None,
+        }
+    };
+    // `bounds`' users of `a` are the first results of layout insts
+    // reading `ra(a)` and the params `a` is an edge source of; `eval`
+    // reads exactly these operands, so a value's dependencies are:
+    let deps = |v: Value, out: &mut Vec<Value>| {
+        if let Some(srcs) = pargs(v) {
+            if !blocked.contains(&v) {
+                out.extend(srcs.iter().map(|&(_, a)| a));
+            }
+            return;
+        }
+        if ra(v) != v {
+            return;
+        }
+        let ValueDef::Result(i, 0) = func.dfg.value_def(v) else {
+            return;
+        };
+        if func.layout.inst_block(i).is_none() {
+            return;
+        }
+        match func.dfg.insts[i] {
+            InstructionData::Binary { opcode, args }
+                if matches!(
+                    opcode,
+                    Opcode::Iadd
+                        | Opcode::Bor
+                        | Opcode::Bxor
+                        | Opcode::Imul
+                        | Opcode::Band
+                        | Opcode::Umin
+                        | Opcode::Umax
+                        | Opcode::Ushr
+                ) =>
+            {
+                out.push(ra(args[0]));
+                out.push(ra(args[1]));
+            }
+            InstructionData::Ternary {
+                opcode: Opcode::Select,
+                args,
+            } => {
+                out.push(ra(args[1]));
+                out.push(ra(args[2]));
+            }
+            _ => {}
+        }
+    };
+    // The dependency-closed slice, and `users` inside it.
+    let mut ins: FxHashSet<Value> = FxHashSet::default();
+    let mut order: Vec<Value> = Vec::new();
+    let mut st: Vec<Value> = roots.to_vec();
+    let mut users: FxHashMap<Value, Vec<Value>> = FxHashMap::default();
+    let mut ds: Vec<Value> = Vec::new();
+    while let Some(v) = st.pop() {
+        if !ins.insert(v) {
+            continue;
+        }
+        order.push(v);
+        ds.clear();
+        deps(v, &mut ds);
+        for &d in &ds {
+            users.entry(d).or_default().push(v);
+            st.push(d);
+        }
+    }
+    // Seeds, as `bounds` gives them to slice members.
+    for &v in &order {
+        if ra(v) != v {
+            continue;
+        }
+        match func.dfg.value_def(v) {
+            ValueDef::Param(b, _) => {
+                if func.layout.is_block_inserted(b)
+                    && let Some(t) = tbound(v)
+                {
+                    bnd.or_insert_with(v, || t);
+                }
+            }
+            ValueDef::Result(i, _) => {
+                if func.layout.inst_block(i).is_none() {
+                    continue;
+                }
+                let mut seed = tbound(v);
+                match func.dfg.insts[i] {
+                    InstructionData::UnaryImm {
+                        opcode: Opcode::Iconst,
+                        imm,
+                    } => {
+                        if let Ok(c) = u64::try_from(imm.bits()) {
+                            seed = Some(seed.unwrap_or(u64::MAX).min(c));
+                        }
+                    }
+                    InstructionData::Unary {
+                        opcode: Opcode::Uextend,
+                        arg,
+                    } => {
+                        let src = func.dfg.value_type(arg).bits();
+                        if src < 64 {
+                            seed = Some(seed.unwrap_or(u64::MAX).min((1u64 << src) - 1));
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(c) = seed {
+                    bnd.insert(v, c);
+                }
+            }
+            _ => {}
+        }
+    }
+    let eval = |bnd: &VMap<u64>, v: Value| -> Option<u64> {
+        if let Some(srcs) = pargs(v) {
+            if blocked.contains(&v) {
+                return None;
+            }
+            let mut m = None;
+            for &(_, a) in srcs {
+                m = Some(m.unwrap_or(0).max(*bnd.get(&a)?));
+            }
+            return m;
+        }
+        let i = func.dfg.value_def(v).inst()?;
+        match func.dfg.insts[i] {
+            InstructionData::Binary { opcode, args } => {
+                let (x, y) = (*bnd.get(&ra(args[0]))?, *bnd.get(&ra(args[1]))?);
+                Some(match opcode {
+                    Opcode::Iadd | Opcode::Bor | Opcode::Bxor => x.saturating_add(y),
+                    Opcode::Imul => x.saturating_mul(y),
+                    Opcode::Band | Opcode::Umin => x.min(y),
+                    Opcode::Umax => x.max(y),
+                    Opcode::Ushr => return konst(ra(args[1])).map(|k| x >> (k % 64)),
+                    _ => return None,
+                })
+            }
+            InstructionData::Ternary {
+                opcode: Opcode::Select,
+                args,
+            } => Some((*bnd.get(&ra(args[1]))?).max(*bnd.get(&ra(args[2]))?)),
+            _ => None,
+        }
+    };
+    let mut wl: VecDeque<Value> = bnd.keys().collect();
+    while let Some(x) = wl.pop_front() {
+        let Some(us) = users.get(&x) else { continue };
+        for &u in us {
+            let ru = ra(u);
+            if let Some(c) = eval(&bnd, u)
+                && bnd.get(&ru).is_none_or(|&b| c < b)
+            {
+                bnd.insert(ru, c);
+                wl.push_back(ru);
+            }
+        }
+    }
+    bnd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1688,6 +1882,17 @@ mod tests {
         assert_eq!(bnd.get(&small).copied().unwrap_or(u64::MAX), 2042);
         assert!(!bnd.contains_key(&cnt));
         assert!(!bnd.contains_key(&c2));
+        // The demand-driven form agrees on every value it is asked
+        // about, from the whole function and from one root alone (its
+        // dependency slice).
+        let all: Vec<Value> = func.dfg.values().collect();
+        let lite = bounds_on(&func, &f, &all);
+        for &v in &all {
+            assert_eq!(lite.get(&v), bnd.get(&v), "{v}");
+        }
+        for &v in &[small, s, cnt] {
+            assert_eq!(bounds_on(&func, &f, &[v]).get(&v), bnd.get(&v), "{v}");
+        }
     }
 
     /// `vhash` must equal `khash_m(key_of(v))` — the lazy gates in
