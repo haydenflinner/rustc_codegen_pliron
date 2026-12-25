@@ -1872,6 +1872,19 @@ pub const DEFAULT_ON: &[&str] = &[
     // Measured cost and gain: docs/history/2026-12-23-decay-flip.md.
     // `=0` off (with `PLIRON_JEARENA_DECAY=0`: the old setting).
     "PLIRON_JEARENA_EPOCH",
+    // 2026-12-25: the CGU tier of the step cache (`src/cgucache.rs`): a
+    // codegen unit whose key matches is replayed, IR passes, lowering,
+    // CLIF pipeline and compile. Compile time only, objects identical.
+    // Flipped on correctness evidence: the tier-2 crate matrix
+    // (`crates.py --deps pliron`) with the tier on and under
+    // `PLIRON_CGUCACHE_CHECK=1`, and edit sweeps (body, `#[inline]`,
+    // `#[inline(never)]`, `#[track_caller]`, a new function, a deleted
+    // statement, a string literal) on rg and syn, macOS and Linux, every
+    // object equal to a tier-off build. Cold +1..2%, warm rg 0.115x stock
+    // (docs/history/2026-12-25-cgu-tier.md §7). Off by itself under `-g`,
+    // PGO, LTO, wasm, Windows, bisecting and the reporting knobs. `=0` off;
+    // harnesses that time repeated builds set `=0`.
+    "PLIRON_CGUCACHE",
     // Lifetime-undef on SROA-promoted locals (2026-10-27-spills.md;
     // side-table form in 922d8f7 keeps RSS flat).
     "PLIRON_LTUNDEF",

@@ -1,7 +1,7 @@
-//! The CGU tier of the step cache (`PLIRON_CGUCACHE=1`, opt-in): a whole
-//! codegen unit's IR passes, lowering, CLIF pipeline and compile replayed
-//! from `$PLIRON_CACHE_DIR/cgu/` when the unit and everything it reads are
-//! what they were. Design: `docs/history/2026-12-25-rebuild-front.md` §4.
+//! The CGU tier of the step cache (`PLIRON_CGUCACHE`, default on, `=0`
+//! off): a whole codegen unit's IR passes, lowering, CLIF pipeline and
+//! compile replayed from `$PLIRON_CACHE_DIR/cgu/` when the unit and
+//! everything it reads are what they were. Design: `docs/history/2026-12-25-rebuild-front.md` §4.
 //!
 //! **Two stages, two keys.** A participant CGU (the xfacts merge) runs
 //! stage A (finish_pre, `iropt_head`, publish its facts), waits for the

@@ -17,7 +17,7 @@
 //!   fallback: a gate flip misses the pipe variants, runs the
 //!   pipeline, and still hits every step whose input hash and read-set
 //!   are unchanged.
-//! - `cgu/<key>` — the opt-in CGU tier (`PLIRON_CGUCACHE=1`, the
+//! - `cgu/<key>` — the CGU tier (`PLIRON_CGUCACHE`, default on, the
 //!   backend's `src/cgucache.rs`): a whole codegen unit's published
 //!   facts and object.
 //! - `code/<key>` — the opt-in compile tier (`PLIRON_CODECACHE=1`,

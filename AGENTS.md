@@ -1367,8 +1367,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   crates take no part in the xfacts merge (unconditional: rustc reuses
   objects whose adopted facts it does not track; the merge also hung the
   pool on the first reuse; stanza `incrxfacts`).
-- `PLIRON_CGUCACHE=1` (opt-in, 2026-12-25; compile time only, objects
-  identical) — the step cache's CGU tier (`src/cgucache.rs`,
+- `PLIRON_CGUCACHE` (default on since 2026-12-25, `=0` off; compile time
+  only, objects identical) — the step cache's CGU tier (`src/cgucache.rs`,
   `$PLIRON_CACHE_DIR/cgu/`): a codegen unit's IR passes, lowering, CLIF
   pipeline and compile replayed. Key A: the module as
   `lto_ir::encode_module_key` writes it, every `State` field (`residue`, an
@@ -1382,23 +1382,39 @@ time, memory, code size, stack frames) in ~20 min and writes
   reruns stage A and compares its facts with the stored ones (a difference
   is fatal). Pool and `PLIRON_CHUNK` serial paths; bypassed under `-g` (the
   key encoder declines debug info), PGO, devirt, LTO, wasm,
-  `PLIRON_XFACTS_ALL` and what `codecache::bypassed` names, except
-  `PLIRON_TRACE=pliron::cgucache` (hits and misses, one stats line a
-  crate). `PLIRON_CGUCACHE_CHECK=1` is the oracle (every CGU recomputed and
+  `PLIRON_XFACTS_ALL`, Windows (no step cache), what `codecache::bypassed`
+  names (except `PLIRON_TRACE=pliron::cgucache`: hits and misses, one stats
+  line a crate) and knobs that trace, time or write a report during a
+  compile (`cgucache::BYPASS`, any `PLIRON_*_PROF`, `*_TIME`, `*_FILE`: a
+  replay would leave the report empty). Harnesses that time repeated
+  builds of one source (`ctime.py`, `memprobe.py`, `capture.py`,
+  `detcheck.py`, `run.py`'s determinism suite, the `test.sh` legs that
+  compare builds) pass `PLIRON_CGUCACHE=0` unless asked for the tier.
+  `PLIRON_CGUCACHE_CHECK=1` is the oracle (every CGU recomputed and
   compared with its entries; a difference panics); `PLIRON_CGUCACHE_PARTS=1`
   traces each CGU's key parts (which part moved after an edit). Probes, for
   the stanza only: `PLIRON_UNSAFE_CGUCACHE_NOIR=1` (key A without the IR),
   `PLIRON_UNSAFE_CGUCACHE_NODIGEST=1` (key B without the digest). rg as
   cargo builds it (16 CGUs, `-Cdebuginfo=0`): warm identical rebuild macOS
   13.85G (stock 120.40G, 0.115x), Linux 10.05G (stock 67.62G, 0.149x); cold
-  +1.7% (Linux). Stanza `cgucache` (four legs, both probes must fail it);
-  `docs/history/2026-12-25-cgu-tier.md`.
-- `harness/editsweep.py [--crate rg|syn] [--n N] [--check] [--same-line]
-  [K=V..] [-- RUSTC ARGS]` — seeded one-line edits (`black_box` as a body's
-  first statement) to a `capture.py` crate: each rebuilt warm on a kept
-  cache and cold with the tiers off, outputs compared, hits and
-  instructions per edit. Keep cargo's `--emit` (`--emit=obj` makes rustc
-  use one CGU: the chunked path); a registry crate is edited in a private
+  +1.7% (Linux), peak RSS +0..1.4%. Flipped on the tier-2 crate matrix
+  (tier on, then under CHECK) and edit sweeps of seven kinds on rg and syn,
+  macOS and Linux, every object equal to a tier-off build. Stanza
+  `cgucache` (four legs, both probes must fail it);
+  `docs/history/2026-12-25-cgu-tier.md` §7.
+- `harness/editsweep.py [--crate rg|syn] [--n N] [--kinds K,..] [--check]
+  [--revert] [--same-line] [K=V..] [-- RUSTC ARGS]` — seeded one-line edits
+  to a `capture.py` crate, `--n` per kind, each in its own function:
+  `body` (`black_box` as the first statement, the default), `inline`
+  (`#[inline]`), `noinline` (`#[inline(never)]`), `caller`
+  (`#[track_caller]`: a hidden `Location` argument), `newfn` (a new
+  `#[inline(never)]` function the body calls), `delstmt` (a statement
+  commented out), `literal` (a string literal changed). Each is rebuilt
+  warm on a kept cache and cold with the tiers off, outputs compared, hits
+  and instructions per edit; an edit the tier-off build also rejects is
+  `skipped`; `--revert` rebuilds the original source and wants the base
+  object back. Keep cargo's `--emit` (`--emit=obj` makes rustc use one
+  CGU: the chunked path); a registry crate is edited in a private
   copy; one sweep per crate at a time (a lock: two sweeps write each
   other's edits back). `--same-line` keeps later lines (panic `Location`s)
   where they were.
