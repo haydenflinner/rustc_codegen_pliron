@@ -1473,6 +1473,31 @@ t_codecache() {
   done
 }
 
+t_incrxfacts() {
+  # An optimized -Cincremental build, then two rebuilds after edits to one
+  # function, so rustc reuses the other CGUs' objects. Incremental builds
+  # stay out of the xfacts merge (cgupool.rs, CrateCfg::new): a reused
+  # object's adopted facts are not dep-graph inputs, and a stage-B job
+  # parked on a reused CGU's ordinal, which never submits (the rebuild
+  # hung). Each build has a 120 s watchdog; the edited panic must still run
+  # the caller's drop.
+  local d=$out/incrxfacts r
+  rm -rf $d && mkdir -p $d
+  cp tests/incrxfacts/main.rs $d/m.rs
+  for step in base mul panic; do
+    case $step in
+      mul) sed -i.bak 's/wrapping_mul(31)/wrapping_mul(37)/' $d/m.rs ;;
+      panic) sed -i.bak 's|// EDIT_PANIC|if x == 7 { panic!("boom") }|' $d/m.rs ;;
+    esac
+    perl -e 'alarm 120; exec @ARGV' rustc $BE --edition 2024 -O -C incremental=$d/inc -o $d/m $d/m.rs || { echo "incrxfacts: the $step build failed or hung (rc $?)" >&2; return 1; }
+    r=$($d/m 2>/dev/null | tr '\n' ' ')
+    case $step in
+      panic) [ "$r" = "drop G result false " ] ;;
+      *) [ "$r" = "drop G result true " ] ;;
+    esac || { echo "incrxfacts: the $step build printed '$r'" >&2; return 1; }
+  done
+}
+
 t_dbgcompact() {
   # PLIRON_DBGCOMPACT drops the source locations nothing names after the
   # IR passes and renumbers the rest in order: a -g build's objects (DWARF
@@ -3481,6 +3506,7 @@ want deadfree && t_deadfree
 want lowerfree && t_lowerfree
 want dbgcompact && t_dbgcompact
 want codecache && t_codecache
+want incrxfacts && t_incrxfacts
 want ircompact && t_ircompact
 want constinter && t_constinter
 want lowerfree-wasm && t_lowerfree_wasm

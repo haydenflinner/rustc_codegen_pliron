@@ -118,7 +118,15 @@ impl CrateCfg {
         }
         CrateCfg {
             optimize,
-            xfacts: pass_enabled("PLIRON_XFACTS"),
+            // Correctness guard, unconditional: under `-Cincremental` rustc
+            // reuses a CGU's object when its own dep-graph inputs are
+            // unchanged, but the facts it adopted from other CGUs' bodies
+            // (nounwind, nowrite, nocapture, ...) are not dep-graph inputs:
+            // a reused object could keep a fact about a callee that has
+            // changed since. The merge also parked a stage-B job on the
+            // ordinals of reused CGUs, which never submit (a hang, stanza
+            // `incrxfacts`).
+            xfacts: pass_enabled("PLIRON_XFACTS") && sess.opts.incremental.is_none(),
             target: crate::target::of(sess),
             unwind,
             coff_eh: binary_format == rustc_target::spec::BinaryFormat::Coff && unwind,
