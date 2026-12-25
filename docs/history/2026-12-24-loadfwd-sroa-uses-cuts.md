@@ -43,6 +43,29 @@ polars_core insn:u, all with hash `e40676971c25c35e`:
 | f3ae21fb | webroot: `Webs::at` answers results with no block refinement (not `select`/`iadd`/`isub`) and params of blocks with no establisher without a `(value, block)` memo entry | about -1.1G |
 | beca6817 | nocapture: operand kinds per type, and once per op rather than per (result, operand) pair | about -2.4G |
 | 3d72e9ae | guardelim: a store meets only its own slot's keys; branch proofs only for prescan candidates | about -2.9G |
+| d37d58f9 | clifpeep: `nonnegative_ivs` returns before the CFG, domtree and loop analysis when the layout has no `sadd_overflow` | about -0.6G |
+| 9f20ed4a | pliron-cfg: a remembered knob lookup does not set its read bit again inside the window it last set it in (`Hot.win`) | within noise |
+| feef2861 | knob reads: names compared a word at a time (`same_bytes`), slp knobs through `EnvMemo`, sroa's split reads its knobs once per call | about -1.9G |
+| 5ed426b2 | slotprov: `compute_lite` without a `Uses`, falling back to `compute` where the answer needs the index | within noise |
+| c0674235 | unroll, ivalign, ivrefold, esplit: build a `Uses` only when a candidate needs one; give an unused one to the analysis cache (`adopt_uses`) | about -5.0G |
+| 715d6b8e | slotmerge: `slot_addrs` builds its domtree on the caller's CFG | within noise |
+| be4b7e2a | uses: `Uses::build` scatters backwards from the sites the histogram pass recorded | about -1.2G |
+| a597cd1e | loadfwd: `bounds_on`, the bound fixpoint only on the dependency closure of the `iadd` operands `root_min` asks about | about -2.5G |
+| ae20bec3 | lower: `scan_avx2_wide` memoizes the 256-bit keys per type | about -4G |
+| 51e4e5e4 | lower: `merge_plan` formats merge keys only for functions whose alignment and bytes match another's | about -4.4G |
+| 425f32a6 | lower: one `address_taken` for `scan_avx2_wide` and `internal_fns` | within noise |
+| 3b3a5059 | pliron: a direct-mapped cache in front of the attribute-key map | about -0.7G |
+| b1664fe9 | loadfwd: `dead_slot_stores` memoizes root walks, stops when no slot is left | within noise |
+| ec327332 | nocapture, nowrite: the per-op invoke probe only in blocks that may hold an invoke | about -1.7G |
+| 74deabaa | guardelim: per-block op and predecessor lists in one buffer each (`Csr`) | about -1.6G |
+
+One stat of polars_core moves by 1.5 to 3G between runs of the same
+binary, so a row under about 1.5G is a direction, not a measurement.
+Interleaved checks of the last rows: the build with all of them,
+1772.24/1772.48/1771.60/1773.55, against the build before the last five
+(51e4e5e4), 1773.66/1773.97/1775.92: about -1.6G for the five together.
+Against the build before d37d58f9 (1795.92/1796.75), the fifteen are
+about -23.8G (-1.3%).
 
 1ab86e94 undoes a cost that 2559d2eb added. Its DCEPAD gate walked the
 CFG (`all_reachable`), and `erase_unreachable` then walked it again:
@@ -195,8 +218,11 @@ Profile `rec-polars_core-opid` (after f6d3c385), self time:
   onto the disassembly (the remote dylib has no line tables; base from
   `nm -S` of the symbol itself, `ipann.py`). The hottest spot (0.8G) is
   a cache-missing open-addressing probe into a State per-op table with
-  40-byte rows (`ColMap<Ptr<Operation>, CallInfo>`). That is random
-  access the pass needs, not a structural waste.
+  40-byte rows. This note first called it the `CallInfo` table and
+  random access the pass needs. Read again on the ge profile, it is
+  `st.invokes.get(op)` for every op of every block, and only a call can
+  be an invoke: ec327332 asks it only in blocks `Invokes::may_be_in`
+  allows (nowrite had the same probe, 0.64G).
 - **`Webs::new`, 5.4G**: the param fixpoint re-evaluates every edge
   argument per round and clears the memo per round. A worklist would
   reach the same least fixpoint, but `poisoned` (set on `MAX_ROUNDS`,
@@ -218,3 +244,36 @@ Profile `rec-polars_core-opid` (after f6d3c385), self time:
   (inliner territory, not taken). **CFG builds**, 14.5G through the
   analysis memo, plus 6.8G of memo key compares (`edges_are`). Both are
   spread over many passes.
+
+## Close-out (2026-12-25)
+
+What is left of the memory family on the `ge` profile, and why it stays:
+
+- **loadfwd, about 100G program-wide** (`run_deref` 73G, `scopedfwd` 17G,
+  `dead_slot_stores`, `loadfwd2`). `transfer` 28G, `pre` 22G (8.6G of it
+  its own `transfer` fixpoint), `isolated_escapes_x` 26G, `root_min` 16G.
+  What remains is the dataflow itself: hash-map location sets cloned,
+  met and probed, and memoized root walks (`NrMemo` misses). The
+  sorted-`Vec` sets and the root-class split were measured and lost
+  (above, and `2026-12-24-loadfwd-order-pin-census.md`). The leads not
+  taken: a shared `NrMemo` between the forwarding fixpoint and `pre` is
+  not exact (the function changes in between); `isolated_escapes_x`'s
+  uses-driven form needs a `Uses` most calls do not have.
+- **sroa, 42G** (`split` 24G: `accesses` 7.4G, `SplitDom::ensure` 3.9G,
+  `slices`, `validate`). Spread over many small helpers; `gep_offset`
+  (12.9G over about twenty passes) is attribute and type-table reads,
+  cheaper now through 3b3a5059.
+- **FnLower::lower, 50G**: Cranelift's SSA construction for promoted
+  slots (`seal_all_blocks` 4.0G, `use_var_nonlocal` 1.3G self: the
+  single-predecessor walk, already written back along the chain;
+  `cranelift-frontend` is not vendored), `const_bits` 4.0G, the
+  instruction builders, and value-map probes in `get` (2.1G). The
+  cold-block sweep was the one structural cost (87a42bdd, another lane).
+- **nocapture 36G, guardelim 16G, nowrite 8G, slotprom 15G, slotmerge
+  13G, dse 29G**: after this round, op-list traversal and per-value maps.
+  `slot_loads` under nocapture (9.1G) is first-time `accesses` walks,
+  memoized for the pass.
+- Outside the slice and left to their owners: `domcheck::op_dominates`
+  (5.2G, all memcpyopt), `address_taken_ex` (12.8G self, mostly
+  `inline::free_dead`), the many passes' small `FxHashSet<Block>` growth
+  (about 14G of rehash, spread over twenty passes).

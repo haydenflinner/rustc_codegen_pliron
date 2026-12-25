@@ -160,7 +160,11 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   `src/identifier.rs`): `attr_key_id` first looks up an `Identifier` built
   from a `&'static str` (every `dict_key!` key the derived `get_attr_*`
   getters pass) by its text's address and length, before hashing the
-  string. `Identifier::static_key`.
+  string. `Identifier::static_key`. In front of that map sits a 64-entry
+  direct-mapped cache (`Context::attr_key_cache`, slot
+  `(address >> 3 ^ length) % 64`): a getter's lookup is a load and two
+  compares. It holds only pairs the map holds, and key ids are never
+  reassigned (polars_core about -0.7G).
 - **Tagged ops and per-block tag counts** (`src/linked_list.rs`,
   `src/context.rs`, `src/operation.rs`, `src/basic_block.rs`): an op can be
   tagged (`Operation::tag`, `Operation::is_tagged`), and each block counts
