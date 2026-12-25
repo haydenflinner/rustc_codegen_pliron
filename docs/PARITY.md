@@ -86,6 +86,25 @@ Known x64 remainders: `num-bigint` SIZ `1.55x` / MEM `1.46x` (the
 vectorized `reverse` plus carry code), an x64 crates.py compile sweep
 pending.
 
+**x86-64 closing state (2026-12-25, `big-vps`, main + `SELKNOWN_VEC` off
+x86-64; the x64 tail is closed).** Exact instructions, the freeze dylib
+rebuilt in the same harness for the comparison:
+[`history/2026-12-25-x64-num-bigint.md`](history/2026-12-25-x64-num-bigint.md)
+§10-13.
+
+| axis | at the freeze (12-22) | now | what moved it |
+|---|---|---|---|
+| 8-app instructions | `0.9871x` | **`0.9887x`** | regex `1.0270x -> 1.0237x`; syn `+1.05%`, serde `+0.41%`, tiny_skia `+0.43%` are the accepted prices of `INLINE_SMALLSLOT=16` and `INLINE_SLOTFLOW` (bisected) |
+| appbench-ext instructions | `1.0946x` | **`1.0885x`** | fft `1.2124x -> 1.1750x` (`VEC_ILV`); lz4 had drifted to `1.1521x` (`SELKNOWN_VEC`, bisected to 81ff714a) and is `1.0628x` again with that knob scoped off x86-64 |
+| ctime-v3 SIZ | `1.109x` | **`1.094x`** | `X64_CONSTRO` (constants to `.rodata`, `.text` -39.2 KB on 12 inputs), `SSE2SHUF`, `SLOTFLOW` |
+| num-bigint SIZ | `1.55x` (`1.588x` 12-25 base) | **`1.309x`** | residual is inlining (`SMALLSLOT`, a paid purchase) and 12.9 KB of per-CGU copies; survivor-aware dedup designed, not built (§11, see Code size) |
+| MEM | `1.145-1.156x` | unchanged | architectural: num-bigint `1.49-1.55x` = serial floor +30 MB, inlining IR +59 MB, CGUs in flight +54 MB over stock's 260 MB (§7) |
+| CMP | `0.967-1.008x` | not re-measured | Linux rebuild loop: warm `0.15x` stock, edit `1.12-1.34x`, cold `2.1-2.6x` ([`history/2026-12-25-compile-time-close.md`](history/2026-12-25-compile-time-close.md)) |
+| correctness | crates sweep pending | tier 3 `--deps pliron`: every fetched crate equal to stock ([`history/2026-12-22-x64-crates-sweep.md`](history/2026-12-22-x64-crates-sweep.md)) | |
+
+`PLIRON_EHRESUME` closed as negative: no x64 workload faster, syn
+`+0.148%` from register moves at the new pad joins (§12).
+
 - **macOS `bench/appbench-ext` (`2d8e925e` verification stack, 5 interleaved rounds, 5/5 OK)**:
   geomean **`wall 1.030x · ins 1.076x · cyc 1.027x`** (vs `1fab892e` `1.048x / 1.112x / 1.042x`):
   `lz4_roundtrip` **`0.998x` wall / `0.996x` cyc** / `1.127x` ins (down from `1.252x` ins),
@@ -791,13 +810,13 @@ column; instructions take the minimum over rounds.
 | ripgrep | 1.032x | 0.991x | 1.093x |
 | rayon (1 worker) | 1.102x | 1.043x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
-| ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x (1.130x at `e3c71e43`, **1.125x**♭) |
+| ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x |
 | image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶) |
 | arrow (polars slot) | 1.355x | 1.010x | 1.311x (1.308x at `6e3202ec`, **1.300x**♯) |
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
 | httparse | 1.173x | 0.943x | 1.187x |
-| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, **1.174x**♭) |
+| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, **1.186x**♭) |
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
 (1.082x), exact **1.142x** (1.177x). Only image's code moved (exact
@@ -918,14 +937,7 @@ tokio's empty `[Waker]` drops (225,602 calls) skip the call: **1.1847x**;
 the other popular crates equal to the instruction, held-out regex -17.9k.
 `PLIRON_INLINE_SLOTFLOW` (another lane, default on) then cost tokio +1.14M
 (1.1889x), and `PLIRON_A64_TLSOUT` (default on: the TLSDESC result in a
-free register, no `mov` out of x0) took 0.79M back: **1.1860x**. Then
-`PLIRON_SHRINKWRAP_FRAME` (default `2`): shrink-wrapping moves the frame
-record with the callee saves, and also places it in functions whose frame
-is the record alone, so an early return is a bare `ret`
-(`<RestoreOnPending as Drop>::drop` returns at once on 440k of 560k
-calls): tokio **1.1741x** (-3.28M), zstd 1.1304x -> **1.1245x**; the
-other six popular crates equal, held-out pulldown -0.115%, html -0.091%,
-protobuf -0.092%, blind-sig -0.066%, none worse.
+free register, no `mov` out of x0) took 0.79M back: **1.1860x**.
 tokio was 1.242x at the 2026-12-22 attribution. Left: `ResetGuard`'s
 glue (`PLIRON_INLINE_CAPSAVE=1` gets tokio -3.84M for csv +0.40%), the
 task-id and coop budget TLS rows.
@@ -2071,7 +2083,22 @@ in the scoreboard and in the linked history files.
   still has ~11.8 KB of byte-identical repeated fmt monomorphs, but
   lowering `XCGU_MONOMIN` grows total text (100: +5.4 KB, 1: +43.6
   KB) because owner defs survive even where copies inline away; the
-  open dedup lever is survivor-aware, not blanket election. Follow-up
+  open dedup lever is survivor-aware, not blanket election. **Survivor-aware
+  dedup was designed and stopped on 2026-12-25 (not built; the documented
+  path if it is revisited):** [`history/2026-12-25-x64-num-bigint.md`](history/2026-12-25-x64-num-bigint.md)
+  §9 and §11.
+  - Elect in stage B through the facts/adopt-digest machinery: the owner is
+    the lowest ordinal whose copy survives stage A.
+  - Prerequisites: a frozen-ABI local linkage class, or the candidate
+    copies treated as exported through stage A. `spec`, the dead-argument
+    rewrites and IPO all specialize `Local` copies.
+  - Survival judged at the end of stage A.
+  - An election verifier: recompute `owner(S) = min{ord : bit(S, ord)}`
+    after codegen, with a must-fail `PLIRON_UNSAFE_` wrong-election probe.
+    `PLIRON_CGUCACHE_CHECK` alone cannot catch a deterministic wrong
+    election.
+  - Crate-disambiguated hidden names for upstream-primitive generics.
+  - Ceiling: x64 num-bigint about -12 KB. Follow-up
   artifact inspection found the cheap half: regex's repeated fmt bodies
   already had elected hidden owners, but `home_copies` kept data-held
   (vtable) copies local for late devirt-inline visibility. Opt-in

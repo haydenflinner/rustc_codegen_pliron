@@ -22,13 +22,10 @@ use cranelift_codegen::ir::{Block, Function, Inst, InstructionData, Opcode, Stac
 use cranelift_codegen::loop_analysis::LoopAnalysis;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-fn movable(func: &Function, i: Inst, loads_only: bool) -> Option<bool> {
+fn movable(func: &Function, i: Inst) -> Option<bool> {
     let d = &func.dfg.insts[i];
     let op = d.opcode();
     if func.dfg.inst_results(i).len() != 1 || op.is_branch() || op.is_call() || op.can_store() || op.other_side_effects() {
-        return None;
-    }
-    if loads_only && !op.can_load() {
         return None;
     }
     if op.can_load() {
@@ -45,53 +42,6 @@ fn movable(func: &Function, i: Inst, loads_only: bool) -> Option<bool> {
 }
 
 pub fn run(func: &mut Function) -> usize {
-    run_with(func, false)
-}
-
-/// Loads of `b` that have a pair partner in `b`: same base value, same
-/// access width of 4, 8 or 16 bytes, offsets exactly one width apart.
-fn pair_loads(func: &Function, b: Block) -> FxHashSet<Inst> {
-    let mut by_key: FxHashMap<(Value, u32), Vec<(i64, Inst)>> = FxHashMap::default();
-    for i in func.layout.block_insts(b) {
-        let InstructionData::Load { opcode, arg, offset, .. } = func.dfg.insts[i] else { continue };
-        let bytes = match opcode {
-            Opcode::Load => func.dfg.value_type(func.dfg.first_result(i)).bytes(),
-            Opcode::Uload32 | Opcode::Sload32 => 4,
-            _ => continue,
-        };
-        if !matches!(bytes, 4 | 8 | 16) {
-            continue;
-        }
-        let base = func.dfg.resolve_aliases(arg);
-        by_key.entry((base, bytes)).or_default().push((i64::from(i32::from(offset)), i));
-    }
-    let mut out = FxHashSet::default();
-    for ((_, bytes), mut v) in by_key {
-        if v.len() < 2 {
-            continue;
-        }
-        v.sort_unstable_by_key(|&(o, _)| o);
-        for w in v.windows(2) {
-            if w[1].0 - w[0].0 == i64::from(bytes) {
-                out.insert(w[0].1);
-                out.insert(w[1].1);
-            }
-        }
-    }
-    out
-}
-
-/// `PLIRON_LOADSINK=1` (step `loadsink`): the same walk for `notrap` loads
-/// alone, pure values staying where they are. tokio's
-/// `<RestoreOnPending as Drop>::drop` reads its `Cell<Budget>` (two bytes)
-/// on entry and the payload byte only on the arm that stores it back: the
-/// `ldrb` ran on the 440k of 560k calls that return at once, and its value
-/// held a register across the arm. LLVM loads it in the arm.
-pub fn run_loads(func: &mut Function) -> usize {
-    run_with(func, true)
-}
-
-fn run_with(func: &mut Function, loads_only: bool) -> usize {
     let cfg = ControlFlowGraph::with_function(func);
     let dt = DominatorTree::with_function(func, &cfg);
     let mut la = LoopAnalysis::new();
@@ -120,31 +70,20 @@ fn run_with(func: &mut Function, loads_only: bool) -> usize {
         if !target_ok.iter().any(|&x| x) {
             continue;
         }
-        // Loads only: a load that could pair with another load of `b`
-        // (`ldp`: same base, same 4/8/16-byte width, offsets one width
-        // apart) stays: sinking one of a pair split zstd's
-        // `BitReaderReversed::refill` `ldp` into two `ldr`s on the path that
-        // reads both.
-        let paired: FxHashSet<Inst> = if loads_only { pair_loads(func, b) } else { FxHashSet::default() };
-        // Loads only: outside loops. Inside them, sunk loads cost zstd's
-        // `encode_sequences` spill traffic (+2.6M with the pair rule).
-        if loads_only && la.innermost_loop(b).is_some() {
-            continue;
-        }
         // Bottom-up: users later in `b` are decided before their defs.
         let mut dest: FxHashMap<Inst, usize> = FxHashMap::default();
         let mut mem_below = false;
         let mut cur = func.layout.prev_inst(t);
         while let Some(i) = cur {
             cur = func.layout.prev_inst(i);
-            let Some(is_load) = movable(func, i, loads_only) else {
+            let Some(is_load) = movable(func, i) else {
                 let op = func.dfg.insts[i].opcode();
                 if op.can_store() || op.is_call() || op.other_side_effects() {
                     mem_below = true;
                 }
                 continue;
             };
-            if is_load && (mem_below || paired.contains(&i)) {
+            if is_load && mem_below {
                 continue;
             }
             let r = func.dfg.first_result(i);
@@ -179,7 +118,7 @@ fn run_with(func: &mut Function, loads_only: bool) -> usize {
                 continue;
             }
             let Some(k) = pick else { continue };
-            if !pliron_cfg::bisect(if loads_only { "loadsink" } else { "guardsink" }) {
+            if !pliron_cfg::bisect("guardsink") {
                 continue;
             }
             dest.insert(i, k);

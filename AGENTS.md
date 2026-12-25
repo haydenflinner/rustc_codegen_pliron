@@ -997,12 +997,18 @@ time, memory, code size, stack frames) in ~20 min and writes
   exact instructions, geomean -0.075%; §5). Test
   `pliron-ir-opt/tests/inline_slotflow.rs`;
   `docs/history/2026-12-25-x64-num-bigint.md` §3.
-- `PLIRON_EHRESUME=1` (opt-in, 2026-12-25, measured mixed; not wasm) —
-  step `ehresume` after `scopedfwd`: an inlined callee's `resume`
-  (`try_call _Unwind_Resume(e)` whose only handler is the site's cleanup
-  pad) is a jump to the pad. num-bigint `_Unwind_Resume` references 206 ->
-  105 but .text -27 B (moves on the new edges); 8-app syn +0.14%. Tests
-  `pliron-clif-opt/tests/ehresume.rs`, stanza `ehresume`.
+- `PLIRON_EHRESUME=1` (opt-in, 2026-12-25; closed as a measured negative;
+  not wasm) — step `ehresume` after `scopedfwd`: an inlined callee's
+  `resume` (`try_call _Unwind_Resume(e)` whose only handler is the site's
+  cleanup pad) is a jump to the pad. The deleted calls never run, so it
+  saves no instruction. Making the pad a normal-flow join re-splits
+  loop-carried values: x64 syn_parse +0.148% (`token_stream`,
+  `TokenBuffer::recursive_new`: +2.1M register moves), toml +0.089%,
+  nothing faster. Its only win is size: 8-app `.text` -0.26%, num-bigint
+  `_Unwind_Resume` references 206 -> 105. Candidate predicate, unmeasured:
+  skip pads that are exception successors of in-loop invokes. Tests
+  `pliron-clif-opt/tests/ehresume.rs`, stanza `ehresume`;
+  `docs/history/2026-12-25-x64-num-bigint.md` §12.
 - `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT` (vendored, aarch64,
   default on since 2026-12-25, `=0` off each; fdeflate's literal decode, a
   pair) — `NARROWADD` (lowering, `iadd_narrow_src`/`isub_narrow_src`): an
@@ -1115,7 +1121,10 @@ time, memory, code size, stack frames) in ~20 min and writes
   `PLIRON_UNROLL_NULLFOLD`, `PLIRON_LDFWD_PUN` (default on since
   2026-12-23, `=0` off each) and `PLIRON_LOOPVEC_CONV` (default `8` since
   then, `=4` the old cap; interleaved vectorization phases 1 and 2).
-  `SELKNOWN_VEC` (`edgeknown::vec_loop_conds`): `selknown` folds a select
+  `SELKNOWN_VEC` (`edgeknown::vec_loop_conds`; not on x86-64 since
+  2026-12-25, `PLIRON_SELKNOWN_VEC_X64=1` turns it on there: x64
+  appbench-ext lz4 +8.4% (`compress_internal` +10.6%), regex_search +1.0%,
+  nothing better; history 2026-12-25-x64-num-bigint §13): `selknown` folds a select
   on a loop's exit condition in a lane loop (innermost, no call, no
   vector or >64-bit value), `jumpthread::remove_dead_webs` drops the dead
   param/select webs left at those headers, and step `mintrip2` counts a
@@ -1426,8 +1435,7 @@ time, memory, code size, stack frames) in ~20 min and writes
   -0.8%, regex -0.18%, the rest equal
   (`docs/history/2026-11-17-demanded-bits.md`). `clif-check codegen`
   also reports `ext` (standalone narrow extensions).
-- `PLIRON_SHRINKWRAP` (aarch64, vendored Cranelift; default on since
-  2026-11-17, `=0` off) — callee
+- `PLIRON_SHRINKWRAP=1` (opt-in, aarch64; vendored Cranelift) — callee
   saves and frame allocation move to the nearest closed dominator of the
   blocks that need them (`VCode::pliron_shrink_wrap`), after a CLIF
   live-range split at that block (`Context::shrink_split`) that runs only
@@ -1436,19 +1444,7 @@ time, memory, code size, stack frames) in ~20 min and writes
   (`PLIRON_SHRINKWRAP_LEAF=1` / `_COLD=1` drop the first two rules).
   `PLIRON_SHRINKWRAP_FNS=lo..hi` limits it to functions whose content
   hash is in range (bisecting; `PLIRON_SHRINKWRAP_DEBUG` prints hashes).
-  Stanza `shrinkwrap`; PARITY item 10. The frame record stayed at the
-  entry: `PLIRON_SHRINKWRAP_FRAME` (default `2` since 2026-12-25, `=0`
-  off, `=1` only where callee saves move) moves it to the save block too, and a return before it is a bare `ret` (not with pointer
-  authentication, stack arguments, or fp/lr allocated before the save
-  block). tokio's `<RestoreOnPending as Drop>::drop` returns at once on
-  440k of 560k calls through `stp x29, x30; mov x29, sp; .. ldp; ret`
-  (LLVM `ldrb; cbz; ret`): tokio exact 1.1860x -> 1.1741x (-3.28M), the
-  other seven popular crates equal, held-out within 13k (pulldown
-  -12.8k). `=2` also takes functions whose frame is the record alone
-  (calls, no callee saves): zstd 1.1304x -> 1.1245x, held-out html -84k,
-  protobuf -56k, pulldown -40k, blind-sig -21k, none worse. Tests
-  `aarch64_swframe.rs`, `aarch64_swframe2.rs`, stanza `shrinkwrap`
-  (`unwind.rs`); `docs/history/2026-12-25-tokio-undefmemset.md` §10-11.
+  Stanza `shrinkwrap`; PARITY item 10.
 - `PLIRON_UNDEFPHI=1` (opt-in, not ready; PARITY item 10) — a block
   parameter whose inputs are one dominating value or the lowering's
   undefined zeros becomes that value (`pliron_clif_opt::undefphi`, run
@@ -3171,13 +3167,6 @@ time, memory, code size, stack frames) in ~20 min and writes
   reads them. Exact counts: html -0.046%, but compression +1.62% and
   pulldown +0.55% (loads +294k / +262k in their hottest functions: not
   yet understood). Tests `pliron-clif-opt/tests/guardsink.rs`.
-  `PLIRON_LOADSINK=1` (opt-in, 2026-12-25, measured mixed; step
-  `loadsink` after it) is the same walk for `notrap` loads alone, outside
-  loops, a load with an `ldp` partner staying (tokio's
-  `RestoreOnPending::drop` loaded its payload byte on entry for the slow
-  arm's store): tokio -0.79M, but zstd +0.57M (`encode_sequences` saves
-  one more callee-saved pair). Test `pliron-clif-opt/tests/loadsink.rs`;
-  history `2026-12-25-tokio-undefmemset.md` §13.
 - `PLIRON_TAILARGCOPY` (default on since 2026-11-22, `=0` off; vendored
   Cranelift) — `arg_detach` for `return_call` too: a tail call's
   multi-use arguments are copied into fresh vregs so the long-lived value
