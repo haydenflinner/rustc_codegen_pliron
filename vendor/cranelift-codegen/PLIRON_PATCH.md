@@ -5685,3 +5685,16 @@ warm rebuild with the fix). Not a knob: the serialized form is a cache
 input, not a transform. Test `pliron-clif-opt/tests/memflags_canonical.rs`
 (fails without the change). Upstream has the same order dependence in its
 `incremental-cache` keys' serialized blobs.
+
+## FASTCC set replay for the embedder's compile cache (2026-12-25, `PLIRON_CODECACHE`)
+
+`machinst/abi.rs`: `PlironRegSet` derives `PartialEq`, `Eq`, `Hash` and,
+under `enable-serde`, `Serialize`/`Deserialize` (regalloc2's `PRegSet`
+already does). Three functions, exported from `lib.rs`:
+`pliron_fastcc_written_peek` (the set the function compiled since
+`pliron_fastcc_begin` recorded, without taking it), `pliron_fastcc_replay`
+(record a set as `VCode::emit` would) and `pliron_fastcc_active` (whether
+the thread is between `begin` and `end`). pliron-clif-opt's
+`codecache` stores a compile's written set next to its code and replays
+it on a hit, so the FASTCC phase sees the same sets whether a callee was
+compiled or replayed. No change to what a compile does.

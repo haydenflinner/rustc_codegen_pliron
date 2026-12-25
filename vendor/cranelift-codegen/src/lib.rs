@@ -57,7 +57,10 @@ pub use crate::machinst::pliron_emitcse_shared_slot_selftest;
 // PLIRON: placement phase knob (`PLIRON_PLACE_PHASE`, measurement aid).
 pub use crate::machinst::pliron_place_phase;
 // PLIRON: FASTCC per-callee clobber sets (`machinst/abi.rs`).
-pub use crate::machinst::{PlironRegSet, pliron_fastcc_begin, pliron_fastcc_end};
+pub use crate::machinst::{
+    PlironRegSet, pliron_fastcc_active, pliron_fastcc_begin, pliron_fastcc_end, pliron_fastcc_replay,
+    pliron_fastcc_written_peek,
+};
 /// PLIRON: regalloc2 decision logging for the next allocations on this thread.
 pub use regalloc2::set_explain as ra_set_explain;
 /// PLIRON: block placement (`machinst/placement.rs`), exported for the

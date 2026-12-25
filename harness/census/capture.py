@@ -32,7 +32,8 @@ instead (`perf record -e instructions:u -c 2000000 --call-graph fp`, the
 census recipe in README.md; build the backend with frame pointers).
 `--cache DIR` keeps the step cache in DIR across runs instead (a second
 run with the same DIR is a rebuild with every function's steps cached).
-`--backend` defaults to the release dylib of this tree. Arguments after
+`--log FILE` keeps rustc's stderr (with `PLIRON_TRACE`, the backend's
+log), `--out DIR` the out-dir (with `--reps N`, `FILE.i`/`DIR.i`). `--backend` defaults to the release dylib of this tree. Arguments after
 `--` are appended to the rustc line (a later `-C debuginfo=0` overrides
 the captured one; an `--emit=` replaces cargo's: `--emit=metadata` is the
 frontend alone).
@@ -166,7 +167,7 @@ def out_hash(outdir):
     return h.hexdigest()[:16], files
 
 
-def measure(name, backend, kv, record=None, extra=(), keep_cache=None):
+def measure(name, backend, kv, record=None, extra=(), keep_cache=None, keep_log=None, keep_out=None):
     c = load(name)
     od = tempfile.mkdtemp(prefix=f"census-{name}-")
     cache = keep_cache or tempfile.mkdtemp(prefix="census-cache-")
@@ -214,16 +215,22 @@ def measure(name, backend, kv, record=None, extra=(), keep_cache=None):
                     res["user_s"] = float(w[2])
         os.remove(sf)
     res["hash"], res["files"] = out_hash(od)
-    shutil.rmtree(od)
+    if keep_out:
+        shutil.rmtree(keep_out, ignore_errors=True)
+        shutil.move(od, keep_out)
+    else:
+        shutil.rmtree(od)
     if not keep_cache:
         shutil.rmtree(cache)
-    if not r.returncode:
+    if keep_log:
+        shutil.move(log, keep_log)
+    elif not r.returncode:
         os.remove(log)
     return res
 
 
 def parse(args):
-    backend, reps, record, kv, rest, cache = default_backend(), 1, None, {}, [], None
+    backend, reps, record, kv, rest, cache, keep_log, keep_out = default_backend(), 1, None, {}, [], None, None, None
     if "--" in args:
         i = args.index("--")
         args, rest = args[:i], args[i + 1:]
@@ -237,6 +244,10 @@ def parse(args):
             record = next(it)
         elif a == "--cache":
             cache = os.path.abspath(next(it))
+        elif a == "--log":
+            keep_log = os.path.abspath(next(it))
+        elif a == "--out":
+            keep_out = os.path.abspath(next(it))
         elif "=" in a and not a.startswith("-"):
             k, v = a.split("=", 1)
             kv[k] = v
@@ -246,7 +257,7 @@ def parse(args):
         sys.exit("no release backend: cargo build --release, or --backend SO|stock")
     if backend != "stock":
         backend = os.path.abspath(backend)
-    return backend, reps, record, kv, rest, cache
+    return backend, reps, record, kv, rest, cache, keep_log, keep_out
 
 
 def main():
@@ -264,7 +275,7 @@ def main():
         sys.exit(f"unknown crate {name}; known: {', '.join(CRATES)}")
     if op == "setup":
         return setup(name)
-    backend, reps, record, kv, extra, cache = parse(sys.argv[3:])
+    backend, reps, record, kv, extra, cache, keep_log, keep_out = parse(sys.argv[3:])
     if op == "cmd":
         c = load(name)
         env = " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(c["env"].items()))
@@ -273,7 +284,9 @@ def main():
               + shlex.join(replay_argv(c, "@OUTDIR@", backend, extra)).replace("@OUTDIR@", '"$OUTDIR"'))
         return
     for i in range(reps):
-        r = measure(name, backend, kv, record, extra, cache)
+        r = measure(name, backend, kv, record, extra, cache,
+                    keep_log and (keep_log if reps == 1 else f"{keep_log}.{i}"),
+                    keep_out and (keep_out if reps == 1 else f"{keep_out}.{i}"))
         r.pop("files")
         print(json.dumps({"crate": name, "backend": os.path.basename(backend), "extra": extra,
                           **{k: v for k, v in kv.items()}, **r}), flush=True)

@@ -181,7 +181,7 @@ impl StatDelta {
 /// un-run a step. Bisection is a debugging tool; keep it exact by
 /// turning both cache tiers off while `PLIRON_OPT_BISECT` is set.
 // r[impl par.cache.bypass]
-fn bisecting() -> bool {
+pub(crate) fn bisecting() -> bool {
     static B: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| crate::config::bisect_limit().is_some());
     *B
@@ -568,7 +568,7 @@ fn dir() -> Option<&'static Path> {
     DIR.as_deref()
 }
 
-fn log(what: &str) {
+pub(crate) fn log(what: &str) {
     if pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::stepcache", tracing::Level::INFO)
     {
@@ -595,16 +595,16 @@ fn log_fn(what: &str, p: &Pipe) {
 /// without SHA instructions (i7-7700: 15.3G of polars_core's
 /// 2,022G was its software rounds). Lengths are framed by the callers,
 /// as before (`stencil_hash` writes the buffer's length ahead of it).
-struct Sha(xxhash_rust::xxh3::Xxh3, xxhash_rust::xxh3::Xxh3);
+pub(crate) struct Sha(xxhash_rust::xxh3::Xxh3, xxhash_rust::xxh3::Xxh3);
 
 impl Sha {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Sha(
             xxhash_rust::xxh3::Xxh3::with_seed(0x9e37_79b9_7f4a_7c15),
             xxhash_rust::xxh3::Xxh3::with_seed(0xc2b2_ae3d_27d4_eb4f),
         )
     }
-    fn finish32(&self) -> [u8; 32] {
+    pub(crate) fn finish32(&self) -> [u8; 32] {
         let mut r = [0u8; 32];
         r[..16].copy_from_slice(&self.0.digest128().to_le_bytes());
         r[16..].copy_from_slice(&self.1.digest128().to_le_bytes());
@@ -659,7 +659,7 @@ fn seq_hash<I: Hash>(h: &mut Sha, items: impl IntoIterator<Item = I>) {
 /// same bytes — and keys are content addresses, so a scheme change
 /// costs one invalidation, never correctness. The length prefix keeps
 /// the frame self-delimiting.
-fn stencil_hash(h: &mut Sha, st: &FunctionStencil) {
+pub(crate) fn stencil_hash(h: &mut Sha, st: &FunctionStencil) {
     // The serialization buffer is reused across functions (thread-
     // local): a fresh `to_allocvec` per function is malloc/free churn
     // on the hit path's hottest walk. `to_extend` appends at memcpy
@@ -1022,7 +1022,7 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
 }
 
 // r[impl par.cache.layout]
-fn file_path(kind: &str, k: &[u8; 32]) -> Option<PathBuf> {
+pub(crate) fn file_path(kind: &str, k: &[u8; 32]) -> Option<PathBuf> {
     let hex: String = k.iter().map(|b| format!("{b:02x}")).collect();
     Some(dir()?.join(kind).join(&hex[..2]).join(format!("{hex}.bin")))
 }
@@ -1052,7 +1052,7 @@ fn evict_cap() -> usize {
 
 /// Best-effort mtime refresh — the LRU input eviction reads. Failure
 /// (locking, permissions) is fine: the file merely ages.
-fn touch(p: &Path) {
+pub(crate) fn touch(p: &Path) {
     if let Ok(f) = std::fs::OpenOptions::new().write(true).open(p) {
         let _ = f.set_modified(std::time::SystemTime::now());
     }
@@ -1076,7 +1076,7 @@ fn walk_files(d: &Path, out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>) {
     }
 }
 
-fn evict_scan() {
+pub(crate) fn evict_scan() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let cap = evict_cap();
@@ -1101,6 +1101,7 @@ fn evict_scan() {
         let mut files = Vec::new();
         walk_files(&root.join("pipe"), &mut files);
         walk_files(&root.join("step"), &mut files);
+        walk_files(&root.join("code"), &mut files);
         let total: u64 = files.iter().map(|f| f.1).sum();
         if total <= cap as u64 {
             let _ = std::fs::write(&marker, b"");

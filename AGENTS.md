@@ -1310,6 +1310,25 @@ time, memory, code size, stack frames) in ~20 min and writes
   2026-12-21 they were not: `=0` A/B builds could replay entries made
   with the knob on (`PUNROLL_COUNTED_WASM=0` and `WASM_DIV64=0` gave the
   default module).
+- `PLIRON_CODECACHE=1` (opt-in, 2026-12-25; compile time only, objects
+  identical) — the step cache's compile tier
+  (`pliron_clif_opt::codecache`, `$PLIRON_CACHE_DIR/code/`): a function's
+  Cranelift compile (machine code, relocations, unwind and frame
+  information, the FASTCC written set, debug slot variables) is replayed
+  when its final CLIF (full stencil, name, external names by raw index,
+  `base_srcloc`), the ISA and its flags, every `PLIRON_*` variable but the
+  caches' own and pure reporting (`codecache::IGNORED`), the thread state
+  `compile_job` sets (vector width, FASTCC callee table, ...) and both build
+  ids (`PLIRON_BUILD_ID`, and pliron-clif-lower's `PLIRON_LOWER_BUILD_ID`,
+  which also covers vendored regalloc2) equal the stored compile's. Off
+  under tracing, remarks, checkers and any reporting-named knob (`_DEBUG`,
+  `_STATS`, ...: `codecache::bypassed`), and under `PLIRON_OPT_BISECT`.
+  `PLIRON_CODECACHE_CHECK=1` compiles on each hit anyway and panics if the
+  entry differs (the oracle; stanza `codecache`). With `PLIRON_TRACE_FILE`
+  each compile writes a `codecache-hit`/`-miss` line. ripgrep's crate,
+  macOS, objects only: warm rebuild 79.1G -> 63.0G (stock 94.7G), cold
+  +5.6G (+3.5%, one more file a function: mostly file-system time)
+  (`docs/history/2026-12-25-rebuild-front.md`).
 - `PLIRON_ANMEMO` (vendored Cranelift, default on, `=0` off) — a
   per-thread memo of the last CFG, dominator tree and loop analysis,
   reused when a step's function has exactly the same edge list

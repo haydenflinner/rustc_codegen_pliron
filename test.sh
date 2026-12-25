@@ -1447,6 +1447,32 @@ t_lowerfree() {
   diff <($out/lowerfree-stock$exe 2>&1 | sed -E "$tid") <($out/lowerfree$exe 2>&1 | sed -E "$tid")
 }
 
+t_codecache() {
+  # PLIRON_CODECACHE: the step cache's compile tier replays a function's
+  # stored machine code when its final CLIF, ISA, PLIRON_* environment and
+  # thread state are those of the stored compile. The objects of a cold
+  # build with it, of a warm rebuild that replays every compile, and of a
+  # -g pair must be byte-identical to the tier-off build's; the warm build
+  # must replay (no compile); and PLIRON_CODECACHE_CHECK=1 compiles on each
+  # hit and panics if a stored entry differs from the fresh compile.
+  local f d
+  for g in "" "-g"; do
+    d=$out/codecache$g
+    rm -rf $d && mkdir -p $d
+    PLIRON_CACHE_DIR=$d/off-cache rustc $BE --edition 2024 -O $g -C codegen-units=8 --emit obj --out-dir $d/off tests/std/main.rs || return 1
+    PLIRON_CODECACHE=1 PLIRON_CACHE_DIR=$d/cache rustc $BE --edition 2024 -O $g -C codegen-units=8 --emit obj --out-dir $d/cold tests/std/main.rs || return 1
+    PLIRON_CODECACHE=1 PLIRON_CACHE_DIR=$d/cache PLIRON_TRACE_FILE=$d/warm.trace rustc $BE --edition 2024 -O $g -C codegen-units=8 --emit obj --out-dir $d/warm tests/std/main.rs || return 1
+    PLIRON_CODECACHE=1 PLIRON_CODECACHE_CHECK=1 PLIRON_CACHE_DIR=$d/cache rustc $BE --edition 2024 -O $g -C codegen-units=8 --emit obj --out-dir $d/check tests/std/main.rs 2> $d/check.log || { grep -E "error|panicked|codecache" $d/check.log | head -5 >&2; return 1; }
+    grep -q " codecache-hit " $d/warm.trace || { echo "codecache$g: the warm build replayed nothing" >&2; return 1; }
+    ! grep -q " codecache-miss " $d/warm.trace || { echo "codecache$g: the warm build compiled $(grep -c ' codecache-miss ' $d/warm.trace) functions" >&2; return 1; }
+    for f in $d/off/*.o; do
+      for v in cold warm check; do
+        cmp $f $d/$v/${f##*/} || { echo "codecache$g: ${f##*/} differs in the $v build" >&2; return 1; }
+      done
+    done
+  done
+}
+
 t_dbgcompact() {
   # PLIRON_DBGCOMPACT drops the source locations nothing names after the
   # IR passes and renumbers the rest in order: a -g build's objects (DWARF
@@ -3454,6 +3480,7 @@ want xfactsplugin && t_xfactsplugin
 want deadfree && t_deadfree
 want lowerfree && t_lowerfree
 want dbgcompact && t_dbgcompact
+want codecache && t_codecache
 want ircompact && t_ircompact
 want constinter && t_constinter
 want lowerfree-wasm && t_lowerfree_wasm

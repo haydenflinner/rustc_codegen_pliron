@@ -1332,9 +1332,11 @@ fn run_job_inner(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &Job
         if let Some(fid) = j.copyleaf {
             copyleaf_apply(&mut clctx.func, fid, sh, &j.name);
         }
+        let fcc_extra = pliron_clif_opt::codecache::on()
+            .then(|| pliron_clif_opt::codecache::fcc_bytes(&fcc.callees));
         cranelift_codegen::pliron_fastcc_begin(std::mem::take(&mut fcc.callees));
         let end = End;
-        compile_job(j, clctx, sh);
+        compile_job(j, clctx, sh, fcc_extra.as_deref());
         std::mem::forget(end);
         fcc.written = cranelift_codegen::pliron_fastcc_end();
         j.fcc = Some(fcc);
@@ -1539,7 +1541,7 @@ fn run_job_inner(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &Job
         }
         return;
     }
-    compile_job(j, clctx, sh);
+    compile_job(j, clctx, sh, None);
 }
 
 /// `PLIRON_IVSR=2`: replace `func` by its `ivsr` rewrite when that compiles
@@ -1556,7 +1558,16 @@ fn ivsr_pick(func: &mut ir::Function, sh: &JobShared, n: &str) {
 
 /// The Cranelift half of [`run_job`]: compile `clctx.func` (the job's
 /// optimized CLIF) and store the code in `j`.
-fn compile_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobShared) {
+///
+/// `fcc_extra`: the FASTCC callee table installed for this compile,
+/// serialized for the compile cache's key (`None` outside FASTCC or with
+/// the cache off).
+fn compile_job(
+    j: &mut FnJob,
+    clctx: &mut cranelift_codegen::Context,
+    sh: &JobShared,
+    fcc_extra: Option<&[u8]>,
+) {
     let n = j.name.as_str();
     let tron = pliron_cfg::tracing_on();
     // Panics inside Cranelift (verifier, egraph, regalloc asserts)
@@ -1634,6 +1645,70 @@ fn compile_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobSh
             cranelift_codegen::pliron_set_thread_vector_width(self.0);
             cranelift_codegen::pliron_set_thread_vector_ret(self.1);
         }
+    }
+    // `PLIRON_CODECACHE` (opt-in): replay a stored compile of exactly
+    // this function, ISA, environment and thread state
+    // (`pliron_clif_opt::codecache`, whose comment says what the key
+    // covers). The key is taken here, after the last change to
+    // `clctx.func` before the compile.
+    let tcc = std::time::Instant::now();
+    let cc_key = pliron_clif_opt::codecache::on().then(|| {
+        let mut extra: Vec<u8> = Vec::with_capacity(64);
+        extra.extend_from_slice(env!("PLIRON_LOWER_BUILD_ID").as_bytes());
+        extra.extend_from_slice(&(vec_move_bits as u32).to_le_bytes());
+        extra.extend_from_slice(&j.target_features.to_le_bytes());
+        extra.extend_from_slice(&[
+            sh.x64 as u8,
+            wide_vec_ret as u8,
+            clctx.want_disasm as u8,
+            sh.dbg as u8,
+            cranelift_codegen::pliron_div64_keep() as u8,
+            cranelift_codegen::pliron_div32_keep() as u8,
+            cranelift_codegen::pliron_fastcc_active() as u8,
+        ]);
+        if let Some(t) = fcc_extra {
+            extra.extend_from_slice(&(t.len() as u64).to_le_bytes());
+            extra.extend_from_slice(t);
+        }
+        (
+            pliron_clif_opt::codecache::key(&clctx.func, fn_isa, &extra),
+            pliron_clif_opt::codecache::params_hash(&clctx.func),
+        )
+    });
+    CC_CHECK.with(|c| *c.borrow_mut() = None);
+    let cc_hit = cc_key.as_ref().and_then(|(k, _)| pliron_clif_opt::codecache::get(k));
+    if cc_key.is_some() {
+        pliron_cfg::trace(
+            if cc_hit.is_some() { "codecache-hit" } else { "codecache-miss" },
+            tcc.elapsed().as_secs_f64() * 1e3,
+            n,
+        );
+    }
+    if let Some(e) = cc_hit {
+        if !pliron_clif_opt::codecache::check() {
+            if explain {
+                cranelift_codegen::ra_set_explain(false);
+            }
+            drop(_scomp);
+            let dcomp = tcomp.elapsed();
+            *j.stats.timing.entry("*compile*").or_default() += dcomp;
+            pliron_cfg::trace("*compile*", dcomp.as_secs_f64() * 1e3, n);
+            if cranelift_codegen::pliron_fastcc_active() {
+                cranelift_codegen::pliron_fastcc_replay(e.written);
+            }
+            if sh.dbg {
+                j.dbg_vars = e.dbg_vars;
+            }
+            j.code = Some(e.code);
+            if sh.shed {
+                j.shed(std::mem::replace(&mut clctx.func.params, ir::function::FunctionParameters::new()));
+            } else {
+                j.func = std::mem::replace(&mut clctx.func, ir::Function::new());
+            }
+            clctx.clear();
+            return;
+        }
+        CC_CHECK.with(|c| *c.borrow_mut() = Some(e));
     }
     // r[impl clif.lower.vecretry]
     let mut vec_retry = 0;
@@ -1760,6 +1835,11 @@ fn compile_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobSh
     {
         j.dbg_vars = Some(dbg_slot_vars(&clctx.func, code));
     }
+    if let Some((k, ph)) = &cc_key
+        && let Some(code) = &j.code
+    {
+        cc_store(j, clctx, sh, k, ph, code);
+    }
     if sh.shed && j.code.is_some() {
         j.shed(std::mem::replace(&mut clctx.func.params, ir::function::FunctionParameters::new()));
     } else {
@@ -1769,6 +1849,50 @@ fn compile_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobSh
     // func — drop them like `clear_context` did so the next job's
     // compile doesn't verify against a stale cfg.
     clctx.clear();
+}
+
+thread_local! {
+    /// `PLIRON_CODECACHE_CHECK`: the entry a hit found, compared with the
+    /// fresh compile in `cc_store`.
+    static CC_CHECK: std::cell::RefCell<Option<pliron_clif_opt::codecache::Entry>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `PLIRON_CODECACHE`: store what this compile produced under `k`. Refused
+/// when the compile changed the function's external-name table (`ph` is
+/// its hash before): a hit keeps the pre-compile table, and emission
+/// resolves relocations through it. Under `PLIRON_CODECACHE_CHECK` an
+/// entry found at lookup is compared instead.
+fn cc_store(
+    j: &FnJob,
+    clctx: &cranelift_codegen::Context,
+    sh: &JobShared,
+    k: &[u8; 32],
+    ph: &[u8; 32],
+    code: &cranelift_codegen::CompiledCode,
+) {
+    use pliron_clif_opt::codecache as cc;
+    let t0 = std::time::Instant::now();
+    let found = CC_CHECK.with(|c| c.borrow_mut().take());
+    if cc::params_hash(&clctx.func) != *ph {
+        cc::REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(found.is_none(), "codecache check: `{}` hit an entry its compile cannot store", j.name);
+        return;
+    }
+    let e = cc::Entry {
+        code: code.clone(),
+        written: cranelift_codegen::pliron_fastcc_active()
+            .then(cranelift_codegen::pliron_fastcc_written_peek)
+            .flatten(),
+        dbg_vars: sh.dbg.then(|| j.dbg_vars.clone().unwrap_or_else(|| dbg_slot_vars(&clctx.func, code))),
+    };
+    let t1 = std::time::Instant::now();
+    match found {
+        Some(f) => assert!(f == e, "codecache check: stored compile of `{}` differs from a fresh one", j.name),
+        None => cc::put(k, &e),
+    }
+    pliron_cfg::trace("codecache-entry", (t1 - t0).as_secs_f64() * 1e3, &j.name);
+    pliron_cfg::trace("codecache-put", t1.elapsed().as_secs_f64() * 1e3, &j.name);
 }
 
 /// `PLIRON_FASTCC=1`: a private calling convention for local functions,

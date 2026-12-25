@@ -1199,7 +1199,8 @@ std::thread_local! {
 
 /// PLIRON: an opaque set of machine registers a compiled function may
 /// write (FASTCC, see the comment above).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "enable-serde", derive(serde_derive::Serialize, serde_derive::Deserialize))]
 pub struct PlironRegSet(PRegSet);
 
 impl PlironRegSet {
@@ -1234,6 +1235,26 @@ pub fn pliron_fastcc_begin(callees: impl IntoIterator<Item = ((u32, u32), Pliron
 pub fn pliron_fastcc_end() -> Option<PlironRegSet> {
     PLIRON_FASTCC_CALLEES.with(|c| *c.borrow_mut() = None);
     PLIRON_FASTCC_WRITTEN.with(|c| c.take()).map(PlironRegSet)
+}
+
+/// PLIRON: FASTCC — the set the function compiled since
+/// [`pliron_fastcc_begin`] recorded so far, without taking it (the
+/// embedder's compile cache stores it next to the code).
+pub fn pliron_fastcc_written_peek() -> Option<PlironRegSet> {
+    PLIRON_FASTCC_WRITTEN.with(|c| c.get()).map(PlironRegSet)
+}
+
+/// PLIRON: FASTCC — record `set` as what the function compiled since
+/// [`pliron_fastcc_begin`] writes, as `VCode::emit` would have: the
+/// embedder's compile cache replays a stored compile instead of running it.
+pub fn pliron_fastcc_replay(set: Option<PlironRegSet>) {
+    PLIRON_FASTCC_WRITTEN.with(|c| c.set(set.map(|s| s.0)));
+}
+
+/// PLIRON: FASTCC — whether this thread is between `begin` and `end`, for
+/// the embedder (its compile cache keys on it).
+pub fn pliron_fastcc_active() -> bool {
+    pliron_fastcc_recording()
 }
 
 /// PLIRON: FASTCC — whether this thread is between `begin` and `end`.
