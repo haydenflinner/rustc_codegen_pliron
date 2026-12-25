@@ -1420,21 +1420,43 @@ pub fn live_regions(
     rpar: &pliron::cols::ColMap<Ptr<BasicBlock>, Ptr<BasicBlock>>,
 ) -> FxHashMap<Block, Ptr<BasicBlock>> {
     let mut out = FxHashMap::default();
-    let lca = |a: Ptr<BasicBlock>, b: Ptr<BasicBlock>| -> Option<Ptr<BasicBlock>> {
-        let mut anc = Vec::new();
-        let mut x = Some(a);
-        while let Some(r) = x {
-            if anc.len() > 64 {
-                break;
-            }
-            anc.push(r);
-            x = rpar.get(r).copied().filter(|&q| q != r);
+    // `anc` holds the ancestor chain of `anc_of`, rebuilt only when the
+    // running region changes: most instructions of a block share its
+    // region, and the chain was a fresh `Vec` per instruction.
+    let mut anc: Vec<Ptr<BasicBlock>> = Vec::new();
+    let mut anc_of: Option<Ptr<BasicBlock>> = None;
+    // The last pair asked and its answer: a block mixing a helper's
+    // instructions with its caller's asks the same pair again and again.
+    let mut last: Option<(Ptr<BasicBlock>, Ptr<BasicBlock>, Option<Ptr<BasicBlock>>)> = None;
+    let mut lca = |a: Ptr<BasicBlock>, b: Ptr<BasicBlock>| -> Option<Ptr<BasicBlock>> {
+        if a == b {
+            return Some(a);
         }
+        if let Some((la, lb, lr)) = last
+            && la == a
+            && lb == b
+        {
+            return lr;
+        }
+        if anc_of != Some(a) {
+            anc.clear();
+            let mut x = Some(a);
+            while let Some(r) = x {
+                if anc.len() > 64 {
+                    break;
+                }
+                anc.push(r);
+                x = rpar.get(r).copied().filter(|&q| q != r);
+            }
+            anc_of = Some(a);
+        }
+        let mut res = None;
         let mut y = Some(b);
         let mut n = 0;
         while let Some(r) = y {
             if anc.contains(&r) {
-                return Some(r);
+                res = Some(r);
+                break;
             }
             n += 1;
             if n > 64 {
@@ -1442,7 +1464,8 @@ pub fn live_regions(
             }
             y = rpar.get(r).copied().filter(|&q| q != r);
         }
-        None
+        last = Some((a, b, res));
+        res
     };
     'blk: for b in func.layout.blocks() {
         let mut reg: Option<Ptr<BasicBlock>> = None;
