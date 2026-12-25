@@ -37,14 +37,14 @@ pub struct Loc {
 
 /// A lexical block (`DW_TAG_lexical_block`): a `{ ... }` scope whose
 /// variables a debugger shows only while the pc is in its code.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Hash)]
 pub struct Block {
     /// The enclosing block; 0 = the function body.
     pub parent: u32,
 }
 
 /// A function as debug info names it (`DW_TAG_subprogram`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Hash)]
 pub struct Sub {
     /// Name with generic args, e.g. `push<u8>` (LLVM's: the path is `ns`).
     pub name: String,
@@ -58,7 +58,7 @@ pub struct Sub {
 
 /// A type as DWARF describes it, built on the rustc side from the layout.
 /// Type ids index [`DbgInfo::types`]; 0 means `void`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub enum Type {
     /// `DW_TAG_base_type`; `enc` is a `DW_ATE_*` value.
     Base { name: String, size: u32, enc: u8 },
@@ -81,14 +81,14 @@ pub enum Type {
     Enum { name: String, size: u32, align: u32, tag: (u32, u32), variants: Vec<Variant> },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Variant {
     pub name: String,
     pub discr: Option<u64>,
     pub fields: Vec<Field>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Field {
     pub name: String,
     pub ty: u32,
@@ -96,7 +96,7 @@ pub struct Field {
 }
 
 /// A source variable (`DW_TAG_variable` / `DW_TAG_formal_parameter`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Var {
     pub name: String,
     pub ty: u32,
@@ -110,7 +110,7 @@ pub struct Var {
 }
 
 /// A `static` (`DW_TAG_variable` at CU level, located by its symbol).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Global {
     /// Name, e.g. `COUNTER`, in namespaces `ns` (`my_crate`).
     pub name: String,
@@ -125,7 +125,7 @@ pub struct Global {
 /// "Variable `var` lives `offset` bytes into an alloca" (rustc's
 /// `dbg_var_addr`), as seen at `loc`. `derefs`: then follow a pointer,
 /// adding each offset (by-reference captures and arguments).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Decl {
     pub var: u32,
     pub loc: u32,
@@ -271,6 +271,57 @@ impl DbgInfo {
         self.locs.push(l);
         self.loc_ids.insert(l, i);
         i
+    }
+
+    /// Every field that reaches the object, for the CGU tier's key
+    /// (`src/cgucache.rs`). The destructure is exhaustive on purpose: a
+    /// new field must be classified here before the backend builds.
+    /// `alloca_decls` is keyed by `Value`, which only the module encoder
+    /// can number (`lto_ir::encode_module_key` writes it next to each
+    /// alloca); the intern maps are derived from the vectors they index.
+    pub fn key_hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        use std::hash::Hash;
+        let DbgInfo {
+            cu_name,
+            comp_dir,
+            producer,
+            files,
+            file_ids: _,
+            subs,
+            blocks,
+            scopes,
+            scope_ids: _,
+            locs,
+            loc_ids: _,
+            fn_sub,
+            types,
+            tparams,
+            vars,
+            globals,
+            decls,
+            alloca_decls: _,
+            groups,
+            keep_slots,
+            optimized,
+            pieces,
+            values,
+        } = self;
+        (cu_name, comp_dir, producer, files).hash(h);
+        (subs, blocks, scopes, locs).hash(h);
+        let mut fs: Vec<(&String, &u32)> = fn_sub.iter().collect();
+        fs.sort_unstable();
+        fs.hash(h);
+        types.hash(h);
+        let mut tp: Vec<(&u32, &Vec<(String, u32)>)> = tparams.iter().collect();
+        tp.sort_unstable();
+        tp.hash(h);
+        (vars, globals, decls, groups, keep_slots, optimized, values).hash(h);
+        let p = pieces.lock().unwrap();
+        let Pieces { list, ids: _, labelled } = &*p;
+        list.hash(h);
+        let mut l: Vec<&u32> = labelled.iter().collect();
+        l.sort_unstable();
+        l.hash(h);
     }
 
     /// The byte size of type `t`.

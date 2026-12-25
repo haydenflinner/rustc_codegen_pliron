@@ -402,9 +402,19 @@ pub(crate) fn residue(st: &State, h: &mut Sha, name_keyed: bool) -> Result<(), &
         leaf_memo: _, // a memo of type layouts, recomputed on demand
     } = st;
 
-    // The key encoder declines debug info; the rest are strings hashed here.
-    if dbg.is_some() {
-        return Err("encoder-declines dbg");
+    // Debug info: the tables here, what hangs off the IR in the module
+    // bytes (`lto_ir::encode_module_key`). Absolute: an edit that moves
+    // lines moves every location after it, and the CGUs holding them miss.
+    // Bisection probe, a miscompile: `PLIRON_UNSAFE_CGUCACHE_NODBG=1` keys
+    // none of it, so a CGU whose lines moved replays its old DWARF (the
+    // `cgucache` stanza's leg `g` proves it notices).
+    match dbg {
+        Some(_) if pliron_cfg::unsafe_enabled("PLIRON_UNSAFE_CGUCACHE_NODBG") => "nodbg".hash(h),
+        Some(d) => {
+            "dbg".hash(h);
+            d.key_hash(h);
+        }
+        None => "nodbg".hash(h),
     }
     ("asm", asm).hash(h);
     ("aliases", aliases).hash(h);

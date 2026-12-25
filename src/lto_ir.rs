@@ -733,6 +733,14 @@ struct Encoder<'a> {
     consts: Vec<(u32, SerConst)>,
     const_map: FxHashMap<Value, u32>,
     callee_key: Identifier,
+    /// `-g` for the CGU tier's key only (`encode_module_key`): what the
+    /// module's bytes leave out and the object still reads. Per body, each
+    /// block's and op's `Location::Dbg` id, then the variable pieces each
+    /// local value carries (`Context::dbg_notes`) and its alloca's decl
+    /// group (`DbgInfo::alloca_decls`), by local value id.
+    side: Option<Vec<u32>>,
+    /// The notes of constant operands, by constant id.
+    side_consts: std::collections::BTreeMap<u32, Vec<u32>>,
 }
 
 impl<'a> Encoder<'a> {
@@ -747,6 +755,8 @@ impl<'a> Encoder<'a> {
             consts: Vec::new(),
             const_map: FxHashMap::default(),
             callee_key: call_callee_key(),
+            side: None,
+            side_consts: Default::default(),
         }
     }
 
@@ -1064,22 +1074,31 @@ pub fn encode_module(ctx: &Context, st: &State, module: Ptr<Operation>) -> Optio
     if pliron_cfg::env_is("PLIRON_LTO_STREAM", "1") {
         return encode_module_stream(ctx, st);
     }
-    encode_module_body(ctx, st, module)
+    encode_module_body(ctx, st, module, false)
 }
 
 /// `encode_module` for the CGU cache's key (`cgucache.rs`): the same
 /// bytes, but without the refusal of global asm, symbol aliases and wasm
-/// imports, which are plain strings the key hashes itself. Debug info is
-/// still refused.
+/// imports, which are plain strings the key hashes itself. Under `-g` the
+/// bytes go on with what of the debug info hangs off the IR (`Encoder::side`
+/// and the pieces constants hold); `DbgInfo` itself is hashed by the key
+/// (`DbgInfo::key_hash`).
 pub fn encode_module_key(ctx: &Context, st: &State, module: Ptr<Operation>) -> Option<Vec<u8>> {
-    if st.dbg.is_some() {
-        return None;
-    }
-    encode_module_body(ctx, st, module)
+    // `PLIRON_UNSAFE_CGUCACHE_NODBG=1`: see `cgucache::residue`.
+    let dbg = st.dbg.is_some() && !pliron_cfg::unsafe_enabled("PLIRON_UNSAFE_CGUCACHE_NODBG");
+    encode_module_body(ctx, st, module, dbg)
 }
 
-fn encode_module_body(ctx: &Context, st: &State, _module: Ptr<Operation>) -> Option<Vec<u8>> {
+fn encode_module_body(
+    ctx: &Context,
+    st: &State,
+    _module: Ptr<Operation>,
+    with_dbg: bool,
+) -> Option<Vec<u8>> {
     let mut enc = Encoder::new(ctx, st);
+    if with_dbg {
+        enc.side = Some(Vec::new());
+    }
 
     let mut globals = Vec::with_capacity(st.globals.len());
     for (name, g) in &st.globals {
@@ -1146,6 +1165,8 @@ fn encode_module_body(ctx: &Context, st: &State, _module: Ptr<Operation>) -> Opt
     let mut fn_align: Vec<(String, u64)> = st.fn_align.iter().map(|(k, &v)| (k.clone(), v)).collect();
     fn_align.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let side = enc.side.take();
+    let side_consts = std::mem::take(&mut enc.side_consts);
     let ser = SerModule {
         types: enc.types,
         attrs: enc.attrs,
@@ -1158,7 +1179,27 @@ fn encode_module_body(ctx: &Context, st: &State, _module: Ptr<Operation>) -> Opt
         panic_abort: st.panic_abort,
         unopt: st.unopt,
     };
-    postcard::to_allocvec(&ser).ok()
+    let mut out = postcard::to_allocvec(&ser).ok()?;
+    if let Some(side) = side {
+        // Lowering gives a variable piece a constant's value wherever
+        // constants hold it, referenced by a body or not
+        // (`lower::dbg_const_pieces`): the set of (piece, bits) pairs is
+        // all it reads of those notes.
+        let mut cpieces: Vec<(u32, u64)> = Vec::new();
+        for (v, ids) in ctx.dbg_notes.borrow().iter() {
+            let bits = match st.consts.get(*v) {
+                Some(ConstVal::Bits(b)) if *b <= u64::MAX as u128 => *b as u64,
+                Some(ConstVal::Zero) => 0,
+                _ => continue,
+            };
+            cpieces.extend(ids.iter().map(|&id| (id, bits)));
+        }
+        cpieces.sort_unstable();
+        cpieces.dedup();
+        let sc: Vec<(u32, Vec<u32>)> = side_consts.into_iter().collect();
+        out.extend(postcard::to_allocvec(&(side, sc, cpieces)).ok()?);
+    }
+    Some(out)
 }
 
 fn encode_module_stream(ctx: &Context, st: &State) -> Option<Vec<u8>> {
@@ -1284,11 +1325,52 @@ fn encode_body(enc: &mut Encoder<'_>, func_op: Ptr<Operation>) -> Option<SerBody
         }
     }
 
+    if enc.side.is_some() {
+        let notes = ctx.dbg_notes.borrow();
+        let decls = st.dbg.as_deref().map(|d| &d.alloca_decls);
+        let mut rec: Vec<u32> = vec![u32::MAX - 1];
+        let mut vals: Vec<Value> = Vec::with_capacity(next_v as usize);
+        for &b in &raw_blocks {
+            let br = b.deref(ctx);
+            rec.push(match pliron::location::Located::loc(&*br) {
+                pliron::location::Location::Dbg(l) => l,
+                _ => 0,
+            });
+            vals.extend(br.arguments(ctx));
+        }
+        for &b in &raw_blocks {
+            for o in b.deref(ctx).iter(ctx) {
+                let or = o.deref(ctx);
+                rec.push(or.dbg_loc());
+                vals.extend(or.results(ctx));
+            }
+        }
+        for (vid, v) in vals.iter().enumerate() {
+            let n = notes.get(v);
+            let g = decls.and_then(|d| d.get(v)).map_or(0, |&g| g + 1);
+            if n.is_none() && g == 0 {
+                continue;
+            }
+            rec.push(vid as u32);
+            rec.push(g);
+            let ids: &[u32] = n.map_or(&[], |n| &n[..]);
+            rec.push(ids.len() as u32);
+            rec.extend_from_slice(ids);
+        }
+        rec.push(u32::MAX);
+        enc.side.as_mut().unwrap().extend(rec);
+    }
+
     let enc_val = |enc: &mut Encoder<'_>, v: Value| -> Option<u32> {
         if let Some(&id) = vidx.get(&v) {
             return Some(id);
         }
         let cid = enc.enc_const(v)?;
+        if enc.side.is_some()
+            && let Some(n) = ctx.dbg_notes.borrow().get(&v)
+        {
+            enc.side_consts.entry(cid).or_insert_with(|| n.to_vec());
+        }
         Some(CONST_BIT | cid)
     };
 

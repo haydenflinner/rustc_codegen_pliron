@@ -61,8 +61,9 @@ failure when only the warm build does.
 It prints one row per edit (instructions retired by the warm build, CGU
 hits and misses, whether the objects equal the reference) and a summary;
 a mismatch exits 1. `--stock` also times stock rustc on the unedited crate
-for the ratio. Arguments after `--` go to rustc (default `-Cdebuginfo=0`:
-the tier does not take `-g` builds yet). Keep cargo's `--emit`: with
+for the ratio. Arguments after `--` go to rustc (default `-Cdebuginfo=0`;
+`-Cdebuginfo=1` or `=2` sweeps a `-g` build, compared on macOS by its CGU
+objects). Keep cargo's `--emit`: with
 `--emit=obj` rustc makes one CGU, so the sweep would measure the chunked
 serial path (`PLIRON_CHUNK`) instead of a cargo build's CGU pool. Logs and
 outputs of mismatching edits are kept under `--out` (default

@@ -146,12 +146,47 @@ def replay_argv(c, outdir, backend, extra=()):
     return a + list(extra)
 
 
-def out_hash(outdir):
+def debuginfo_on(argv):
+    """Whether the rustc line asks for debug info (the last setting wins)."""
+    on = False
+    for i, x in enumerate(argv):
+        v = None
+        if x == "-g":
+            on = True
+        elif x.startswith("-Cdebuginfo="):
+            v = x.split("=", 1)[1]
+        elif x.startswith("debuginfo=") and i and argv[i - 1] == "-C":
+            v = x.split("=", 1)[1]
+        if v is not None:
+            on = v not in ("0", "none", "false", "n", "no", "off")
+    return on
+
+
+# macOS links a -g binary with a debug map: the absolute path and mtime of
+# every object it read. The out-dir is fresh per run, so the binary differs
+# each time while the objects are equal. For such a build the linker is a
+# wrapper that keeps the CGU objects in OUT/objs, and the hash covers those
+# instead of linked files (no extension, .dylib).
+KEEPOBJ_LINKER = """#!/bin/sh
+for a in "$@"; do case $a in *.rcgu.o) cp "$a" "$CAPTURE_OBJS/" || exit 1;; esac; done
+exec cc "$@"
+"""
+
+
+def out_hash(outdir, keepobj=False):
     h = hashlib.sha256()
     files = []
+    objs = os.path.join(outdir, "objs")
+    if keepobj:
+        for f in sorted(os.listdir(objs)):
+            h.update(f.encode())
+            h.update(hashlib.sha256(open(os.path.join(objs, f), "rb").read()).digest())
+            files.append("objs/" + f)
     for f in sorted(os.listdir(outdir)):
         p = os.path.join(outdir, f)
         if f.endswith(".d") or not os.path.isfile(p):
+            continue
+        if keepobj and ("." not in f or f.endswith(".dylib")):
             continue
         if f.endswith(".rlib"):
             x = tempfile.mkdtemp(dir=outdir)
@@ -183,6 +218,14 @@ def measure(name, backend, kv, record=None, extra=(), keep_cache=None, keep_log=
     env["PLIRON_CGUCACHE"] = "0"
     env.update(kv)
     argv = replay_argv(c, od, backend, extra)
+    keepobj = platform.system() == "Darwin" and debuginfo_on(argv)
+    if keepobj:
+        os.makedirs(os.path.join(od, "objs"))
+        wrap = od + ".cc"
+        open(wrap, "w").write(KEEPOBJ_LINKER)
+        os.chmod(wrap, 0o755)
+        env["CAPTURE_OBJS"] = os.path.join(od, "objs")
+        argv += ["-C", f"linker={wrap}"]
     res = {}
     linux = platform.system() == "Linux"
     perf = os.environ.get("PERF", "perf")
@@ -217,7 +260,9 @@ def measure(name, backend, kv, record=None, extra=(), keep_cache=None, keep_log=
                 elif line.strip().endswith(" user"):
                     res["user_s"] = float(w[2])
         os.remove(sf)
-    res["hash"], res["files"] = out_hash(od)
+    res["hash"], res["files"] = out_hash(od, keepobj)
+    if keepobj:
+        os.remove(od + ".cc")
     if keep_out:
         shutil.rmtree(keep_out, ignore_errors=True)
         shutil.move(od, keep_out)

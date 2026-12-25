@@ -1426,8 +1426,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   pass run. Key B: A plus the digest of the facts adopt reads
   (`State::adopt_digest`); entry B: the outputs. An A hit with a B miss
   reruns stage A and compares its facts with the stored ones (a difference
-  is fatal). Pool and `PLIRON_CHUNK` serial paths; bypassed under `-g` (the
-  key encoder declines debug info), PGO, devirt, LTO, wasm,
+  is fatal). Pool and `PLIRON_CHUNK` serial paths; bypassed under PGO,
+  devirt, LTO, wasm,
   `PLIRON_XFACTS_ALL`, Windows (no step cache), what `codecache::bypassed`
   names (except `PLIRON_TRACE=pliron::cgucache`: hits and misses, one stats
   line a crate) and knobs that trace, time or write a report during a
@@ -1440,13 +1440,23 @@ time, memory, code size, stack frames) in ~20 min and writes
   compared with its entries; a difference panics); `PLIRON_CGUCACHE_PARTS=1`
   traces each CGU's key parts (which part moved after an edit). Probes, for
   the stanza only: `PLIRON_UNSAFE_CGUCACHE_NOIR=1` (key A without the IR),
-  `PLIRON_UNSAFE_CGUCACHE_NODIGEST=1` (key B without the digest). rg as
+  `PLIRON_UNSAFE_CGUCACHE_NODIGEST=1` (key B without the digest),
+  `PLIRON_UNSAFE_CGUCACHE_NODBG=1` (no debug info in the keys). `-g` builds
+  are keyed since 2026-12-25: `DbgInfo::key_hash` (an exhaustive
+  destructure) in `residue`, and a side stream in the module key with each
+  block's and op's location id, each value's notes and decl group, and the
+  variable pieces constants carry (what `lower::dbg_const_pieces` reads).
+  An edit that moves lines misses every CGU whose functions emit the moved
+  positions (rustc's incremental recompiles the same CGUs); rg at
+  `-Cdebuginfo=1`, 14 edits: misses like `-Cdebuginfo=0` but for two edits
+  (`docs/history/2026-12-25-cgu-tier-g.md`). rg as
   cargo builds it (16 CGUs, `-Cdebuginfo=0`): warm identical rebuild macOS
   13.85G (stock 120.40G, 0.115x), Linux 10.05G (stock 67.62G, 0.149x); cold
   +1.7% (Linux), peak RSS +0..1.4%. Flipped on the tier-2 crate matrix
   (tier on, then under CHECK) and edit sweeps of seven kinds on rg and syn,
   macOS and Linux, every object equal to a tier-off build. Stanza
-  `cgucache` (four legs, both probes must fail it);
+  `cgucache` (legs `pool`, `poolx`, `chunk`, `chunks` and `g` (16 CGUs at `-g`, two edits); the
+  three probes must fail it);
   `docs/history/2026-12-25-cgu-tier.md` §7.
 - `harness/editsweep.py [--crate rg|syn] [--n N] [--kinds K,..] [--check]
   [--revert] [--same-line] [K=V..] [-- RUSTC ARGS]` — seeded one-line edits
@@ -1463,7 +1473,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   CGU: the chunked path); a registry crate is edited in a private
   copy; one sweep per crate at a time (a lock: two sweeps write each
   other's edits back). `--same-line` keeps later lines (panic `Location`s)
-  where they were.
+  where they were. On macOS a `-g` build is compared by its CGU objects
+  (`capture.py` keeps them with a linker wrapper): the linked binary holds
+  the objects' paths and mtimes.
 - `PLIRON_REPART_STABLE=1` (opt-in, 2026-12-25; `PLIRON_CHUNK` only) — a
   chunk plan that an edit changes only near the edit: quantized sizes and
   caps, then the clusters in def-path order cut into equal-load ranges at

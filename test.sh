@@ -1632,6 +1632,53 @@ t_cgucache() {
       echo "cgucache-$leg: the oracle did not panic on a stale key B" >&2; return 1
     fi
   done
+  # Leg `g`: -g (16 CGUs, the pool). Edit 1 renames `a::f`'s parameter
+  # (`x` -> `xx`): only DWARF changes (a name and columns). Edit 2 puts a
+  # blank line on top, which moves every line. After each, every CGU
+  # object (kept by a linker wrapper: -C save-temps asks for bitcode,
+  # which the tier bypasses) must equal the tier-off build's, and the
+  # oracle must pass. Under PLIRON_UNSAFE_CGUCACHE_NODBG=1 (no debug info
+  # in the keys) edit 1 must come out stale and the oracle panic.
+  d=$out/cgucache-g
+  rm -rf $d && mkdir -p $d
+  cp tests/cgucache/main.rs $d/m.rs
+  local ed1='s|pub fn f(x: u32)|pub fn f(xx: u32)|; s|let mut s = x;|let mut s = xx;|; s|for i in 0..x % 7|for i in 0..xx % 7|'
+  printf '%s\n' '#!/bin/sh' 'for a in "$@"; do case $a in *-cgu.*.rcgu.o) cp "$a" "$CCG_KEEP/" || exit 1;; esac; done' 'exec cc "$@"' > $d/wrap-cc
+  chmod +x $d/wrap-cc
+  ccg() {
+    local n=$1 c=$2; shift 2
+    rm -rf $d/$n && mkdir -p $d/$n/o
+    env CCG_KEEP=$d/$n/o PLIRON_CACHE_DIR=$d/$c PLIRON_TRACE=pliron::cgucache "$@" \
+      rustc $BE --edition 2024 -O -g -C codegen-units=16 -C linker=$d/wrap-cc -o $d/$n/m $d/m.rs 2> $d/$n.log
+  }
+  ccg_objs() { (cd $d/$1/o && for f in m.m.*-cgu.*.rcgu.o; do echo "$f $(cksum < $f)"; done); }
+  ccg_stat() { grep -o "cgucache hitsA=.*" $d/$1.log | tail -1; }
+  ccg off0 offcache PLIRON_CGUCACHE=0 || return 1
+  ccg cold0 cache PLIRON_CGUCACHE=1 || return 1
+  ccg warm0 cache PLIRON_CGUCACHE=1 || return 1
+  ccg_stat warm0 | grep -q "misses=0 bypassed=0" && ! ccg_stat warm0 | grep -q "hitsB=0 " \
+    || { echo "cgucache-g: the warm -g build did not replay every CGU: $(ccg_stat warm0)" >&2; return 1; }
+  for n in cold0 warm0; do [ "$(ccg_objs off0)" = "$(ccg_objs $n)" ] || { echo "cgucache-g: the $n objects differ from the tier-off build" >&2; return 1; }; done
+  local e prev=off0
+  for e in 1 2; do
+    if [ $e = 1 ]; then sed -i.bak "$ed1" $d/m.rs; else perl -0pi -e 's/^/\n/' $d/m.rs; fi
+    ccg off$e offcache PLIRON_CGUCACHE=0 || return 1
+    ccg warm$e cache PLIRON_CGUCACHE=1 || return 1
+    ccg check$e cache PLIRON_CGUCACHE=1 PLIRON_CGUCACHE_CHECK=1 || { grep -E "panicked|CGUCACHE" $d/check$e.log | head -3 >&2; return 1; }
+    [ "$(ccg_objs $prev)" != "$(ccg_objs off$e)" ] || { echo "cgucache-g: edit $e changed no object" >&2; return 1; }
+    ccg_stat warm$e | grep -q "misses=0 " && { echo "cgucache-g: the build after edit $e missed nothing: $(ccg_stat warm$e)" >&2; return 1; }
+    ccg_stat check$e | grep -q "checked=0" && { echo "cgucache-g: the oracle compared nothing after edit $e" >&2; return 1; }
+    for n in warm$e check$e; do [ "$(ccg_objs off$e)" = "$(ccg_objs $n)" ] || { echo "cgucache-g: the $n objects differ from the tier-off build" >&2; return 1; }; done
+    prev=off$e
+  done
+  cp tests/cgucache/main.rs $d/m.rs
+  ccg nb0 ucache-nb PLIRON_CGUCACHE=1 PLIRON_UNSAFE_CGUCACHE_NODBG=1 || return 1
+  sed -i.bak "$ed1" $d/m.rs
+  ccg nb1 ucache-nb PLIRON_CGUCACHE=1 PLIRON_UNSAFE_CGUCACHE_NODBG=1 || return 1
+  [ "$(ccg_objs off1)" != "$(ccg_objs nb1)" ] || { echo "cgucache-g: without debug info in the keys the edited build still came out right: the leg cannot see a key gap" >&2; return 1; }
+  if ccg nbchk ucache-nb PLIRON_CGUCACHE=1 PLIRON_UNSAFE_CGUCACHE_NODBG=1 PLIRON_CGUCACHE_CHECK=1; then
+    echo "cgucache-g: the oracle did not panic on stale debug info" >&2; return 1
+  fi
 }
 
 t_incrxfacts() {
