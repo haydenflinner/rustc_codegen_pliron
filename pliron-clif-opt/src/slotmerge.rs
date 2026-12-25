@@ -374,7 +374,7 @@ pub fn entry_kills(
         return out;
     }
     let cfg = ControlFlowGraph::with_function(func);
-    let addrs = slot_addrs(func);
+    let addrs = slot_addrs(func, &cfg);
     let afterkill = crate::env_is("PLIRON_SM_AFTERKILL", "1");
     for (ds, anchor, b, start) in lifetimes {
         let (&[s], false) = (ds.as_slice(), *start) else { continue };
@@ -483,10 +483,10 @@ pub fn entry_kills(
 /// block params, and sets grown past 8 slots. Loads and call results are
 /// `Some([])`: a pointer reloaded from memory was taken before the marker,
 /// so it can't begin a new life of the slot.
-fn slot_addrs(func: &Function) -> SecondaryMap<Value, Option<Vec<StackSlot>>> {
+fn slot_addrs(func: &Function, cfg: &ControlFlowGraph) -> SecondaryMap<Value, Option<Vec<StackSlot>>> {
     let mut m: SecondaryMap<Value, Option<Vec<StackSlot>>> = SecondaryMap::with_default(None);
     let mut dt = DominatorTree::new();
-    dt.compute(func, &ControlFlowGraph::with_function(func));
+    dt.compute(func, cfg);
     for &b in dt.cfg_postorder().iter().rev() {
         for i in func.layout.block_insts(b) {
             let set = match func.dfg.insts[i] {
