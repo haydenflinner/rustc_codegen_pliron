@@ -13064,7 +13064,9 @@ fn cold_blocks(
     pblocks: &[Ptr<BasicBlock>],
 ) -> rustc_hash::FxHashSet<Ptr<BasicBlock>> {
     let mut cold = rustc_hash::FxHashSet::default();
-    let term = |b: Ptr<BasicBlock>| b.deref(ctx).iter(ctx).last().unwrap();
+    // The block's last op, off the list's tail (a walk of the whole list
+    // per call before: once per block per sweep).
+    let term = |b: Ptr<BasicBlock>| b.deref(ctx).get_tail().unwrap();
     // `PLIRON_PGO_COLDFN=1` (opt-in): count-0 blocks are cold-marked only
     // when the function itself ran in the profile (nonzero entry count).
     // A count-0 block in a function the profile never saw is no
@@ -13074,12 +13076,13 @@ fn cold_blocks(
     // target/pginline-report.md).
     let fn_ran = !pliron_cfg::env_is("PLIRON_PGO_COLDFN", "1")
         || crate::pgo::block_count(st, pblocks[0]).is_some_and(|c| c > 0);
+    let pgo_cold = !pliron_cfg::env_is("PLIRON_PGO_COLD", "0");
     for &b in pblocks {
         let hit = b.deref(ctx).iter(ctx).any(|op| {
             Operation::is_op::<UnreachableOp>(op, ctx)
                 || crate::inline::direct_callee(ctx, st, op)
                     .is_some_and(|s| st.funcs.get(s).is_some_and(|f| f.cold))
-        }) || (!pliron_cfg::env_is("PLIRON_PGO_COLD", "0")
+        }) || (pgo_cold
             && fn_ran
             && crate::pgo::block_count(st, b).is_some_and(|c| c == 0));
         if hit {
@@ -13098,21 +13101,90 @@ fn cold_blocks(
             }
         }
     }
-    loop {
-        let mut changed = false;
-        for &b in &pblocks[1..] {
-            if cold.contains(&b) {
-                continue;
-            }
-            let t = term(b);
-            let succ: Vec<_> = t.deref(ctx).successors(ctx).collect();
-            if !succ.is_empty() && succ.iter().all(|s| cold.contains(s)) {
-                cold.insert(b);
-                changed = true;
+    // A block other than the entry turns cold once every entry of its
+    // successor list is cold: the least fixpoint, which the sweep below
+    // reaches in rounds over all blocks. With every successor one of
+    // `pblocks`, a worklist over predecessor lists reaches it in one pass.
+    let n = pblocks.len();
+    let idx: FxHashMap<Ptr<BasicBlock>, usize> =
+        pblocks.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut closed = true;
+    'scan: for i in 1..n {
+        for d in term(pblocks[i]).deref(ctx).successors(ctx) {
+            match idx.get(&d) {
+                Some(&j) => succ[i].push(j),
+                None => {
+                    closed = false;
+                    break 'scan;
+                }
             }
         }
-        if !changed {
-            break;
+    }
+    if closed {
+        let mut is_cold: Vec<bool> = pblocks.iter().map(|b| cold.contains(b)).collect();
+        let mut pstart = vec![0usize; n + 1];
+        for s in &succ {
+            for &j in s {
+                pstart[j + 1] += 1;
+            }
+        }
+        for j in 0..n {
+            pstart[j + 1] += pstart[j];
+        }
+        let mut fill = pstart.clone();
+        let mut pred = vec![0usize; pstart[n]];
+        // `rem[i]`: entries of block i's successor list not cold yet.
+        let mut rem = vec![0usize; n];
+        for (i, s) in succ.iter().enumerate() {
+            for &j in s {
+                pred[fill[j]] = i;
+                fill[j] += 1;
+                if !is_cold[j] {
+                    rem[i] += 1;
+                }
+            }
+        }
+        // Only a block that turns cold from here is pushed: one cold
+        // already was never counted in `rem`.
+        let mut work: Vec<usize> = Vec::new();
+        for i in 1..n {
+            if !is_cold[i] && !succ[i].is_empty() && rem[i] == 0 {
+                is_cold[i] = true;
+                cold.insert(pblocks[i]);
+                work.push(i);
+            }
+        }
+        while let Some(j) = work.pop() {
+            for &i in &pred[pstart[j]..pstart[j + 1]] {
+                if is_cold[i] {
+                    continue;
+                }
+                rem[i] -= 1;
+                if rem[i] == 0 {
+                    is_cold[i] = true;
+                    cold.insert(pblocks[i]);
+                    work.push(i);
+                }
+            }
+        }
+    } else {
+        loop {
+            let mut changed = false;
+            for &b in &pblocks[1..] {
+                if cold.contains(&b) {
+                    continue;
+                }
+                let t = term(b);
+                let succ: Vec<_> = t.deref(ctx).successors(ctx).collect();
+                if !succ.is_empty() && succ.iter().all(|s| cold.contains(s)) {
+                    cold.insert(b);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
         }
     }
     cold.remove(&pblocks[0]);
