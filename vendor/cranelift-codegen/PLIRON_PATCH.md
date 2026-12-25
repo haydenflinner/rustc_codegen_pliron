@@ -5711,3 +5711,16 @@ moved each lane to a general register and back (`fmov x, d; mov x, v.d[1];
 fmov d, x`): crc32fast's fold step `pmull; pmull2; eor; eor` was 13
 instructions. Test stanza `pmulllane` (clmul model, both lanes, mixed lanes,
 scalar operands).
+
+## aarch64 `uabdl`/`uabdl2` (2026-12-25, `PLIRON_A64_UABDL`, opt-in)
+
+`isa/aarch64/lower.isle`, `inst.isle`, `inst/{mod,emit}.rs`,
+`lower/isle.rs`: `VecRRRLongOp::Uabdl8/16/32` (three-different class,
+opcode `0111`, U=1). Under the knob `iabs(isub(uwiden_low x, uwiden_low
+y))` of `i16x8`/`i32x4`/`i64x2` is one `uabdl` from the narrow vectors, and
+the `uwiden_high` pair one `uabdl2` (exact: the difference of two
+zero-extended lanes and its magnitude fit the wide lane). png's Paeth
+unfilter as `slprec` emits it computes `|a - c|` and `|b - c|` of widened
+byte vectors, `ushll; ushll; sub; abs` each; with pliron-clif-opt's
+`recassoc` the loop-carried chain goes from 8 dependent vector ops to 6.
+`a64_uabdl_on` reads `PLIRON_A64_UABDL == "1"`. Test stanza `slprec`.

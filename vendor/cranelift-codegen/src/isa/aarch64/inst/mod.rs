@@ -3314,6 +3314,24 @@ impl Inst {
                     (VecRRRLongOp::Uaddl32, true) => {
                         ("uaddl2", VectorSize::Size64x2, VectorSize::Size32x4)
                     }
+                    (VecRRRLongOp::Uabdl8, false) => {
+                        ("uabdl", VectorSize::Size16x8, VectorSize::Size8x8)
+                    }
+                    (VecRRRLongOp::Uabdl8, true) => {
+                        ("uabdl2", VectorSize::Size16x8, VectorSize::Size8x16)
+                    }
+                    (VecRRRLongOp::Uabdl16, false) => {
+                        ("uabdl", VectorSize::Size32x4, VectorSize::Size16x4)
+                    }
+                    (VecRRRLongOp::Uabdl16, true) => {
+                        ("uabdl2", VectorSize::Size32x4, VectorSize::Size16x8)
+                    }
+                    (VecRRRLongOp::Uabdl32, false) => {
+                        ("uabdl", VectorSize::Size64x2, VectorSize::Size32x2)
+                    }
+                    (VecRRRLongOp::Uabdl32, true) => {
+                        ("uabdl2", VectorSize::Size64x2, VectorSize::Size32x4)
+                    }
                 };
                 // Widening adds (`saddw`/`uaddw`) take the wide accumulator
                 // as `Vn`; the multiplies' `Vn` is narrow like `Vm`.

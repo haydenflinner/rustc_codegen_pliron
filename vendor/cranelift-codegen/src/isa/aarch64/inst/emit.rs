@@ -3643,6 +3643,10 @@ impl MachInstEmit for Inst {
                     VecRRRLongOp::Uaddl8 => (0b1, 0b00, 0b000000),
                     VecRRRLongOp::Uaddl16 => (0b1, 0b01, 0b000000),
                     VecRRRLongOp::Uaddl32 => (0b1, 0b10, 0b000000),
+                    // PLIRON: UABDL, opcode 0111.
+                    VecRRRLongOp::Uabdl8 => (0b1, 0b00, 0b011100),
+                    VecRRRLongOp::Uabdl16 => (0b1, 0b01, 0b011100),
+                    VecRRRLongOp::Uabdl32 => (0b1, 0b10, 0b011100),
                 };
                 sink.put4(enc_vec_rrr_long(
                     high_half as u32,

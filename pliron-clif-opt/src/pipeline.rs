@@ -4180,6 +4180,20 @@ fn s_slprec(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_recassoc(p: &mut Pipe, an: &mut Analysis) -> usize {
+    // Paired with the vendored `PLIRON_A64_UABDL`: alone, the regrouping
+    // keeps Paeth's `a - c` for its `iabs` and adds an op.
+    if !on_or_a64(p, "PLIRON_RECASSOC", "PLIRON_RECASSOC_A64") {
+        return 0;
+    }
+    let k = crate::recassoc::run(&mut p.clctx.func);
+    if k > 0 {
+        an.invalidate(&p.clctx.func);
+        p.dump("recassoc");
+    }
+    k
+}
+
 fn s_fuse(p: &mut Pipe, _an: &mut Analysis) -> usize {
     let k = clifpeep::fusechains(&mut p.clctx.func);
     if k > 0 && p.dump {
@@ -6978,6 +6992,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // (png's Paeth unfilter), while the body is one block and the rows
         // are still separate induction pointers.
         step("slprec", "slprec", Gate::Env("PLIRON_SLP_REC"), s_slprec),
+        // `PLIRON_RECASSOC` (opt-in; `=1` any target, `PLIRON_RECASSOC_A64=1`
+        // aarch64 builds, `=0` off): add/sub trees in a small loop that
+        // carries a vector take the carried value last (`recassoc.rs`).
+        step("recassoc", "recassoc", Gate::Env("PLIRON_RECASSOC"), s_recassoc),
         cstep("edgefwd", "edgefwd", Gate::Env("PLIRON_EDGEFWD"), s_edgefwd)
             .needs_any(shape::MULTI | shape::BLOCKS2),
         step("foldf", "foldf", Gate::Env("PLIRON_FOLDF"), s_foldf).needs(shape::JUMP),

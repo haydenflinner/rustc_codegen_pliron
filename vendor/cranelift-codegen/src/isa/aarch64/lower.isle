@@ -946,6 +946,32 @@
       (if-let true (a64_uabd_on))
       (vec_rrr (VecALUOp.Uabd) a b (vector_size ty)))
 
+;; PLIRON (`PLIRON_A64_UABDL`, opt-in): `|uwiden x - uwiden y|` is the
+;; absolute difference of the narrow lanes, one `uabdl`/`uabdl2` (png's Paeth
+;; unfilter as `slprec` emits it: `|a - c|` of two widened byte vectors; was
+;; `ushll; ushll; sub; abs`). Exact: the difference of two zero-extended
+;; lanes fits the wide lane, and so does its magnitude.
+(decl pure a64_uabdl_on () bool)
+(extern constructor a64_uabdl_on a64_uabdl_on)
+(rule 5 (lower (has_type $I16X8 (iabs _ (isub _ (uwiden_low _ x) (uwiden_low _ y)))))
+      (if-let true (a64_uabdl_on))
+      (vec_rrr_long (VecRRRLongOp.Uabdl8) x y false))
+(rule 5 (lower (has_type $I16X8 (iabs _ (isub _ (uwiden_high _ x) (uwiden_high _ y)))))
+      (if-let true (a64_uabdl_on))
+      (vec_rrr_long (VecRRRLongOp.Uabdl8) x y true))
+(rule 5 (lower (has_type $I32X4 (iabs _ (isub _ (uwiden_low _ x) (uwiden_low _ y)))))
+      (if-let true (a64_uabdl_on))
+      (vec_rrr_long (VecRRRLongOp.Uabdl16) x y false))
+(rule 5 (lower (has_type $I32X4 (iabs _ (isub _ (uwiden_high _ x) (uwiden_high _ y)))))
+      (if-let true (a64_uabdl_on))
+      (vec_rrr_long (VecRRRLongOp.Uabdl16) x y true))
+(rule 5 (lower (has_type $I64X2 (iabs _ (isub _ (uwiden_low _ x) (uwiden_low _ y)))))
+      (if-let true (a64_uabdl_on))
+      (vec_rrr_long (VecRRRLongOp.Uabdl32) x y false))
+(rule 5 (lower (has_type $I64X2 (iabs _ (isub _ (uwiden_high _ x) (uwiden_high _ y)))))
+      (if-let true (a64_uabdl_on))
+      (vec_rrr_long (VecRRRLongOp.Uabdl32) x y true))
+
 ;;;; Rules for `sqmul_round_sat` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower (sqmul_round_sat ty @ (multi_lane _ _) x y))

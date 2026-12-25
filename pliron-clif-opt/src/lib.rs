@@ -123,6 +123,7 @@ pub mod slotprov;
 pub mod slotprom;
 pub mod slp;
 pub mod slprec;
+pub mod recassoc;
 pub mod splink;
 pub mod namecanon;
 pub mod stepcache;

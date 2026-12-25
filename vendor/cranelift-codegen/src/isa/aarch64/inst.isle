@@ -2277,6 +2277,10 @@
     (Uaddl8)
     (Uaddl16)
     (Uaddl32)
+    ;; PLIRON: unsigned absolute difference long (`PLIRON_A64_UABDL`).
+    (Uabdl8)
+    (Uabdl16)
+    (Uabdl32)
 ))
 
 (type VecRRRLongModOp

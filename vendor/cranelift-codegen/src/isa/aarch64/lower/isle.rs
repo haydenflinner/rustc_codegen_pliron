@@ -2790,6 +2790,11 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         *ON.get_or_init(|| std::env::var("PLIRON_A64_UABD").as_deref() != Ok("0"))
     }
 
+    fn a64_uabdl_on(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_UABDL").as_deref() == Ok("1"))
+    }
+
     fn a64_fcvtau_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("PLIRON_A64_FCVTAU").as_deref() != Ok("0"))

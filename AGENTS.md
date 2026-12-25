@@ -936,6 +936,22 @@ time, memory, code size, stack frames) in ~20 min and writes
   0.9712x (`read_compressed` -0.53M more) but compression +0.15%, json
   +0.03%. Tests `loadpre_ext.rs`, `loadpre_ext_edge.rs`;
   `docs/history/2026-12-25-fdeflate-nbits.md`.
+- `PLIRON_RECASSOC=1`, `PLIRON_A64_UABDL=1` (opt-in, 2026-12-25; png's
+  Paeth unfilter; a pair: `RECASSOC_A64=1` is the aarch64-build form) —
+  step `recassoc` after `slprec` (`pliron-clif-opt/src/recassoc.rs`): in a
+  loop of one block, or a header and a latch only it enters, that carries a
+  vector around its back edge, add/sub trees mixing the carried value with
+  this trip's values take the carried value last (`(a - c) + (b - c)` is
+  `a + ((b - c) - c)`). `UABDL` (vendored aarch64 lowering): `|uwiden x -
+  uwiden y|` is one `uabdl`/`uabdl2`. The loop reads the pixel it just
+  wrote, so it is latency-bound: its carried chain was 8 dependent vector
+  ops (LLVM 7), and is 6 with both knobs (`uaddw; abs; cmgt; uzp1; bsl;
+  add`). Alone, `RECASSOC` keeps `a - c` for its `iabs` and adds an op.
+  Repro: 78.9M -> 61.4M cycles (LLVM 68.4M). image: exact 0.9735x ->
+  0.9716x; macOS cycles 1.0330x -> 0.9764x, wall 1.0352x -> 0.9922x.
+  Held-out exact unchanged; no std or clcg corpus function changes.
+  Tests: `recassoc.rs`, stanza `slprec`;
+  `docs/history/2026-12-25-paeth-chain.md`.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
   measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is
   default on for aarch64 as `_A64` since 2026-12-25, see above). `NFOLD_EARLY`

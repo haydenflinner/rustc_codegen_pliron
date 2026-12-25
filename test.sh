@@ -763,7 +763,10 @@ t_slprec() {
   # off, default and forced on; on aarch64 each loop is `abs.8h` vector code.
   rustc --edition 2021 -O tests/slprec/main.rs -o $out/slprec-stock$exe || return 1
   local e
-  for e in "PLIRON_SLP_REC=0" "X=0" "PLIRON_SLP_REC=1"; do
+  # PLIRON_RECASSOC + PLIRON_A64_UABDL: the carried pixel enters `pc`'s add
+  # last (`uaddw`) and `|uwiden x - uwiden y|` is one `uabdl`.
+  for e in "PLIRON_SLP_REC=0" "X=0" "PLIRON_SLP_REC=1" "PLIRON_RECASSOC=0 PLIRON_A64_UABDL=0" \
+    "PLIRON_RECASSOC=1 PLIRON_A64_UABDL=1"; do
     env $e PLIRON_VERIFY=full rustc $BE --edition 2021 -O tests/slprec/main.rs -o $out/slprec$exe || return 1
     diff <($out/slprec-stock$exe) <($out/slprec$exe) || { echo "slprec: [$e] differs from stock" >&2; return 1; }
   done
@@ -773,6 +776,13 @@ t_slprec() {
   for k in 3 4 6 8; do
     objdump -d --no-show-raw-insn $out/slprec.o | awk -v k="unfilter${k}>:" '$2 ~ k {f=1; next} /^[0-9a-f]+ </{f=0} f' \
       | grep -E "abs\.8h" >/dev/null || { echo "slprec: the ${k}-byte loop is not vector code" >&2; return 1; }
+  done
+  PLIRON_RECASSOC=1 PLIRON_A64_UABDL=1 rustc $BE --edition 2021 -O --emit=obj tests/slprec/main.rs -o $out/slprec-ra.o || return 1
+  for k in 3 4 6 8; do
+    local body
+    body=$(objdump -d --no-show-raw-insn $out/slprec-ra.o | awk -v k="unfilter${k}>:" '$2 ~ k {f=1; next} /^[0-9a-f]+ </{f=0} f')
+    grep -q "uabdl" <<<"$body" || { echo "slprec: the ${k}-byte loop has no uabdl" >&2; return 1; }
+    grep -q "uaddw" <<<"$body" || { echo "slprec: the ${k}-byte loop has no uaddw (recassoc)" >&2; return 1; }
   done
 }
 
