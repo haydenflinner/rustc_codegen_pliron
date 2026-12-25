@@ -440,6 +440,36 @@ impl Webs {
             return Web::other();
         }
         let v = func.dfg.resolve_aliases(v);
+        // A result that is not a `select`/`iadd`/`isub` has no block
+        // refinement: `at_in_inner` hands it to the unrestricted eval,
+        // which is memoized by value. Most operands are such results, and
+        // keying them by `(v, b)` as well was a table entry per use block.
+        if !self.pslot.contains_key(&v)
+            && func.dfg.value_def(v).inst().is_none_or(|i| {
+                !matches!(
+                    func.dfg.insts[i],
+                    InstructionData::Ternary {
+                        opcode: Opcode::Select,
+                        ..
+                    } | InstructionData::Binary {
+                        opcode: Opcode::Iadd | Opcode::Isub,
+                        ..
+                    }
+                )
+            })
+        {
+            return match func.dfg.value_def(v).inst() {
+                Some(_) => self.eval(func, v, 0),
+                None => Web::other(),
+            };
+        }
+        // A param of a block with no established sibling: no edge can be
+        // dropped, so it is the unrestricted fixpoint whatever `b` is.
+        if let Some(&(blk, _)) = self.pslot.get(&v)
+            && self.eps_empty(func, blk)
+        {
+            return self.pw.get(&v).cloned().unwrap_or_else(Web::other);
+        }
         // Block-refined results repeat both across inst operands and
         // inside the def-chain recursion below — without the memo an
         // `at` query on a K-deep iadd chain costs K per query.
@@ -449,6 +479,22 @@ impl Webs {
         let w = self.at_in_inner(func, v, b, d);
         self.atmemo.borrow_mut().insert((v, b), w.clone());
         w
+    }
+
+    /// Whether `blk` has no param with an establisher (fills `estp` the
+    /// way `at_in_inner` does).
+    fn eps_empty(&self, func: &Function, blk: Block) -> bool {
+        let mut m = self.estp.borrow_mut();
+        m.entry(blk)
+            .or_insert_with(|| {
+                func.dfg
+                    .block_params(blk)
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, &q)| self.est.get(&q).cloned().map(|es| (j, es)))
+                    .collect()
+            })
+            .is_empty()
     }
 
     fn at_in_inner(&self, func: &Function, v: Value, b: Block, d: usize) -> Web {
