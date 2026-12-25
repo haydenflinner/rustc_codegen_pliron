@@ -842,7 +842,7 @@ fn finish_module(cx: CodegenCx<'_>, name: &str) -> PlironModule {
                 &cx.tcx.sess.prof,
                 name,
                 &cfg,
-                Some((ord, false)),
+                Some(cgupool::Adopt { lo: 0, ord, all: false, digest: false }),
             );
             (ctx, st, ir, lto_ir, head_t + t2.elapsed())
         } else {
@@ -1798,14 +1798,8 @@ fn finish_module_chunk(cx: CodegenCx<'_>, name: &str, ord: u32) -> PlironModule 
             // Earlier chunks only: not the allocator shim's ordinal 0
             // (`cgupool::CHUNK_ORD0`). Under the CGU tier the adopt returns
             // the digest of what it read, for key B's to be held against.
-            pt!(&cx.tcx.sess.prof, name, "xfacts-adopt", {
-                if cc.is_some() {
-                    adopted = Some(st.facts_adopt_digest(&ctx, cgupool::CHUNK_ORD0, ord));
-                } else {
-                    st.facts_adopt_since(&ctx, cgupool::CHUNK_ORD0, ord);
-                }
-            });
-            cgupool::iropt_tail(&mut ctx, &mut st, &cx.tcx.sess.prof, name, &cfg, None);
+            let a = cgupool::Adopt { lo: cgupool::CHUNK_ORD0, ord, all: false, digest: cc.is_some() };
+            adopted = cgupool::iropt_tail(&mut ctx, &mut st, &cx.tcx.sess.prof, name, &cfg, Some(a));
         } else {
             cgupool::iropt_head(
                 &mut ctx,

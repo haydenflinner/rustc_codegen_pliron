@@ -1663,22 +1663,13 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
             let t = std::time::Instant::now();
             // Under the CGU tier the adopt returns the digest of what it
             // read, for `cc_finish` to hold against key B's.
-            let adopted = match &cc_b {
-                Some(_) if !job.adopt_all => Some(pt!(
-                    prof,
-                    &job.name,
-                    "xfacts-adopt",
-                    job.parts.st.facts_adopt_digest(&job.parts.ctx, 0, job.ord)
-                )),
-                _ => None,
-            };
-            iropt_tail(
+            let adopted = iropt_tail(
                 &mut job.parts.ctx,
                 &mut job.parts.st,
                 prof,
                 &job.name,
                 &job.cfg,
-                if adopted.is_some() { None } else { Some((job.ord, job.adopt_all)) },
+                Some(Adopt { lo: 0, ord: job.ord, all: job.adopt_all, digest: cc_b.is_some() }),
             );
             job.iropt += t.elapsed();
             // Owned, so `PLIRON_LOWERFREE` can drop it mid-lowering.
@@ -2809,7 +2800,18 @@ pub(crate) fn iropt_head(
     }
 }
 
-/// The post-facts tail: adopt (when `adopt_ord`), dead-call elim +
+/// What [`iropt_tail`] adopts: ordinals `lo..ord` (`all`: every other
+/// ordinal, `PLIRON_XFACTS_ALL`), and with `digest` the digest of what it
+/// read (`State::facts_adopt_digest`, for the CGU tier's key B check).
+#[derive(Clone, Copy)]
+pub(crate) struct Adopt {
+    pub(crate) lo: u32,
+    pub(crate) ord: u32,
+    pub(crate) all: bool,
+    pub(crate) digest: bool,
+}
+
+/// The post-facts tail: adopt (when `adopt`), dead-call elim +
 /// readonly dedup + loop-call hoist, the xor idiom fold, and the
 /// lowering-side flag scan + dead-fn sweep.
 // r[impl iropt.order.steps]
@@ -2819,13 +2821,26 @@ pub(crate) fn iropt_tail(
     prof: &SelfProfilerRef,
     cgu: &str,
     _cfg: &CrateCfg,
-    adopt_ord: Option<(u32, bool)>,
-) {
-    match adopt_ord {
-        Some((ord, true)) => pt!(prof, cgu, "xfacts-adopt", st.facts_adopt_all(ctx, ord)),
-        Some((ord, false)) => pt!(prof, cgu, "xfacts-adopt", st.facts_adopt(ctx, ord)),
-        None => {}
-    }
+    adopt: Option<Adopt>,
+) -> Option<Vec<u8>> {
+    // The passes below that re-run on adopted facts key on
+    // `adopt_ord.is_some()`: every caller that adopts does it here.
+    // Unconditional: an adopt made before this point would leave the
+    // reruns below off (`adopt` None) or adopt twice.
+    assert!(!st.facts_adopted, "{cgu}: facts adopted ahead of iropt_tail: its post-adopt reruns key on its own adopt");
+    let adopt_ord = adopt.map(|a| (a.ord, a.all));
+    let digest = match adopt {
+        Some(a) if a.all => {
+            pt!(prof, cgu, "xfacts-adopt", st.facts_adopt_all(ctx, a.ord));
+            None
+        }
+        Some(a) if a.digest => Some(pt!(prof, cgu, "xfacts-adopt", st.facts_adopt_digest(ctx, a.lo, a.ord))),
+        Some(a) => {
+            pt!(prof, cgu, "xfacts-adopt", st.facts_adopt_since(ctx, a.lo, a.ord));
+            None
+        }
+        None => None,
+    };
     // `PLIRON_NOCAP3=1`: re-run capture inference with the adopted
     // verdicts seeded, so a param handed to a cross-CGU callee that keeps
     // nothing (e.g. `grow_one`) comes out non-capturing here too. Only
@@ -2897,6 +2912,7 @@ pub(crate) fn iropt_tail(
         inline::dead_fns(ctx, st);
     }
     pliron_ir_opt::irstat::report(ctx, st, "final");
+    digest
 }
 
 /// Post-iropt: the `*iropt*` timing line, the `PLIRON_DUMP_OPT` print,

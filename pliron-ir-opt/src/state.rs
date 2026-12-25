@@ -1001,7 +1001,12 @@ pub struct State {
     /// a worker thread).
     pub leaf_memo: std::cell::RefCell<
         FxHashMap<TypeHandle, std::sync::Arc<Vec<(u64, cranelift_codegen::ir::Type)>>>,
-    >,
+    >,    /// Set by every `facts_adopt*`. `cgupool::iropt_tail` adopts itself
+    /// and refuses (unconditionally) a `State` that adopted before it: the
+    /// passes it reruns on adopted facts (`srcfwd2`, `nocap3`) key on its
+    /// own adopt, and on 2026-12-25 a caller that adopted outside skipped
+    /// them (tier-on objects no longer equal to tier-off ones).
+    pub facts_adopted: bool,
 }
 
 impl State {
@@ -1529,6 +1534,7 @@ impl State {
 
     // r[impl par.facts.agree]
     fn facts_adopt_from(&mut self, ctx: &Context, lo: u32, ord: u32, all: bool) -> CguFacts {
+        self.facts_adopted = true;
         let filt = pliron_cfg::env_get("PLIRON_STATS_XCGU").unwrap_or("");
         let mut g = CguFacts::default();
         let mut solved: Option<FxHashMap<CopyKey, FxHashSet<u32>>> = None;

@@ -1463,7 +1463,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   compared with its entries; a difference panics). Unconditionally, a
   staged CGU's adopt returns the digest of what it read, and an output
   whose digest differs from key B's is not stored (`races=` on the stats
-  line; CHECK panics). Chunks are numbered from `cgupool::CHUNK_ORD0` (1)
+  line; CHECK panics). Every adopt happens inside `cgupool::iropt_tail`,
+  which reruns `srcfwd2` on the adopted facts (`State::facts_adopted`: an
+  adopt ahead of it panics, unconditionally). Chunks are numbered from `cgupool::CHUNK_ORD0` (1)
   and adopt from it: at 0 they shared the allocator shim's ordinal and
   followed thread timing (`PLIRON_TEST_SHIM_LATE=1` holds the shim back;
   leg `shimlate`); `PLIRON_CGUCACHE_PARTS=1`

@@ -403,6 +403,7 @@ pub(crate) fn residue(st: &State, h: &mut Sha, name_keyed: bool) -> Result<(), &
         pgo_inline_suppress,
         prof_edges,
         leaf_memo: _, // a memo of type layouts, recomputed on demand
+        facts_adopted: _, // false at key time: set only by the adopt in stage B
     } = st;
 
     // Debug info: the tables here, what hangs off the IR in the module
