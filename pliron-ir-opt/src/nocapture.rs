@@ -874,6 +874,10 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
     // `classify` on a value's type, memoized — the flow loop otherwise
     // re-walks the type per (result × operand) pair.
     let mut kinds: FxHashMap<Value, (bool, bool)> = FxHashMap::default();
+    // The same per type: `carriers` walks a struct's leaves, and most
+    // values share a handful of types.
+    let mut tkinds: FxHashMap<pliron::r#type::TypeHandle, (bool, bool)> = FxHashMap::default();
+    let mut opk: Vec<(Value, (bool, bool))> = Vec::new();
     // Slot pointers already linked to their loads (see the store case).
     let mut via_slot: FxHashSet<Value> = FxHashSet::default();
     // Verdicts adopted from other CGUs (`State::facts_adopt`, bodiless
@@ -942,21 +946,22 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                 // can't be the ptr arg (no `store i8 (hash)` capture).
                 let mut pk = |v: Value| -> (bool, bool) {
                     *kinds.entry(v).or_insert_with(|| {
-                        if fields {
-                            return carriers(ctx, v.get_type(ctx), 0);
-                        }
-                        let k = classify(ctx, v.get_type(ctx));
-                        (
-                            matches!(k, TyK::Ptr | TyK::Func(..)),
-                            matches!(k, TyK::Int(_)),
-                        )
+                        let ty = v.get_type(ctx);
+                        *tkinds.entry(ty).or_insert_with(|| {
+                            if fields {
+                                return carriers(ctx, ty, 0);
+                            }
+                            let k = classify(ctx, ty);
+                            (
+                                matches!(k, TyK::Ptr | TyK::Func(..)),
+                                matches!(k, TyK::Int(_)),
+                            )
+                        })
                     })
                 };
                 // Does a mask flow from `v` to `r`? Scalars: no ptr <-> int
                 // flow but through a bridge (checked at the use).
-                let mut flows = |v: Value, r: Value| -> bool {
-                    let (vp, vi) = pk(v);
-                    let (rp, ri) = pk(r);
+                let flows_k = |(vp, vi): (bool, bool), (rp, ri): (bool, bool)| -> bool {
                     if fields { vp && rp || vi && ri } else { !(vp && ri) && !(vi && rp) }
                 };
                 if !is_load && tid != icmp_tid && tid != fcmp_tid {
@@ -978,17 +983,28 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                     if !fresh {
                         if let Some(v) = field {
                             for r in d.results(ctx) {
-                                if bridge || flows(v, r) {
+                                if bridge || flows_k(pk(v), pk(r)) {
                                     p.flow.push((v, r));
                                 }
                             }
-                        } else {
+                        } else if bridge {
                             for r in d.results(ctx) {
                                 for v in d.operands(ctx) {
+                                    p.flow.push((v, r));
+                                }
+                            }
+                        } else if d.get_num_results() > 0 {
+                            // Each operand's kind once per op, not once per
+                            // (result, operand) pair.
+                            opk.clear();
+                            opk.extend(d.operands(ctx).map(|v| (v, pk(v))));
+                            for r in d.results(ctx) {
+                                let rk = pk(r);
+                                for &(v, vk) in &opk {
                                     // `PLIRON_NOCAP_FIELDS`: by what each type's
                                     // leaves can hold, so an all-int struct a call
                                     // returns can't carry its ptr operand.
-                                    if bridge || flows(v, r) {
+                                    if flows_k(vk, rk) {
                                         p.flow.push((v, r));
                                     }
                                 }
@@ -1195,7 +1211,7 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
     }
     // Scan-only scratch state is never read below; free it before running
     // the fixpoint solvers so its footprint does not overlap them.
-    drop((accmemo, kinds, via_slot, via_slot_node, load_ranges));
+    drop((accmemo, kinds, tkinds, opk, via_slot, via_slot_node, load_ranges));
     p.retain.extend(old_only_retain);
     let fast_nocap = crate::env_is("PLIRON_NOCAP_FAST", "1")
         && dbg.is_none()
