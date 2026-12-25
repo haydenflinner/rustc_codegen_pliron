@@ -1905,10 +1905,21 @@ pub const DEFAULT_ON: &[&str] = &[
     // `#[inline(never)]`, `#[track_caller]`, a new function, a deleted
     // statement, a string literal) on rg and syn, macOS and Linux, every
     // object equal to a tier-off build. Cold +1..2%, warm rg 0.115x stock
-    // (docs/history/2026-12-25-cgu-tier.md §7). Off by itself under `-g`,
-    // PGO, LTO, wasm, Windows, bisecting and the reporting knobs. `=0` off;
-    // harnesses that time repeated builds set `=0`.
+    // (docs/history/2026-12-25-cgu-tier.md §7). Off by itself under PGO,
+    // LTO, wasm, Windows, bisecting and the reporting knobs (`-g` is keyed
+    // since the same day). `=0` off; harnesses that time repeated builds
+    // set `=0`.
     "PLIRON_CGUCACHE",
+    // 2026-12-25: the whole-pipeline cache keys a `-g` function's source
+    // locations by rank in its own sorted list, not by CGU location id
+    // (an edit early in a CGU renumbered every later function's). Cache
+    // configuration, objects identical. Flipped on: `clif-check slrank`
+    // (the pipeline commutes with relabelling: std 4,129 and clcg 12,337
+    // functions; a gate job), stanza `cgucache` leg `slrank`, rg
+    // `-Cdebuginfo=1` editsweep (14 edits, `--check --revert`) every object
+    // equal, 1,079G -> 762G (docs/history/2026-12-25-cgu-tier-g.md §4).
+    // `=0` off.
+    "PLIRON_PIPECACHE_SLRANK",
     // Lifetime-undef on SROA-promoted locals (2026-10-27-spills.md;
     // side-table form in 922d8f7 keeps RSS flat).
     "PLIRON_LTUNDEF",
@@ -2767,6 +2778,13 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // `=0` takes every function
     // (docs/history/2026-12-25-rebuild-front.md §2a).
     ("PLIRON_CODECACHE_MIN", "16"),
+    // 2026-12-25: the whole-pipeline cache only in optimized builds. At
+    // `-O0` keying, storing and replaying a function cost more than its
+    // few steps: ripgrep's dev build cold 263.3G -> 191.1G (stock 143.2G),
+    // warm 117.4G -> 117.9G (the CGU tier does the warm work), cache
+    // 215 -> 60 MB (docs/history/2026-12-25-cgu-tier-g.md §6). Objects
+    // identical. `=1` every build, `=0` off.
+    ("PLIRON_PIPECACHE", "opt"),
     // 2026-12-25 (`docs/history/2026-12-25-image-nfold.md`): the inliner's
     // lean walks count no load or store of a non-escaping slot of at most
     // 16 bytes (an `io::Result<usize>`, an `Option<ptr>`: CLIF promotes

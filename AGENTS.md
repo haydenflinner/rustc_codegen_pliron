@@ -1464,12 +1464,14 @@ time, memory, code size, stack frames) in ~20 min and writes
   `cgucache` (legs `pool`, `poolx`, `chunk`, `chunks`, `g` (16 CGUs at `-g`, two edits) and
   `slrank`; the three probes must fail it);
   `docs/history/2026-12-25-cgu-tier.md` §7.
-- `PLIRON_PIPECACHE=0|opt` (cache configuration, not keyed; default all)
-  — the step cache's whole-pipeline tier (`pipe/`, one entry per function's
-  CLIF pipeline): `=0` off, `=opt` only in optimized builds. At `-O0` it is
-  a pure loss: ripgrep's dev build (cargo's profile, CGU tier on) cold
-  263.3G with it, 191.1G with `=opt` (stock 143.2G), warm 117.4G / 117.9G,
-  cache 215 / 60 MB. `PLIRON_PIPECACHE_SLRANK=1` (opt-in, not keyed): the
+- `PLIRON_PIPECACHE` (cache configuration, not keyed; default `opt` since
+  2026-12-25, `=1` every build, `=0` off) — the step cache's
+  whole-pipeline tier (`pipe/`, one entry per function's CLIF pipeline),
+  only in optimized builds. At `-O0` it is a pure loss: ripgrep's dev build
+  (cargo's profile, CGU tier on) cold 263.3G with it, 191.1G with `=opt`
+  (stock 143.2G), warm 117.4G / 117.9G, cache 215 / 60 MB.
+  `PLIRON_PIPECACHE_SLRANK` (default on since 2026-12-25, `=0` off; not
+  keyed): the
   pipe key reads a `-g` function's source locations by rank instead of id
   (lowering puts a function's srclocs on base 0: they are its CGU's location
   ids, and `dbg::compact` numbers them in table order, so an edit early in a
