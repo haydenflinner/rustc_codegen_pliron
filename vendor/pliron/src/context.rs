@@ -131,6 +131,11 @@ pub struct Context {
     /// ([Identifier::static_key]): the derived `get_attr_*` getters look up
     /// the same `dict_key!` statics on every call.
     pub(crate) attr_key_ptrs: RefCell<HMap<(usize, usize), u32>>,
+    /// PLIRON: a direct-mapped cache in front of `attr_key_ptrs`, slot
+    /// `(address >> 3 ^ length) % 64`: a getter's lookup is a load and two
+    /// compares instead of a borrow and a hash probe. Holds only pairs
+    /// `attr_key_ptrs` holds (ids are never reassigned).
+    pub(crate) attr_key_cache: [Cell<(usize, usize, u32)>; 64],
     /// Registered [Dialect]s.
     pub(crate) dialects: HMap<DialectName, Dialect>,
     /// Storage for uniqued [TypeObj]s.
@@ -511,11 +516,18 @@ impl Context {
         let Some(sk) = k.static_key() else {
             return self.attr_key_ids.borrow().get(k).copied();
         };
+        let slot = &self.attr_key_cache[((sk.0 >> 3) ^ sk.1) & 63];
+        let (ca, cl, cid) = slot.get();
+        if ca == sk.0 && cl == sk.1 {
+            return Some(cid);
+        }
         if let Some(&id) = self.attr_key_ptrs.borrow().get(&sk) {
+            slot.set((sk.0, sk.1, id));
             return Some(id);
         }
         let id = self.attr_key_ids.borrow().get(k).copied()?;
         self.attr_key_ptrs.borrow_mut().insert(sk, id);
+        slot.set((sk.0, sk.1, id));
         Some(id)
     }
 
@@ -549,6 +561,7 @@ impl Default for Context {
             attr_keys: RefCell::new(Vec::new()),
             attr_key_ids: RefCell::new(HMap::default()),
             attr_key_ptrs: RefCell::new(HMap::default()),
+            attr_key_cache: std::array::from_fn(|_| Cell::new((0, 0, 0))),
             dialects: HMap::default(),
             type_store: UniqueStore::default(),
             uniqued_any_store: UniqueStore::default(),
