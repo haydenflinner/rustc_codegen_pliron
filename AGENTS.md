@@ -919,6 +919,21 @@ time, memory, code size, stack frames) in ~20 min and writes
   `Display` digit loops (std static +0.4%, weighted -0.04%). Tests `bitcast_chain.rs`,
   `unroll_symsel.rs`, stanza `pmulllane`;
   `docs/history/2026-12-25-crc32-pmull.md`.
+- `PLIRON_LOADPRE_EXT=1|2` (opt-in, 2026-12-25; fdeflate's `write_bits`)
+  — loadfwd's load PRE also answers an extending load (`uloadN`/`sloadN`)
+  from the narrow value it tracks for the location, as an extension of it.
+  `self.nbits` (a `u8` field) is read as `load.i8` for `self.nbits += n`
+  and as `uload8.i64` for `bits << self.nbits`: PRE gave the first a
+  loop-header parameter and left the second a load every trip. `=1` takes
+  hits only (a value known at the load); `=2` also places a parameter by
+  edge PRE (measured mixed: the narrow parameter is not known
+  zero-extended, and each compare the egraph narrows extends it again).
+  `=1`: image exact 0.9760x -> 0.9735x (`write_data` -0.75M, `write_run`
+  +0.16M: one more callee-saved register), held-out blake3 -0.068%, the
+  rest within 0.03%; std 9 functions, all better weighted. `=2`: image
+  0.9712x (`read_compressed` -0.53M more) but compression +0.15%, json
+  +0.03%. Tests `loadpre_ext.rs`, `loadpre_ext_edge.rs`;
+  `docs/history/2026-12-25-fdeflate-nbits.md`.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
   measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is
   default on for aarch64 as `_A64` since 2026-12-25, see above). `NFOLD_EARLY`

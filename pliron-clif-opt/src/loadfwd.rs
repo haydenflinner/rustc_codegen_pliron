@@ -4907,6 +4907,11 @@ fn pre(
     };
     let mut dom: Option<DominatorTree> = None;
     let mut fwd: Vec<(Inst, Value)> = Vec::new();
+    // `PLIRON_LOADPRE_EXT`: `uloadN`/`sloadN` hits, rewritten to an
+    // extension of the available narrow value (`signed`).
+    let mut fwd_ext: Vec<(Inst, Value, bool)> = Vec::new();
+    let ext_pre = *LOADPRE_EXT >= 1;
+    let ext_edge = *LOADPRE_EXT >= 2;
     // Would block `x` keep `loc` if it were available at its start (the
     // same transfer as the `out` fixpoint)? For `edge_pre`'s upward walk.
     // The entry value must survive, not just the key: a block that
@@ -5048,6 +5053,61 @@ fn pre(
                         st.insert(loc, St::Local(v));
                     } else if st.len() < MAX_ENTRIES {
                         st.insert(loc, St::Local(res));
+                    }
+                }
+                // `PLIRON_LOADPRE_EXT=1`: an extending load of a location
+                // whose narrow value is known here (a block-entry value or
+                // one this block made) is that value extended. fdeflate's
+                // `write_bits` reads `self.nbits` as `load.i8` for the add
+                // and as `uload8.i64` for `bits << self.nbits`: PRE gave the
+                // first a loop-header parameter and left the second a load
+                // every trip. A miss records nothing (the result is not
+                // the location's type).
+                InstructionData::Load { opcode: lop, arg, offset, .. }
+                    if ext_pre
+                        && notrap(func, i)
+                        && matches!(
+                            lop,
+                            Opcode::Uload8
+                                | Opcode::Uload16
+                                | Opcode::Uload32
+                                | Opcode::Sload8
+                                | Opcode::Sload16
+                                | Opcode::Sload32
+                        ) =>
+                {
+                    let mty = match lop {
+                        Opcode::Uload8 | Opcode::Sload8 => types::I8,
+                        Opcode::Uload16 | Opcode::Sload16 => types::I16,
+                        _ => types::I32,
+                    };
+                    let signed = matches!(lop, Opcode::Sload8 | Opcode::Sload16 | Opcode::Sload32);
+                    let (r, o) = nm.pair(func, ps, na, arg).1;
+                    let loc = (r, o.wrapping_add(i64::from(i32::from(offset))), mty);
+                    let v = if let Some(&s) = st.get(&loc) {
+                        match s {
+                            St::Local(v) => Some(v),
+                            St::In => start_val(func, &mut pre, b, loc),
+                        }
+                    } else if ext_edge
+                        && !clobbered
+                        && writes.iter().all(|&(w, ms)| !may_write_iso(w, ms, loc, iso, ncc))
+                        && pliron_cfg::bisect("loadpre-ext-edge")
+                    {
+                        // `=2`: `edge_pre`, whose compensating loads are plain
+                        // `load.<loc type>` from this load's address. Mixed:
+                        // the narrow parameter is not known zero-extended,
+                        // and once the egraph narrows a compare of its
+                        // `uextend` each compare extends it again.
+                        edge_pre(func, cfg, &mut dom, &out, &reach, &mut pre, b, i, loc, deref, Some(&preserves), Some(&carry), true)
+                    } else {
+                        None
+                    };
+                    if let Some(v) = v
+                        && pliron_cfg::bisect("loadpre-ext")
+                    {
+                        fwd_ext.push((i, v, signed));
+                        st.insert(loc, St::Local(v));
                     }
                 }
                 InstructionData::Store {
@@ -5366,8 +5426,28 @@ fn pre(
         func.dfg.change_to_alias(r, v);
         n += 1;
     }
+    for &(i, v, signed) in &fwd_ext {
+        use cranelift_codegen::ir::InstBuilder as _;
+        if dead_vals.contains(&v) {
+            continue;
+        }
+        let rty = func.dfg.value_type(func.dfg.first_result(i));
+        if signed {
+            func.replace(i).sextend(rty, v);
+        } else {
+            func.replace(i).uextend(rty, v);
+        }
+        n += 1;
+    }
     n
 }
+
+/// `PLIRON_LOADPRE_EXT=1` (opt-in): load PRE also answers `uloadN`/`sloadN`
+/// from the narrow value it tracks for the location (`pre`); `=2` also
+/// places a parameter for one by edge PRE.
+static LOADPRE_EXT: pliron_cfg::EnvMemo<u8> = pliron_cfg::EnvMemo::new(|| {
+    pliron_cfg::env_get("PLIRON_LOADPRE_EXT").and_then(|v| v.parse().ok()).unwrap_or(0)
+});
 
 /// Remove stores into stack slots that nothing reads and whose address never
 /// escapes, typically left behind once every load out of the slot has been
