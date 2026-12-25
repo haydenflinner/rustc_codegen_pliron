@@ -8,6 +8,7 @@
 pub mod armhoist;
 pub mod bufpool;
 pub mod codecache;
+pub mod ehresume;
 mod pmap;
 pub mod argtail;
 pub mod target;

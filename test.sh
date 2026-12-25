@@ -808,6 +808,25 @@ t_ehcatch() {
   done
 }
 
+t_ehresume() {
+  # PLIRON_EHRESUME=1: an inlined callee's `resume` (an invoke of
+  # `_Unwind_Resume` into the site's cleanup pad) is a jump to that pad.
+  # Drop order and the caught panics equal stock rustc's with the knob off
+  # and on, and on, `run`'s object calls `_Unwind_Resume` fewer times.
+  rustc --edition 2021 -O tests/ehresume/main.rs -o $out/ehresume-stock$exe || return 1
+  local e o n0= n1=
+  for e in "PLIRON_EHRESUME=0" "PLIRON_EHRESUME=1"; do
+    for o in "-O" "-Ccodegen-units=1 -O"; do
+      env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/ehresume/main.rs -o $out/ehresume$exe || return 1
+      diff <($out/ehresume-stock$exe) <($out/ehresume$exe) || { echo "ehresume: [$e] $o differs from stock" >&2; return 1; }
+    done
+    env $e rustc $BE --edition 2021 -O -Ccodegen-units=1 --emit=obj tests/ehresume/main.rs -o $out/ehresume.o || return 1
+    local n=$(objdump -dr $out/ehresume.o | grep -c "_Unwind_Resume")
+    if [ "$e" = "PLIRON_EHRESUME=0" ]; then n0=$n; else n1=$n; fi
+  done
+  [ "$n1" -lt "$n0" ] || { echo "ehresume: _Unwind_Resume references $n0 -> $n1 with the knob on" >&2; return 1; }
+}
+
 t_tapsample() {
   # PLIRON_NFOLD_EARLY + PLIRON_BCHECK_NARROW: image's horizontal_sample
   # tap loop (`get_pixel(left + i as u32, y)` under `enumerate()`) is
@@ -3755,6 +3774,7 @@ want unrollexit && t_unrollexit
 want tapsample && t_tapsample
 want slprec && t_slprec
 want ehcatch && t_ehcatch
+want ehresume && t_ehresume
 want bcheck && t_bcheck
 want unswitch && t_unswitch
 want slotmerge && t_slotmerge

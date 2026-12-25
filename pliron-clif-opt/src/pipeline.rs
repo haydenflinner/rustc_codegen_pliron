@@ -6442,6 +6442,22 @@ fn s_coldremat(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+// An inlined callee's `resume`, an invoke of the site's cleanup pad, is a
+// jump to that pad (`ehresume`, `PLIRON_EHRESUME=1`).
+fn s_ehresume(p: &mut Pipe, an: &mut Analysis) -> usize {
+    if p.target.is_wasm() {
+        return 0;
+    }
+    let k = crate::ehresume::run(&mut p.clctx.func, p.fn_names);
+    if k > 0 {
+        an.invalidate(&p.clctx.func);
+        if p.dump {
+            p.dump("ehresume");
+        }
+    }
+    k
+}
+
 fn s_panicstub(p: &mut Pipe, an: &mut Analysis) -> usize {
     // Native only: never run or measured on wasm.
     if p.target.is_wasm() {
@@ -6570,6 +6586,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // Before any block merge: see `s_scopedfwd`.
         step("scopedfwd", "loadfwd", Gate::OptIn("PLIRON_SCOPED_NOALIAS"), s_scopedfwd)
             .needs(shape::LOAD),
+        // Before anything merges or copies cleanup code: an inlined `resume`
+        // (`try_call _Unwind_Resume` into the site's cleanup pad) becomes a
+        // jump to the pad, so the chains ahead of it can merge.
+        step("ehresume", "ehresume", Gate::OptIn("PLIRON_EHRESUME"), s_ehresume).needs(shape::CALL),
         // `assume` branches are consumed before anything can trip over
         // them: an `assume(c <= char::MAX)` branch between a decode join
         // and its use kept jumpthread from specialising the ASCII arm
