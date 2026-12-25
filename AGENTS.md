@@ -870,7 +870,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   `PLIRON_INLINE_COSTTRACE=<symbol>` with `pliron::inline_cost=debug`
   lists the ops a walk counts. `docs/history/2026-12-25-image-nfold.md`.
 - `PLIRON_REJOIN_MULTI`, `PLIRON_TZCMP`, `PLIRON_EDGESINK_NOBACK`,
-  `PLIRON_TOPPAGE_LATE` (opt-in, 2026-12-25; png's encoder
+  `PLIRON_TOPPAGE_LATE` (default on since 2026-12-25, `REJOIN_MULTI`
+  plainly, the other three for an aarch64 build as `_A64`; png's encoder
   `filter_internal`, four `chunks_exact(32)` zips). `REJOIN_MULTI`
   (inside `nfold0`, so aarch64 by default): `split_rejoin_tests` also
   splits a zip's `Option` join whose re-test reads the end test negated

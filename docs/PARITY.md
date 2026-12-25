@@ -792,7 +792,7 @@ column; instructions take the minimum over rounds.
 | rayon (1 worker) | 1.102x | 1.043x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
 | ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x |
-| image (png) | 1.106x (1.033x\*, 1.000x\*\*) | 1.182x (1.071x\*) | **1.045x** (**1.026x**\*, **0.992x**\*\*) |
+| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*) | 1.182x (1.071x\*, 1.034x\*\*\*) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*) |
 | arrow (polars slot) | 1.355x | 1.010x | 1.311x |
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
@@ -828,6 +828,16 @@ instructions 1.000x. Held-out html -0.80%, json -0.87%, blind-sig
 -0.42%, protobuf +0.27% (accepted); ripgrep Linux exact -1.9%, tokio
 -0.3%, arrow -0.2% (macOS). A size purchase: ctime SIZ 1.063x -> 1.095x
 (single run).
+
+\*\*\* 2026-12-25, png's encoder `filter_internal`
+(`docs/history/2026-12-25-png-filter-zip.md`): `PLIRON_REJOIN_MULTI`,
+`PLIRON_TZCMP_A64`, `PLIRON_EDGESINK_NOBACK_A64`,
+`PLIRON_TOPPAGE_LATE_A64` (default on) split its `chunks_exact(32)` zip
+joins and make the chunk test a zero test: image exact 0.9918x ->
+**0.9801x** (`filter_internal` 8.12M -> 5.67M, LLVM 4.69M), macOS 15
+rounds instructions 0.986x, cycles 1.044x -> 1.034x; held-out within
+0.002%. Left in `filter_internal`: the scalar remainders (LLVM's are
+8 wide) and the `0..bpp` loop.
 
 The table at `81ff714a` (2026-12-23, the interleave flip):
 

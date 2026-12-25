@@ -188,6 +188,18 @@ pub const DEFAULT_ON: &[&str] = &[
     "PLIRON_NFOLD_EARLY_A64",
     "PLIRON_IVPTR_PARAM_A64",
     "PLIRON_BCHECK_NESTONE",
+    // 2026-12-25 (`docs/history/2026-12-25-png-filter-zip.md`): png's
+    // `chunks_exact(32)` zips in `filter_internal`. `REJOIN_MULTI` splits a
+    // join with a negated re-test and a shared remainder exit (inside
+    // `nfold0`), `TZCMP` makes `len >= 32` on a multiple of 32 a zero test,
+    // `EDGESINK_NOBACK` keeps the cursor steps in the latch, `TOPPAGE_LATE`
+    // folds the out cursor's `p + 32 == 0`. image exact 0.9918x -> 0.9801x,
+    // held-out within 0.002%, std corpus weighted -1.2%. The last three are
+    // read on aarch64 (`_A64`), `=1` any target, `=0` off each.
+    "PLIRON_REJOIN_MULTI",
+    "PLIRON_TZCMP_A64",
+    "PLIRON_EDGESINK_NOBACK_A64",
+    "PLIRON_TOPPAGE_LATE_A64",
     // 2026-12-23 (`docs/history/2026-12-23-paeth-ehcatch.md`): `slprec`
     // packs png's serial Paeth unfilter across channels, as LLVM's SLP does
     // (image exact 1.6232x -> 1.5218x; nothing else fires). Read only on

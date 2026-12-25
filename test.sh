@@ -575,20 +575,22 @@ t_pngzip() {
   # goes to the one remainder block), PLIRON_TZCMP makes `len >= 32` on a
   # length that stays a multiple of 32 a zero test, PLIRON_EDGESINK_NOBACK
   # keeps the cursor steps out of a back-edge block and PLIRON_TOPPAGE_LATE
-  # folds the out cursor's `p + 32 == 0` after its stores. Output equals
-  # stock rustc's under the verifier with the knobs off and on; on aarch64
-  # no chunk test compares against 32.
+  # folds the out cursor's `p + 32 == 0` after its stores (default on for
+  # aarch64). Output equals stock rustc's under the verifier by default,
+  # with the knobs on and off; on aarch64 no chunk test compares against 32
+  # by default.
   rustc --edition 2021 -O tests/pngzip/main.rs -o $out/pngzip-stock$exe || return 1
   local e o
   local on="PLIRON_REJOIN_MULTI=1 PLIRON_TZCMP=1 PLIRON_EDGESINK_NOBACK=1 PLIRON_TOPPAGE_LATE=1"
-  for e in "X=0" "$on"; do
+  local off="PLIRON_REJOIN_MULTI=0 PLIRON_TZCMP=0 PLIRON_EDGESINK_NOBACK=0 PLIRON_TOPPAGE_LATE=0"
+  for e in "X=0" "$on" "$off"; do
     for o in "-O" "-Copt-level=0"; do
       env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/pngzip/main.rs -o $out/pngzip$exe || return 1
       diff <($out/pngzip-stock$exe) <($out/pngzip$exe) || { echo "pngzip: [$e] $o differs from stock" >&2; return 1; }
     done
   done
   case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
-  env $on rustc $BE --edition 2021 -O --emit=obj tests/pngzip/main.rs -o $out/pngzip.o || return 1
+  rustc $BE --edition 2021 -O --emit=obj tests/pngzip/main.rs -o $out/pngzip.o || return 1
   local n
   n=$(objdump -d --no-show-raw-insn $out/pngzip.o | awk '$2 ~ /15filter_internal>:/ {f=1; next} /^[0-9a-f]+ </{f=0} f' \
     | grep -cE "cmp[[:space:]]+x[0-9]+, #0x20$" || true)

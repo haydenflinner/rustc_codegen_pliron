@@ -108,3 +108,10 @@ the guard).
 target), `PLIRON_X_A64=1` (aarch64, where they were measured) and
 `PLIRON_X=0` (off). `REJOIN_MULTI` is `=1`/`=0` only: it acts inside
 `nfold0`, which is aarch64's by default.
+
+## Default on
+
+Flipped in the commit after the opt-in one: `PLIRON_REJOIN_MULTI` in
+`DEFAULT_ON`, and `PLIRON_TZCMP_A64`, `PLIRON_EDGESINK_NOBACK_A64`,
+`PLIRON_TOPPAGE_LATE_A64`. x86-64 and wasm were not measured, so those
+three stay opt-in there (`=1`).
