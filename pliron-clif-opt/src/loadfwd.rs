@@ -3514,7 +3514,8 @@ pub fn run_deref(
         {
             match &uses {
                 Some(u) => crate::slotprov::compute(func, u),
-                None => crate::slotprov::compute(func, &crate::uses::Uses::new(func)),
+                None => crate::slotprov::compute_lite(func)
+                    .unwrap_or_else(|| crate::slotprov::compute(func, &crate::uses::Uses::new(func))),
             }
         } else {
             None
@@ -4860,9 +4861,6 @@ fn pre(
                 }
             }
         }
-    }
-    if !(stable && work.is_empty()) {
-        return 0;
     }
     let mut pre = Pre {
         cfg,

@@ -191,6 +191,135 @@ fn mayptr(func: &Function, uses: &Uses) -> Option<Vec<bool>> {
     Some(mp)
 }
 
+/// `compute` without a use index, for callers that have none at hand
+/// (building `Uses` for this alone was most of its cost): `None` when
+/// the answer needs one, else exactly `compute`'s answer. `compute` needs
+/// the index only for `mayptr`, at a slot address plus a variable index,
+/// so this gives up there, and also wherever its result could depend on
+/// the worklist's order (a value two slot addresses reach, an alias two
+/// `stack_addr`s share). Without those, every slot address has one slot,
+/// the derived addresses are the fixpoint of the constant `iadd`s, and
+/// each use of one is judged once by the same rules as `compute`'s, so
+/// the slot map, the open set and the step count all agree.
+pub fn compute_lite(func: &Function) -> Option<Option<SlotProv>> {
+    use cranelift_codegen::ir::Inst;
+    const NONE: u32 = u32::MAX;
+    let mut sp = SlotProv::default();
+    let mut slot: Vec<u32> = vec![NONE; func.dfg.num_values()];
+    let mut iadds: Vec<Inst> = Vec::new();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            match func.dfg.insts[i] {
+                InstructionData::StackAddr { stack_slot, .. } => {
+                    let r = func.dfg.resolve_aliases(func.dfg.first_result(i));
+                    if slot[r.index()] != NONE {
+                        return None;
+                    }
+                    slot[r.index()] = stack_slot.as_u32();
+                    sp.base.insert(r, stack_slot);
+                }
+                InstructionData::Binary {
+                    opcode: Opcode::Iadd,
+                    ..
+                } => iadds.push(i),
+                _ => {}
+            }
+        }
+    }
+    let is_const = |v: Value| {
+        func.dfg
+            .value_def(v)
+            .inst()
+            .is_some_and(|d| func.dfg.insts[d].opcode() == Opcode::Iconst)
+    };
+    // The addresses a constant `iadd` derives from a slot address.
+    let mut converged = false;
+    for _ in 0..8 {
+        let mut changed = false;
+        for &i in &iadds {
+            let args = func.dfg.inst_args(i);
+            let a = func.dfg.resolve_aliases(args[0]);
+            let b = func.dfg.resolve_aliases(args[1]);
+            if a == b {
+                continue;
+            }
+            let s = match (slot[a.index()], slot[b.index()]) {
+                (NONE, NONE) => continue,
+                (sa, NONE) if is_const(b) => sa,
+                (NONE, sb) if is_const(a) => sb,
+                // A variable index (`mayptr`), or two slot addresses.
+                _ => return None,
+            };
+            let r = func.dfg.resolve_aliases(func.dfg.first_result(i));
+            match slot[r.index()] {
+                NONE => {
+                    slot[r.index()] = s;
+                    sp.base.insert(r, StackSlot::from_u32(s));
+                    changed = true;
+                }
+                s2 if s2 != s => return None,
+                _ => {}
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return None;
+    }
+    // Every use of a slot address, judged as `compute` judges it.
+    let budget = 16 * func.dfg.num_values() + 4096;
+    let mut steps = 0usize;
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            for v in func.dfg.inst_values(i) {
+                let v = func.dfg.resolve_aliases(v);
+                let s = slot[v.index()];
+                if s == NONE {
+                    continue;
+                }
+                steps += 1;
+                let data = &func.dfg.insts[i];
+                let args = func.dfg.inst_args(i);
+                let ok = match data {
+                    InstructionData::Load { .. } => true,
+                    InstructionData::Store { .. } => func.dfg.resolve_aliases(args[0]) != v,
+                    InstructionData::Binary {
+                        opcode: Opcode::Iadd,
+                        ..
+                    } => {
+                        let a = func.dfg.resolve_aliases(args[0]);
+                        let b = func.dfg.resolve_aliases(args[1]);
+                        let o = if a == v { b } else { a };
+                        if a == b {
+                            false
+                        } else if is_const(o) {
+                            // The fixpoint above gave the result `s`.
+                            let r = func.dfg.resolve_aliases(func.dfg.first_result(i));
+                            if slot[r.index()] != s {
+                                return None;
+                            }
+                            true
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => data.opcode() == Opcode::Icmp,
+                };
+                if !ok {
+                    sp.open.insert(StackSlot::from_u32(s));
+                }
+            }
+        }
+    }
+    if steps > budget {
+        return Some(None);
+    }
+    Some(Some(sp))
+}
+
 /// `None` when a walk runs over budget: the caller then claims nothing.
 pub fn compute(func: &Function, uses: &Uses) -> Option<SlotProv> {
     let mut sp = SlotProv::default();
@@ -384,6 +513,58 @@ mod tests {
             let sp = compute(&func, &Uses::new(&func)).unwrap();
             assert_eq!(sp.slot_of(&func, Root::S(ss)), None, "kind {kind}\n{}", func.display());
             assert!(!sp.apart(&func, Root::S(ss), Root::V(p)), "kind {kind}");
+        }
+    }
+
+    /// `compute_lite` against `compute`: constant offsets whose chain is
+    /// defined later in the layout than it is used (`b2` runs before
+    /// `b1`), a second slot whose address is stored as a value, and a
+    /// variable index, where it must give up.
+    #[test]
+    fn lite_agrees_with_compute() {
+        for variant in 0..3 {
+            let mut sig = Signature::new(CallConv::Fast);
+            sig.params.push(AbiParam::new(types::I64));
+            let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+            let b0 = func.dfg.make_block();
+            let b1 = func.dfg.make_block();
+            let b2 = func.dfg.make_block();
+            for b in [b0, b1, b2] {
+                func.layout.append_block(b);
+            }
+            let ss = func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 64, 3));
+            let st = func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+            let p = func.dfg.append_block_param(b0, types::I64);
+            let mut cur = FuncCursor::new(&mut func).at_bottom(b0);
+            let a = cur.ins().stack_addr(types::I64, ss, 0);
+            let t = cur.ins().stack_addr(types::I64, st, 0);
+            cur.ins().jump(b2, &[]);
+            let mut cur = FuncCursor::new(&mut func).at_bottom(b2);
+            let eight = cur.ins().iconst(types::I64, 8);
+            let x = cur.ins().iadd(eight, a);
+            if variant == 1 {
+                cur.ins().store(MemFlagsData::new(), t, p, 0);
+            }
+            cur.ins().jump(b1, &[]);
+            let mut cur = FuncCursor::new(&mut func).at_bottom(b1);
+            let four = cur.ins().iconst(types::I64, 4);
+            let off = if variant == 2 { p } else { four };
+            let y = cur.ins().iadd(x, off);
+            let v = cur.ins().load(types::I64, MemFlagsData::new(), y, 0);
+            cur.ins().store(MemFlagsData::new(), v, t, 0);
+            cur.ins().icmp(IntCC::Equal, y, p);
+            cur.ins().return_(&[]);
+            let full = compute(&func, &Uses::new(&func)).unwrap();
+            match compute_lite(&func) {
+                None => assert_eq!(variant, 2, "{}", func.display()),
+                Some(lite) => {
+                    assert_ne!(variant, 2);
+                    let lite = lite.unwrap();
+                    assert!(lite.base == full.base && lite.open == full.open, "{}", func.display());
+                    assert_eq!(lite.slot_of(&func, Root::V(y)), Some(ss));
+                    assert_eq!(lite.slot_of(&func, Root::S(st)), (variant == 0).then_some(st));
+                }
+            }
         }
     }
 }
