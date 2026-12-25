@@ -44,7 +44,7 @@ The hot instance is `small_sort_general<(usize, i64), sort_unstable_by(..)>`
   `merge_down`'s `p.wrapping_sub(is_l as usize)` is `cset; neg; add lsl #4`
   (CLIF `p + (-(uextend c) << 4)`) where `sub lsl #4` does.
 
-## 3. FLAGDUP on aarch64 (`PLIRON_A64_FLAGDUP`)
+## 3. FLAGDUP on aarch64 (`PLIRON_A64_FLAGDUP`, default on for aarch64 since the flip, §5)
 
 The emit-time FLAGDUP elision (`machinst/vcode.rs`: a compare with the
 same key and unchanged operand registers as the tracked flag state, only
@@ -98,3 +98,26 @@ code byte-identical between the two builds: data, not code).
 
 Output checksums of all eight popular crates are equal to the default's
 under each knob.
+
+## 5. Both, and the flip
+
+Both knobs against the default at `6e3202ec`, exact: arrow 1.3081x ->
+**1.3003x** (-1.09M: `small_sort_general` 10.56M -> 9.84M, LLVM 9.10M;
+`sort8_stable` 3.67M -> 3.31M), csv -0.21M, rayon -0.09M, tokio -0.05M,
+zstd -0.04M, sha2/httparse/blake3 0. Held-out: html -66.7k (-0.073%),
+blind-sig -50.9k (-0.17%), regex -17.5k, json -5.1k, protobuf -3.7k,
+pulldown -2.2k, compression -0.2k, blake3 0. image -2k.
+
+The merge loop is now LLVM's 23 instructions: `cmp; cset; csel` per side
+(the `cset ge` of the opposite compare reuses the flags), `sub x, x, c, lsl
+#4` for `merge_down`'s steps. One compare is still repeated: the left
+side's `cmp` again after the right side's (two flag states interleaved;
+LLVM schedules each compare's users together).
+
+Flipped: `PLIRON_A64_FLAGDUP` and `PLIRON_A64_NEGSHL` default on (the code
+is aarch64's, so plainly `!= "0"`), `=0` each off; with both `=0` the std
+corpus codegen equals the previous default's. The default build gives
+arrow 1.3003x as the combined run did.
+
+Left in `small_sort_general`: the insertion loop's extra instruction (§2),
+about 0.37M; `sort8_stable` +0.32M.

@@ -1257,7 +1257,7 @@ impl MachInst for Inst {
         }
     }
 
-    // PLIRON (`PLIRON_A64_FLAGDUP=1`, opt-in): classify flag effects for
+    // PLIRON (`PLIRON_A64_FLAGDUP`, default on since 2026-12-25, `=0` off): classify flag effects for
     // the emit-time FLAGDUP elision (`vcode.rs`), which was x64-only. A
     // select or a materialized compare (`cset`) and a `csel` on the same
     // `icmp` are lowered with a `cmp` each (`cmp; cset; cmp; csel`:
@@ -1270,7 +1270,7 @@ impl MachInst for Inst {
     // write no flags (`csel`, `cset`, ...). Everything else `Other`.
     fn flag_kind(&self) -> FlagKind {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_A64_FLAGDUP").as_deref() == Ok("1")) {
+        if !*ON.get_or_init(|| std::env::var("PLIRON_A64_FLAGDUP").as_deref() != Ok("0")) {
             return FlagKind::Other;
         }
         // Operands are vregs in the TAILDUP pre-pass, which only needs

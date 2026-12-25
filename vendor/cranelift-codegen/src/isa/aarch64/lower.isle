@@ -142,7 +142,7 @@
       (if-let amt (lshl_from_imm64 ty k))
       (add_shift ty y x amt))
 
-;; PLIRON (`PLIRON_A64_NEGSHL=1`, opt-in): `x + (-y << k)` is `sub x, x, y, lsl k`
+;; PLIRON (`PLIRON_A64_NEGSHL`, default on since 2026-12-25, `=0` off): `x + (-y << k)` is `sub x, x, y, lsl k`
 ;; (`p.wrapping_sub(b as usize)` on 16-byte elements: driftsort's `merge_down`
 ;; stepped a pointer back as `cset; neg; add lsl #4`). In the lowering, not
 ;; the egraph: as an egraph rule the cheaper `isub` changed if-conversion's

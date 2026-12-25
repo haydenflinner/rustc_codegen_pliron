@@ -5758,7 +5758,7 @@ positions (sorted after it, the wrong reload was dropped: regex and
 brotli crashed). `pliron_epsort_selftest` (run by
 `pliron-clif-opt/tests/editpair_sort.rs`) checks which runs move.
 
-## FLAGDUP on aarch64 (2026-12-25, `PLIRON_A64_FLAGDUP=1`, opt-in)
+## FLAGDUP on aarch64 (2026-12-25, `PLIRON_A64_FLAGDUP`, default on since then, `=0` off)
 
 `isa/aarch64/inst/mod.rs` (`flag_kind`): FLAGDUP, the emit-time elision of
 a compare whose flags are still live (`machinst/vcode.rs`), was x64-only:
@@ -5775,7 +5775,7 @@ pre-pass also reads `flag_kind` (a body with a `Cmp` is not copied).
 `PLIRON_FLAGX` (the cross-block mode) was not measured on aarch64. Test
 `pliron-clif-opt/tests/aarch64_flagdup.rs`.
 
-## `x + (-y << k)` as `sub x, y, lsl k` (2026-12-25, `PLIRON_A64_NEGSHL=1`, opt-in)
+## `x + (-y << k)` as `sub x, y, lsl k` (2026-12-25, `PLIRON_A64_NEGSHL`, default on since then, `=0` off)
 
 `isa/aarch64/lower.isle` (`iadd_ineg_ishl_right`/`_left`, priorities
 44/45), `lower/isle.rs` (`pliron_a64_negshl`): `p.wrapping_sub(b as usize)`

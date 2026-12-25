@@ -2341,7 +2341,7 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
     /// and odd lanes (`uzp1`/`uzp2` shuffles) as one `umaxp`/`addp`.
     fn pliron_a64_negshl(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_A64_NEGSHL").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_NEGSHL").as_deref() != Ok("0"))
     }
 
     fn pliron_pairwise_isle(&mut self) -> bool {

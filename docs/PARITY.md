@@ -793,7 +793,7 @@ column; instructions take the minimum over rounds.
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
 | ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x |
 | image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶) |
-| arrow (polars slot) | 1.355x | 1.010x | 1.311x |
+| arrow (polars slot) | 1.355x | 1.010x | 1.311x (1.308x at `6e3202ec`, **1.300x**♯) |
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
 | httparse | 1.173x | 0.943x | 1.187x |
@@ -894,6 +894,18 @@ instructions 0.9751x -> 0.9486x, cycles 0.9850x -> **0.9736x**, wall
 Held-out compression -0.37%, pulldown -0.12%, blind-sig -0.09%, html
 +0.10% (accepted); rayon -0.22%, httparse +0.37% after placement
 (accepted), zstd +0.09%.
+
+♯ 2026-12-25 (`docs/history/2026-12-25-arrow-flagdup.md`):
+`PLIRON_A64_FLAGDUP` and `PLIRON_A64_NEGSHL` (vendored, aarch64, default
+on): FLAGDUP's emit-time elision of a compare whose flags are still live
+runs on aarch64 (it was x64-only), and `x + (-y << k)` lowers to `sub lsl`.
+driftsort's `bidirectional_merge` loop 29 -> 23 instructions (LLVM's
+count). arrow exact 1.3081x -> **1.3003x** (`small_sort_general` 10.56M ->
+9.84M, LLVM 9.10M; `sort8_stable` -0.36M), csv -0.04%, rayon -0.12%;
+held-out html -0.073%, regex -0.039%, blind-sig -0.17%, the rest better
+or equal; image -2k. The sort rows were +7.4M at the 2026-12-23
+attribution, about 1.0M now; arrow's gap is in `BooleanArray::from`,
+`collect_bool`, memchr's NEON searcher and `apply_op` (history §1).
 
 The table at `81ff714a` (2026-12-23, the interleave flip):
 
