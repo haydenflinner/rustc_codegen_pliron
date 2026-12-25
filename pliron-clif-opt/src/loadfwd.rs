@@ -5380,8 +5380,15 @@ pub fn dead_slot_stores(func: &mut Function) -> usize {
     let ps = &param_src(func);
     let na: &FxHashSet<Value> = &FxHashSet::default();
     let mut stores = Vec::new();
-    for b in func.layout.blocks() {
+    // `root` per value: the scan does not mutate `func`, and a slot address
+    // is an operand of every access through it.
+    let mut roots: VMap<Root> = VMap::default();
+    'scan: for b in func.layout.blocks() {
         for i in func.layout.block_insts(b) {
+            // Every candidate is out: no store can be removed.
+            if dead.is_empty() {
+                break 'scan;
+            }
             let data = &func.dfg.insts[i];
             if let InstructionData::StackAddr {
                 opcode, stack_slot, ..
@@ -5391,7 +5398,7 @@ pub fn dead_slot_stores(func: &mut Function) -> usize {
                 dead.remove(&stack_slot);
             }
             for (k, v) in func.dfg.inst_values(i).enumerate() {
-                let Root::S(s) = root(func, ps, na, v).0 else {
+                let Root::S(s) = *roots.or_insert_with(v, || root(func, ps, na, v).0) else {
                     continue;
                 };
                 if !dead.contains(&s) {
@@ -5405,7 +5412,10 @@ pub fn dead_slot_stores(func: &mut Function) -> usize {
                     InstructionData::Binary {
                         opcode: Opcode::Iadd,
                         ..
-                    } => root(func, ps, na, func.dfg.first_result(i)).0 == Root::S(s),
+                    } => {
+                        let r = func.dfg.first_result(i);
+                        *roots.or_insert_with(r, || root(func, ps, na, r).0) == Root::S(s)
+                    }
                     _ => false,
                 };
                 if !ok {
