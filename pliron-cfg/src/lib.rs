@@ -641,6 +641,13 @@ pub const DEFAULT_ON: &[&str] = &[
     // -0.70% and -0.08%. Off switches: `=0`.
     "PLIRON_INLINE_MOVEKIND",
     "PLIRON_INLINE_FROZENLA",
+    // 2026-12-25: `PLIRON_INLINE_FROZENSKIP`: `frozen_args` skips its
+    // per-load base walks when no frozen record's region is on the clone's
+    // chain and the function has no frozen param (no tag is then
+    // possible). Compile time only, objects identical (regex-syntax native
+    // and wasm32, syn, syn -g, regex-automata, polars_core). polars_core
+    // insn:u -0.48%, syn -1.4%. Off switch: `PLIRON_INLINE_FROZENSKIP=0`.
+    "PLIRON_INLINE_FROZENSKIP",
     // 2026-12-20: `PLIRON_INLINE_SWITCHSHAPE`: prevent bottom-up self-blinding
     // on large-enum `derive(Clone)` bodies (`Token::clone` <- `CowRcStr::clone`).
     // (1) `param_uses` takes `max` instead of `sum` across mutually-exclusive

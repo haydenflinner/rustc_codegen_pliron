@@ -2696,8 +2696,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   fallback maps the caller's frozen params to entry args once per
   `frozen_args` call, not once per clone load. polars_core insn:u -0.70%
   and -0.08%. `docs/history/2026-12-24-inline-movekind.md`.
-- `PLIRON_INLINE_FROZENSKIP` (opt-in, 2026-12-25; compile time only,
-  objects identical) — after each inline `frozen_args` walks every load
+- `PLIRON_INLINE_FROZENSKIP` (default on since 2026-12-25, `=0` off;
+  compile time only, objects identical) — after each inline `frozen_args` walks every load
   of the clone to its pointer base (`ptr_base_memo`, 13.4G on polars_core)
   to tag the ones that read inside a frozen pointee; about 2.4% get a tag.
   A tag needs a record whose region is on the clone entry's region chain
