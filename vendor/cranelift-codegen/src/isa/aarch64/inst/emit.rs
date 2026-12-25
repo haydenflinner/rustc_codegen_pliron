@@ -1098,6 +1098,7 @@ fn pliron_probe_sp() -> bool {
 impl MachInstEmit for Inst {
     type State = EmitState;
     type Info = EmitInfo;
+    const PLIRON_PAIRS_EDITS: bool = true;
 
     fn emit(&self, sink: &mut MachBuffer<Inst>, emit_info: &Self::Info, state: &mut EmitState) {
         // N.B.: we *must* not exceed the "worst-case size" used to compute

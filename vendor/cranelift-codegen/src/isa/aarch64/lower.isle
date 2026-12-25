@@ -86,6 +86,27 @@
 (rule iadd_base_case -1 (lower (iadd (ty_int_ref_scalar_64_extract ty) x y))
       (add ty  x y))
 
+;; PLIRON (`PLIRON_A64_NARROWADD`, opt-in): an i8/i16 `iadd`/`isub` reads
+;; the wide source of an `ireduce` operand instead of its `uxtb`/`uxth`. The
+;; low bits of a sum or difference depend only on the operands' low bits, and
+;; the result's register is dirty above the narrow width anyway
+;; (`narrow_uext_clean` never calls an add clean). fdeflate's literal decode
+;; shifts its bit buffer by `code_bits + code_bits2` (each `entry as u8`)
+;; between dependent table lookups: each `uxtb` ahead of the add was a cycle
+;; on that chain. `narrowadd_ok` keeps the immediate, shifted, multiplied
+;; and extended operand forms to their own rules. Only an i32/i64 source is
+;; read: an i8/i16 one (png's `Avg`, `ireduce.i8 (ushr.i16 s, 1)`, one
+;; `ubfx`) would need its own extension to be computed.
+(decl pure a64_narrowadd_ok (Value Value) bool)
+(extern constructor a64_narrowadd_ok a64_narrowadd_ok)
+(decl narrow_src (Value) Reg)
+(rule 2 (narrow_src (ireduce _ a @ (value_type $I32))) a)
+(rule 1 (narrow_src (ireduce _ a @ (value_type $I64))) a)
+(rule 0 (narrow_src v) v)
+(rule iadd_narrow_src 25 (lower (iadd (fits_in_16 ty) x y))
+      (if-let true (a64_narrowadd_ok x y))
+      (add $I32 (narrow_src x) (narrow_src y)))
+
 ;; Special cases for when one operand is an immediate that fits in 12 bits.
 (rule iadd_imm12_right 4 (lower (iadd (ty_int_ref_scalar_64_extract ty) x (imm12_from_value y)))
       (add_imm ty x y))
@@ -1434,6 +1455,11 @@
 ;; Base case, simply subtracting things in registers.
 (rule isub_base_case -4 (lower (isub (ty_int_ref_scalar_64_extract ty) x y))
       (sub ty x y))
+
+;; PLIRON (`PLIRON_A64_NARROWADD`): as `iadd_narrow_src`.
+(rule isub_narrow_src 25 (lower (isub (fits_in_16 ty) x y))
+      (if-let true (a64_narrowadd_ok x y))
+      (sub $I32 (narrow_src x) (narrow_src y)))
 
 ;; Special case for when one operand is an immediate that fits in 12 bits.
 (rule isub_imm12 0 (lower (isub (ty_int_ref_scalar_64_extract ty) x (imm12_from_value y)))

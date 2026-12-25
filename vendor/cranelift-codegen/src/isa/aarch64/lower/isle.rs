@@ -2790,6 +2790,45 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         *ON.get_or_init(|| std::env::var("PLIRON_A64_UABD").as_deref() != Ok("0"))
     }
 
+    /// PLIRON (`PLIRON_A64_NARROWADD`): a narrow add/sub whose operands
+    /// include an `ireduce` of an i32/i64 (`narrow_src` reads only those),
+    /// and neither of which is a
+    /// constant, a shift, a multiply or an extension (those have their own
+    /// operand forms).
+    fn a64_narrowadd_ok(&mut self, x: Value, y: Value) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_A64_NARROWADD").as_deref() == Ok("1")) {
+            return false;
+        }
+        let dfg = self.lower_ctx.dfg();
+        let op = |v: Value| match dfg.value_def(v) {
+            crate::ir::ValueDef::Result(i, _) => Some(dfg.insts[i].opcode()),
+            _ => None,
+        };
+        let reduce = |v: Value| {
+            op(v) == Some(Opcode::Ireduce)
+                && matches!(
+                    dfg.value_type(dfg.inst_args(dfg.value_def(v).unwrap_inst())[0]).bits(),
+                    32 | 64
+                )
+        };
+        let plain = |v: Value| {
+            !matches!(
+                op(v),
+                Some(
+                    Opcode::Iconst
+                        | Opcode::Ishl
+                        | Opcode::Ushr
+                        | Opcode::Sshr
+                        | Opcode::Imul
+                        | Opcode::Uextend
+                        | Opcode::Sextend
+                )
+            )
+        };
+        (reduce(x) || reduce(y)) && plain(x) && plain(y)
+    }
+
     fn a64_uabdl_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("PLIRON_A64_UABDL").as_deref() != Ok("0"))

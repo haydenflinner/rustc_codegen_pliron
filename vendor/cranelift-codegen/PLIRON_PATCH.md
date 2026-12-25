@@ -5724,3 +5724,36 @@ unfilter as `slprec` emits it computes `|a - c|` and `|b - c|` of widened
 byte vectors, `ushll; ushll; sub; abs` each; with pliron-clif-opt's
 `recassoc` the loop-carried chain goes from 8 dependent vector ops to 6.
 `a64_uabdl_on` reads `PLIRON_A64_UABDL != "0"`. Test stanza `slprec`.
+
+## aarch64 narrow add/sub reads an `ireduce`'s wide source (2026-12-25, `PLIRON_A64_NARROWADD=1`, opt-in)
+
+`isa/aarch64/lower.isle` (`iadd_narrow_src`, `isub_narrow_src`, priority
+25; `narrow_src`), `lower/isle.rs` (`a64_narrowadd_ok`): an `i8`/`i16`
+`iadd`/`isub` with an `ireduce` operand of an `i32`/`i64` is a 32-bit
+`add`/`sub` of the wide registers, not of the `uxtb`/`uxth` that the
+`ireduce` rule materializes. The sum's low bits depend only on the
+operands' low bits, and `wide_uext_clean` never calls an add clean, so a
+reader of the narrow result extends it as before (a `uextend` folds into
+the next add's `UXTB` operand). fdeflate's literal decode shifts its bit
+buffer by `nbits + entry as u8` between dependent table lookups: `ldr;
+uxtb; uxtb; add; lsr; and; ldr` per lookup, LLVM `ldr; add; lsr; and; ldr`.
+Operands that are constants, shifts, multiplies or extensions keep their
+own rules, and an `i8`/`i16` source is not read (png's `Avg`, `ireduce.i8
+(ushr.i16 s, 1)`, is one `ubfx`; computing the `i16` shift alone costs
+`uxth; lsr`). Test `pliron-clif-opt/tests/aarch64_narrowadd.rs`.
+
+## Spill/reload runs sorted by slot (2026-12-25, `PLIRON_EDITPAIR_SORT=1`, opt-in)
+
+`machinst/vcode.rs` (`pliron_epsort_runs`, called in emission ahead of
+EMITCSE): `EDITPAIR` fuses only neighbouring spill or reload edits into
+`stp`/`ldp`, and regalloc2 orders a call's spill group by its own
+bookkeeping (ruzstd's `decode_sequences_without_rle`: `stur [sp, #0x50];
+stur [sp, #0x30]; stur [sp, #0x60]; stur [sp, #0x20]; stur [sp, #0x58]`).
+A run of consecutive spills to distinct slots, or of consecutive reloads
+into distinct registers, has no dependence inside it, so it is sorted by
+slot index and adjacent slots meet. Reg-reg moves, slot-to-slot moves and
+instructions end a run; runs stop at `td_copy_start` and over 32 edits
+stay. It must run before EMITCSE, whose `mirror_dead` holds item
+positions (sorted after it, the wrong reload was dropped: regex and
+brotli crashed). `pliron_epsort_selftest` (run by
+`pliron-clif-opt/tests/editpair_sort.rs`) checks which runs move.

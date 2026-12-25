@@ -883,6 +883,10 @@ pub trait MachInstEmit: MachInst {
     /// PLIRON: whether this ISA implements `fold_reload_operand`.
     const SUPPORTS_RELOADFOLD: bool = false;
 
+    /// PLIRON: whether `fuse_with_next` pairs spill/reload edits
+    /// (`PLIRON_EDITPAIR_SORT` sorts their runs only then).
+    const PLIRON_PAIRS_EDITS: bool = false;
+
     /// PLIRON x64 reload folding: rewrite the read-only register operand
     /// currently allocated to `reg` into the spill slot at `spill_offset`
     /// (a `StackAMode::SpillSlot` offset). Called after register allocation;

@@ -5958,6 +5958,27 @@ impl<I: VCodeInst> VCode<I> {
                 }
             }
 
+            // PLIRON (`PLIRON_EDITPAIR_SORT=1`, opt-in): `EDITPAIR` fuses
+            // only neighbouring edits, and regalloc2 orders a group of
+            // spills around a call by its own bookkeeping: `stur [sp,
+            // #0x50]; stur [sp, #0x30]; stur [sp, #0x58]` pairs nothing.
+            // A run of consecutive spills (reg -> slot, distinct slots) or
+            // of consecutive reloads (slot -> reg, distinct registers)
+            // reads nothing another member writes, so any order is the
+            // same; sorted by slot, adjacent slots become neighbours.
+            // Reg-reg moves end a run, so `twoaddr_suppressed` (which
+            // marks only those) keeps its positions; runs stop at
+            // `td_copy_start`; runs over `EPSORT_MAX` stay as they are.
+            // Before EMITCSE: `mirror_dead` records item positions.
+            static EPSORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let epsort = editpair
+                && I::PLIRON_PAIRS_EDITS
+                && *EPSORT
+                    .get_or_init(|| std::env::var("PLIRON_EDITPAIR_SORT").as_deref() == Ok("1"));
+            if epsort {
+                pliron_epsort_runs(&mut items, td_copy_start);
+            }
+
             static X64_ZERO_FLAGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let zero_flags = *X64_ZERO_FLAGS
                 .get_or_init(|| std::env::var("PLIRON_X64_ZERO_FLAGS").as_deref() != Ok("0"));
@@ -8486,4 +8507,149 @@ pub fn pliron_emitcse_shared_slot_selftest() -> (bool, bool, bool) {
         pliron_emitcse_is_remat_reload(&insts, &ra, Some(&remat_def), &it_plain, preg),
         pliron_emitcse_is_remat_reload(&insts, &ra, Some(&remat_def), &it_out, preg),
     )
+}
+
+/// PLIRON (`PLIRON_EDITPAIR_SORT`): sort each run of consecutive spill
+/// edits (reg -> slot, distinct slots) and each run of consecutive reload
+/// edits (slot -> reg, distinct registers) in `items[..lim]` by slot, so
+/// `EDITPAIR` meets adjacent slots as neighbours. Members of such a run
+/// read nothing another member writes. Any other item (an instruction, a
+/// reg-reg move, a slot-to-slot move) ends a run; runs longer than
+/// `EPSORT_MAX` are left alone. Returns the number of runs reordered.
+pub(crate) fn pliron_epsort_runs(items: &mut [InstOrEdit<'_>], lim: usize) -> usize {
+    const EPSORT_MAX: usize = 32;
+    // (is a spill, slot index, register)
+    fn kind(it: &InstOrEdit<'_>) -> Option<(bool, usize, PReg)> {
+        let InstOrEdit::Edit(Edit::Move { from, to }) = it else {
+            return None;
+        };
+        match (from.as_reg(), to.as_reg()) {
+            (Some(f), None) => Some((true, to.as_stack()?.index(), f)),
+            (None, Some(t)) => Some((false, from.as_stack()?.index(), t)),
+            _ => None,
+        }
+    }
+    let lim = items.len().min(lim);
+    let mut sorted_runs = 0;
+    let mut i = 0usize;
+    while i < lim {
+        let Some((dir, _, _)) = kind(&items[i]) else {
+            i += 1;
+            continue;
+        };
+        let mut j = i + 1;
+        while j < lim && kind(&items[j]).map(|k| k.0) == Some(dir) {
+            j += 1;
+        }
+        let n = j - i;
+        if (2..=EPSORT_MAX).contains(&n) {
+            let keys: SmallVec<[(usize, PReg); EPSORT_MAX]> = items[i..j]
+                .iter()
+                .map(|it| {
+                    let (_, s, r) = kind(it).unwrap();
+                    (s, r)
+                })
+                .collect();
+            let distinct = (0..n).all(|a| {
+                (a + 1..n).all(|b| {
+                    if dir {
+                        keys[a].0 != keys[b].0
+                    } else {
+                        keys[a].1 != keys[b].1
+                    }
+                })
+            });
+            let sorted = keys.windows(2).all(|w| w[0].0 <= w[1].0);
+            if distinct && !sorted {
+                items[i..j].sort_by_key(|it| kind(it).unwrap().1);
+                sorted_runs += 1;
+            }
+        }
+        i = j;
+    }
+    sorted_runs
+}
+
+/// PLIRON: unit checks of [`pliron_epsort_runs`], run by
+/// `pliron-clif-opt/tests/editpair_sort.rs` (this vendored crate's own
+/// tests do not run: it is not a workspace member). Panics on a failure.
+#[doc(hidden)]
+pub fn pliron_epsort_selftest() {
+    use regalloc2::{Allocation, Edit, Inst, InstOrEdit, PReg, RegClass, SpillSlot};
+
+    fn r(n: usize) -> Allocation {
+        Allocation::reg(PReg::new(n, RegClass::Int))
+    }
+    fn s(n: usize) -> Allocation {
+        Allocation::stack(SpillSlot::new(n))
+    }
+    fn mv(from: Allocation, to: Allocation) -> Edit {
+        Edit::Move { from, to }
+    }
+    /// The slot (spill: `to`, reload: `from`) of each edit, `None` for
+    /// an instruction or a reg-reg move.
+    fn slots(items: &[InstOrEdit<'_>]) -> Vec<Option<usize>> {
+        items
+            .iter()
+            .map(|it| match it {
+                InstOrEdit::Edit(Edit::Move { from, to }) => {
+                    to.as_stack().or(from.as_stack()).map(|x| x.index())
+                }
+                InstOrEdit::Inst(_) => None,
+            })
+            .collect()
+    }
+
+    fn spill_run_sorted_by_slot() {
+        let e = [mv(r(7), s(10)), mv(r(1), s(6)), mv(r(5), s(11)), mv(r(3), s(4))];
+        let mut items: Vec<InstOrEdit> = e.iter().map(InstOrEdit::Edit).collect();
+        assert_eq!(pliron_epsort_runs(&mut items, usize::MAX), 1);
+        assert_eq!(slots(&items), [Some(4), Some(6), Some(10), Some(11)]);
+        // Each register still goes to its own slot.
+        let InstOrEdit::Edit(Edit::Move { from, .. }) = items[0] else { panic!() };
+        assert_eq!(*from, r(3));
+    }
+
+    fn reload_run_sorted_and_runs_split_by_moves_and_insts() {
+        let e = [
+            mv(s(9), r(1)),
+            mv(s(3), r(2)),
+            mv(r(2), r(4)), // reg-reg move: ends the run, stays in place
+            mv(s(8), r(5)),
+            mv(s(2), r(6)),
+            mv(r(7), s(12)), // a spill after reloads: its own run
+        ];
+        let mut items: Vec<InstOrEdit> = e.iter().map(InstOrEdit::Edit).collect();
+        items.insert(5, InstOrEdit::Inst(Inst::new(0)));
+        assert_eq!(pliron_epsort_runs(&mut items, usize::MAX), 2);
+        assert_eq!(
+            slots(&items),
+            [Some(3), Some(9), None, Some(2), Some(8), None, Some(12)]
+        );
+    }
+
+    fn duplicate_slot_or_register_is_left_alone() {
+        // Two spills to one slot: the later store wins, keep the order.
+        let e = [mv(r(1), s(5)), mv(r(2), s(5)), mv(r(3), s(1))];
+        let mut items: Vec<InstOrEdit> = e.iter().map(InstOrEdit::Edit).collect();
+        assert_eq!(pliron_epsort_runs(&mut items, usize::MAX), 0);
+        assert_eq!(slots(&items), [Some(5), Some(5), Some(1)]);
+        // Two reloads into one register: the later load wins.
+        let e = [mv(s(5), r(1)), mv(s(2), r(1))];
+        let mut items: Vec<InstOrEdit> = e.iter().map(InstOrEdit::Edit).collect();
+        assert_eq!(pliron_epsort_runs(&mut items, usize::MAX), 0);
+        assert_eq!(slots(&items), [Some(5), Some(2)]);
+    }
+
+    fn limit_bounds_the_run() {
+        let e = [mv(r(1), s(9)), mv(r(2), s(3)), mv(r(3), s(1))];
+        let mut items: Vec<InstOrEdit> = e.iter().map(InstOrEdit::Edit).collect();
+        // Only the first two items are before the tail-dup copies.
+        assert_eq!(pliron_epsort_runs(&mut items, 2), 1);
+        assert_eq!(slots(&items), [Some(3), Some(9), Some(1)]);
+    }
+    spill_run_sorted_by_slot();
+    reload_run_sorted_and_runs_split_by_moves_and_insts();
+    duplicate_slot_or_register_is_left_alone();
+    limit_bounds_the_run();
 }

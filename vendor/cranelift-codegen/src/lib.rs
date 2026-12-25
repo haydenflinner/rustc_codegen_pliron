@@ -54,6 +54,8 @@ pub use crate::machinst::pliron_last_layout;
 pub use crate::machinst::{pliron_cost_begin, pliron_cost_end, pliron_cost_take};
 #[doc(hidden)]
 pub use crate::machinst::pliron_emitcse_shared_slot_selftest;
+#[doc(hidden)]
+pub use crate::machinst::pliron_epsort_selftest;
 // PLIRON: placement phase knob (`PLIRON_PLACE_PHASE`, measurement aid).
 pub use crate::machinst::pliron_place_phase;
 // PLIRON: FASTCC per-callee clobber sets (`machinst/abi.rs`).
