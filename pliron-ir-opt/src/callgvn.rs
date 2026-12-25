@@ -269,12 +269,12 @@ fn writes_between(
     os: &[Ptr<Operation>],
     lo: usize,
     hi: usize,
-    op_writes: &FxHashMap<Ptr<Operation>, bool>,
+    op_writes: &FxHashSet<Ptr<Operation>>,
     dead: &FxHashSet<Ptr<Operation>>,
 ) -> bool {
     os[lo..hi]
         .iter()
-        .any(|&o| !dead.contains(&o) && op_writes.get(&o).copied().unwrap_or(false))
+        .any(|&o| !dead.contains(&o) && op_writes.contains(&o))
 }
 
 /// (callee, args) hash for the dedup tables: the maps key on `u64` +
@@ -405,12 +405,14 @@ fn run_fn(ctx: &mut Context, st: &State, fop: Ptr<Operation>) {
     let bops: ColMap<Ptr<BasicBlock>, Vec<Ptr<Operation>>> =
         bs.iter().map(|&b| (b, ops(ctx, b))).collect();
     // Dedup, dead-call elim and the loop hoist all act on callsites only
-    // (`gone`/`killed` carry CallOps; hoists move them) — a call-free
-    // function can't fire anywhere, so skip the domtree + write scans.
+    // (`gone`/`killed` carry CallOps; hoists move them), and each only on
+    // a call `dedupable` accepts (with invokes allowed, the loosest of the
+    // three passes' tests) — a function with no such call can't fire
+    // anywhere, so skip the domtree + write scans.
     let mut has_call = false;
     'outer: for &b in &bs {
         for &op in &bops[b] {
-            if Operation::is_op::<CallOp>(op, ctx) {
+            if Operation::is_op::<CallOp>(op, ctx) && dedupable(ctx, st, op, true).is_some() {
                 has_call = true;
                 break 'outer;
             }
@@ -443,14 +445,17 @@ fn run_fn(ctx: &mut Context, st: &State, fop: Ptr<Operation>) {
     // Per-op write flag: `writes` is consulted per op here, again in the
     // dedup scan, and per range query in `writes_between` — cache it once
     // `arg_allocas` (its only function-global input) is complete.
-    let mut op_writes: FxHashMap<Ptr<Operation>, bool> = FxHashMap::default();
+    // Holds only the ops that write: an absent op reads as `false`.
+    let mut op_writes: FxHashSet<Ptr<Operation>> = FxHashSet::default();
     let mut preds: ColMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> = ColMap::default();
     let mut succ: ColMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> = ColMap::default();
     for &b in &bs {
         let mut wb = false;
         for &op in &bops[b] {
             let w = writes(ctx, st, op, &arg_allocas);
-            op_writes.insert(op, w);
+            if w {
+                op_writes.insert(op);
+            }
             wb |= w;
         }
         if wb {
@@ -481,7 +486,7 @@ fn run_fn(ctx: &mut Context, st: &State, fop: Ptr<Operation>) {
         let mut seen: FxHashMap<u64, Vec<Ptr<Operation>>> = FxHashMap::default();
         let os = &bops[b];
         for (i, &op) in os.iter().enumerate() {
-            if op_writes.get(&op).copied().unwrap_or(false) {
+            if op_writes.contains(&op) {
                 seen.clear();
             }
             if pliron_cfg::tracing_on()
@@ -505,6 +510,10 @@ fn run_fn(ctx: &mut Context, st: &State, fop: Ptr<Operation>) {
                 if pliron_cfg::tracing_on() {
                     tracing::debug!(target: "pliron::callgvn", "callgvn   call dedupable={why}")
                 };
+            }
+            // `dedupable` refuses every non-call: no memo entry for them.
+            if !Operation::is_op::<CallOp>(op, ctx) {
+                continue;
             }
             if !dmemo.contains_key(&(op, false)) {
                 dmemo.insert((op, false), dedupable(ctx, st, op, false));
@@ -549,7 +558,7 @@ fn run_fn(ctx: &mut Context, st: &State, fop: Ptr<Operation>) {
     for &b in &bs {
         let os = &bops[b];
         for (i, &op) in os.iter().enumerate() {
-            if gone.contains(&op) {
+            if gone.contains(&op) || !Operation::is_op::<CallOp>(op, ctx) {
                 continue;
             }
             if !dmemo.contains_key(&(op, false)) {
@@ -679,6 +688,9 @@ fn run_fn(ctx: &mut Context, st: &State, fop: Ptr<Operation>) {
                 }
                 // Hoists may carry invokes: the unwind edge is an
                 // `st.invokes` entry keyed on the op, so it moves with it.
+                if !Operation::is_op::<CallOp>(op, ctx) {
+                    continue;
+                }
                 if !dmemo.contains_key(&(op, true)) {
                     dmemo.insert((op, true), dedupable(ctx, st, op, true));
                 }
