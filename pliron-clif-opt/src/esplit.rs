@@ -279,7 +279,11 @@ pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
 
 /// [`run`] with rustc's value facts (`crate::vfacts`).
 pub fn run_with(func: &mut Function, an: &mut Analysis, facts: &crate::vfacts::VFacts) -> usize {
-    let uses = an.uses(func);
+    // The shared index if one is built for this IR state, else built at
+    // the first block that passes the shape tests below (most functions
+    // have none) and handed to `an` when no plan was made.
+    let mut uses = an.uses_cached(func);
+    let had = uses.is_some();
     let crate::pipeline::CfgDtLa { cfg, dt, .. } = an.cfg_dt_la(func);
     let rs = RefCell::new(Ranges::new(func, cfg).with_facts(facts));
     let mut plans: Vec<(Block, Plan)> = Vec::new();
@@ -308,7 +312,8 @@ pub fn run_with(func: &mut Function, an: &mut Analysis, facts: &crate::vfacts::V
         // so a value bound at `b` — param or body result — used outside
         // `b` (dominated blocks reference it directly) would lose its
         // def on the clone's path. Such blocks are unclonable.
-        let esc = |v: Value| uses.escapes(v, b);
+        let u = uses.get_or_insert_with(|| std::rc::Rc::new(crate::uses::Uses::new(func)));
+        let esc = |v: Value| u.escapes(v, b);
         if params.iter().any(|&p| esc(p))
             || body.iter().any(|&i| func.dfg.inst_results(i).iter().any(|&v| esc(v)))
         {
@@ -403,6 +408,13 @@ pub fn run_with(func: &mut Function, an: &mut Analysis, facts: &crate::vfacts::V
         }
     }
 
+    drop(rs);
+    if plans.is_empty()
+        && !had
+        && let Some(u) = uses
+    {
+        an.adopt_uses(func, u);
+    }
     let lim = pliron_cfg::env_get("PLIRON_ESPLIT_LIMIT").and_then(|s| s.parse::<usize>().ok());
     let n = plans.len();
     for (k, (b, plan)) in plans.into_iter().enumerate() {

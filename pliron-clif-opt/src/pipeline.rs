@@ -1111,6 +1111,13 @@ impl Analysis {
         slot.as_ref().unwrap().2.clone()
     }
 
+    /// Install `u`, built from `func` as it is now, as the shared index
+    /// for the current IR state (a step that built one privately while
+    /// `cfg_dt` held `self` hands it over for later readers).
+    pub fn adopt_uses(&self, func: &Function, u: std::rc::Rc<crate::uses::Uses>) {
+        *self.uses.borrow_mut() = Some((self.ver, func.dfg.num_insts(), u));
+    }
+
     /// The shared `Uses` index if one is already built for the current
     /// `(ver, num_insts)`; never builds (for a step that wants the map
     /// only on some paths and must not pay for it on the others).

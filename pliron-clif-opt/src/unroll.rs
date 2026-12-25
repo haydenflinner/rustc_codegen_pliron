@@ -199,12 +199,16 @@ fn run_round(
     // whole-function fixpoint and most functions have no candidate.
     let mut nn: Option<NonNull> = None;
     // `uses` feeds each candidate's `used_out` query: without it the
-    // outside-use scan is O(fn) per loop header. Shared index; an
-    // unroll's `an.invalidate()` rebuilds it for the next round.
+    // outside-use scan is O(fn) per loop header. The shared index when
+    // one is built for this IR state, else built by the first candidate
+    // that gets that far (most headers are rejected before it, and a
+    // function without loops has none) and handed to `an` when the round
+    // ends unchanged; an unroll's `an.invalidate()` drops it.
     'outer: while n < max_loops {
         // Fetched before `cfg_dt` — its `&mut` borrow would block the
         // shared index call.
-        let u = an.uses(func);
+        let mut u = an.uses_cached(func);
+        let had = u.is_some();
         let (cfg, dt) = an.cfg_dt(func);
         let blocks: Vec<Block> = func.layout.blocks().collect();
         for h in blocks {
@@ -216,7 +220,7 @@ fn run_round(
             if prof.get(&h) == Some(&0) {
                 continue;
             }
-            let Some((pred, pinst, body, entry, used_out)) = candidate(func, cfg, dt, &u, h) else {
+            let Some((pred, pinst, body, entry, used_out)) = candidate(func, cfg, dt, &mut u, h) else {
                 continue;
             };
             // A panic path (`call panic_*; trap`) never reaches a latch, so
@@ -276,7 +280,18 @@ fn run_round(
             // exit edges (the last step before anything is emitted).
             if !kept.is_empty()
                 && !used_out.is_empty()
-                && !close_exits(func, cfg, dt, &u, h, &body, &kept, &used_out, &last_map)
+                && !close_exits(
+                    func,
+                    cfg,
+                    dt,
+                    // `candidate` built it on the way to `Some`.
+                    u.as_deref().expect("candidate fills uses"),
+                    h,
+                    &body,
+                    &kept,
+                    &used_out,
+                    &last_map,
+                )
             {
                 if pliron_cfg::tracing_on() {
                     tracing::debug!(target: "pliron::unroll", "unroll: no: kept exit with a loop value used elsewhere {h}");
@@ -328,6 +343,9 @@ fn run_round(
             an.invalidate(func);
             continue 'outer;
         }
+        if !had && let Some(u) = u {
+            an.adopt_uses(func, u);
+        }
         break;
     }
     n
@@ -340,7 +358,7 @@ fn candidate(
     func: &Function,
     cfg: &ControlFlowGraph,
     dt: &DominatorTree,
-    uses: &crate::uses::Uses,
+    uses: &mut Option<std::rc::Rc<crate::uses::Uses>>,
     h: Block,
 ) -> Option<(Block, Inst, FxHashSet<Block>, Vec<Value>, FxHashSet<Value>)> {
     if !dt.is_reachable(h) {
@@ -406,6 +424,7 @@ fn candidate(
     // A def "used outside" is any site whose block is not in the body —
     // `uses.sites` already resolves aliases, so this is O(defs x uses)
     // instead of a whole-function scan per header.
+    let uses = uses.get_or_insert_with(|| std::rc::Rc::new(crate::uses::Uses::new(func)));
     let mut used_out = FxHashSet::default();
     for &v in &defs {
         if uses.sites(v).iter().any(|&(b, _)| !body.contains(&b)) {

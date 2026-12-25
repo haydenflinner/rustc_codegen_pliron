@@ -43,7 +43,8 @@ struct Shift {
 }
 
 pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
-    let uses = an.uses(func);
+    // Fetched at the first single-block loop: most functions have none.
+    let mut uses: Option<std::rc::Rc<crate::uses::Uses>> = None;
     let mut shifts = Vec::new();
     for b in func.layout.blocks().collect::<Vec<_>>() {
         let Some(term) = func.layout.last_inst(b) else {
@@ -62,6 +63,7 @@ pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
             continue;
         };
         let params = func.dfg.block_params(b).to_vec();
+        let uses = uses.get_or_insert_with(|| an.uses(func)).clone();
         for (pi, p) in params.into_iter().enumerate() {
             if let Some(s) = analyze(func, an, &uses, b, pi, p, term, self_di) {
                 shifts.push(s);

@@ -1238,9 +1238,12 @@ fn self_feeding(
 /// when the body's addressing moved to another param). Uses outside
 /// that chain keep `p` live. Returns slots eliminated.
 pub fn deadrecs(func: &mut Function, an: &mut crate::pipeline::Analysis) -> usize {
-    // Fetched before `cfg_dt` — its `&mut` borrow would block the
-    // shared index call below.
-    let uses = an.uses(func);
+    // The shared index if one is built for this IR state, else built at
+    // the first loop header with params (most functions have none) and
+    // handed to `an` when nothing changed. Nothing is removed before that
+    // first build, so it indexes the function as the pass found it.
+    let mut uses = an.uses_cached(func);
+    let had = uses.is_some();
     let (_, domtree) = an.cfg_dt(func);
     let edges = edges_to(func);
     // Values that are alias targets: removing them would strand the
@@ -1278,6 +1281,7 @@ pub fn deadrecs(func: &mut Function, an: &mut crate::pipeline::Analysis) -> usiz
             continue;
         }
         let mut ixs = vec![];
+        let uses = uses.get_or_insert_with(|| std::rc::Rc::new(crate::uses::Uses::new(func))).clone();
         for (ix, &p) in params.iter().enumerate() {
             let mut seen = FxHashSet::default();
             if self_feeding(func, &uses, h, ix, p, &alias_targets, &mut seen, 0) {
@@ -1303,6 +1307,8 @@ pub fn deadrecs(func: &mut Function, an: &mut crate::pipeline::Analysis) -> usiz
     }
     if n > 0 {
         crate::jumpthread::remove_dead_insts(func, true);
+    } else if !had && let Some(u) = uses {
+        an.adopt_uses(func, u);
     }
     n
 }
