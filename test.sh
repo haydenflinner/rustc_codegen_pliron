@@ -11,7 +11,7 @@
 #   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair pmull rshrn pmulhrsw bcheck unswitch slotmerge bittab polsw tailrec
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean closurehint inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
 #   o0std mcrdwrap sretnosync shrinkwrap sibcall mergefn fnalign x18 halfclob vecfma regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
-#   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem repart memstride copyleaf
+#   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem repart memstride copyleaf undefmemset
 #   asmcfi asmextern debuginfo dbgnested dbgextpath nocapfields stackmove xfactsall
 #   wasm_smoke — wasm emit smoke, no sysroot build (~1 s)
 #   (sysroot/mold still need their flags)
@@ -456,6 +456,28 @@ t_frinta() {
   PLIRON_A64_FRINTA=1 rustc $BE --edition 2021 -O --emit=obj tests/frinta/main.rs -o $out/frinta.o || return 1
   objdump -d --no-show-raw-insn $out/frinta.o | grep -E "[[:space:]]frinta[[:space:]]" >/dev/null || { echo "frinta: no frinta" >&2; return 1; }
   if objdump -dr --no-show-raw-insn $out/frinta.o | grep -E "_?roundf?$" >/dev/null; then echo "frinta: still calls round" >&2; return 1; fi
+}
+
+t_undefmemset() {
+  # PLIRON_UNDEFMEMSET: rustc writes an all-uninit repeat
+  # (`[MaybeUninit::uninit(); N]`, tokio's `WakeList::new()`) as a memset
+  # of `undef`; lowering made it a real fill (512 bytes zeroed on every
+  # `add_permits_locked`). With the knob the bytes stay as they were. Output
+  # equals stock rustc's at -O and opt-level 0; on aarch64 `List::new` is
+  # its length store alone (eight `stp q` without the knob).
+  rustc --edition 2021 -O tests/undefmemset/main.rs -o $out/undefmemset-stock$exe || return 1
+  local o e
+  for e in "PLIRON_UNDEFMEMSET=0" "PLIRON_UNDEFMEMSET=1"; do
+    for o in "-O" "-Copt-level=0"; do
+      env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/undefmemset/main.rs -o $out/undefmemset$exe || return 1
+      diff <($out/undefmemset-stock$exe) <($out/undefmemset$exe) || { echo "undefmemset: [$e] $o differs from stock" >&2; return 1; }
+    done
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  PLIRON_UNDEFMEMSET=1 rustc $BE --edition 2021 -O --emit=obj tests/undefmemset/main.rs -o $out/undefmemset.o || return 1
+  local n
+  n=$(objdump -d --no-show-raw-insn $out/undefmemset.o | awk '/List3new.*>:/{f=1;next} /^$/{f=0} f' | grep -cE "stp|str[[:space:]]+q|memset" || true)
+  [ "$n" = 0 ] || { echo "undefmemset: List::new still fills its buffer ($n stores)" >&2; return 1; }
 }
 
 t_cinc() {
@@ -3769,6 +3791,7 @@ want veclast && t_veclast
 want uabd && t_uabd
 want frinta && t_frinta
 want cinc && t_cinc
+want undefmemset && t_undefmemset
 want sortfnptr && t_sortfnptr
 want unrollexit && t_unrollexit
 want tapsample && t_tapsample

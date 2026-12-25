@@ -1049,6 +1049,13 @@ time, memory, code size, stack frames) in ~20 min and writes
   -0.04%, the rest better or equal. Tests `aarch64_flagdup.rs`,
   `aarch64_negshl.rs`;
   `docs/history/2026-12-25-arrow-flagdup.md`.
+- `PLIRON_UNDEFMEMSET=1` (opt-in, 2026-12-25; `src/builder.rs`) — a
+  non-volatile memset whose fill byte is `undef` emits nothing (rustc writes
+  `[MaybeUninit::uninit(); N]` that way; LLVM deletes the store). tokio's
+  `WakeList::new()` zeroed 512 bytes on every `add_permits_locked`: tokio
+  exact 1.2179x -> 1.1962x; the other popular crates and held-out programs
+  within 5k, checksums equal. `=0` restores the fill. Stanza
+  `undefmemset`; `docs/history/2026-12-25-tokio-undefmemset.md`.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
   measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is
   default on for aarch64 as `_A64` since 2026-12-25, see above). `NFOLD_EARLY`

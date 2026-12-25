@@ -1228,6 +1228,18 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
         _align: Align,
         flags: MemFlags,
     ) {
+        // PLIRON (`PLIRON_UNDEFMEMSET=1`, opt-in): rustc writes an
+        // all-uninit repeat (`[MaybeUninit::uninit(); N]`) as a memset of
+        // `undef` (`rvalue.rs`, `is_entirely_uninit_const`), which lowering
+        // turned into a real fill: tokio's `WakeList::new()` zeroed 512
+        // bytes on every `add_permits_locked`. Leaving the bytes as they
+        // were is one of the values `undef` allows (LLVM deletes the store).
+        if !flags.contains(MemFlags::VOLATILE)
+            && matches!(self.cval(fill_byte), Some(ConstVal::Undef))
+            && crate::env_is("PLIRON_UNDEFMEMSET", "1")
+        {
+            return;
+        }
         let v = self.type_void();
         self.intrinsic("llvm.memset", v, &[ptr, fill_byte, size]);
         self.mark_volatile(flags.contains(MemFlags::VOLATILE));
