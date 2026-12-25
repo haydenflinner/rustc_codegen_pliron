@@ -2801,6 +2801,13 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // `calculate_pmull`. Alone it changes no std corpus function.
     // `PLIRON_UNROLL_LOOPS_A64=8` (or `PLIRON_UNROLL_LOOPS=8`) restores it.
     ("PLIRON_UNROLL_LOOPS_A64", "32"),
+    // 2026-12-25 (`docs/history/2026-12-25-fdeflate-nbits.md`): load PRE
+    // answers an extending load from the narrow value it tracks (fdeflate's
+    // `write_bits` reloaded `self.nbits` every trip for the shift). image
+    // exact 0.9760x -> 0.9735x, macOS cycles 1.0226x -> 1.0201x; held-out
+    // blake3 -0.068%, the rest within 0.03%; std 9 functions, none worse.
+    // `=2` (edge PRE too) is measured mixed; `=0` off.
+    ("PLIRON_LOADPRE_EXT", "1"),
 ];
 
 // r[impl par.cfg.once]

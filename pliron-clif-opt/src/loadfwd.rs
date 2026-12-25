@@ -5442,9 +5442,10 @@ fn pre(
     n
 }
 
-/// `PLIRON_LOADPRE_EXT=1` (opt-in): load PRE also answers `uloadN`/`sloadN`
-/// from the narrow value it tracks for the location (`pre`); `=2` also
-/// places a parameter for one by edge PRE.
+/// `PLIRON_LOADPRE_EXT` (`1` by default since 2026-12-25, `=0` off): load
+/// PRE also answers `uloadN`/`sloadN` from the narrow value it tracks for
+/// the location (`pre`); `=2` (opt-in, measured mixed) also places a
+/// parameter for one by edge PRE.
 static LOADPRE_EXT: pliron_cfg::EnvMemo<u8> = pliron_cfg::EnvMemo::new(|| {
     pliron_cfg::env_get("PLIRON_LOADPRE_EXT").and_then(|v| v.parse().ok()).unwrap_or(0)
 });

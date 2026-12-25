@@ -90,3 +90,12 @@ Tests: `pliron-clif-opt/tests/loadpre_ext.rs` (`=1`, the field loaded
 before the loop: the `uload8` and an `sload8` in the body read the header
 parameter) and `loadpre_ext_edge.rs` (`=2`, no load before the loop); each
 fails without its mode.
+
+## Flip (same day)
+
+`PLIRON_LOADPRE_EXT=1` in `DEFAULT_VALUES`. macOS (`bench/popular/run.py
+image --rounds 15`, ratios to LLVM): instructions 0.9822x -> 0.9787x,
+cycles 1.0226x -> 1.0201x, wall within noise (1.0253x -> 1.0303x, spread
+0.3-0.6%). The eight other popular crates: zstd -6k (`decode_literals`),
+tokio ±6k in the functions that move between any two builds, the rest
+equal. `=2` stays opt-in (compression +0.15%).
