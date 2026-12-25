@@ -953,6 +953,37 @@ time, memory, code size, stack frames) in ~20 min and writes
   Held-out exact and the other popular crates unchanged; no std or clcg
   corpus function changes. Tests: `recassoc.rs`, stanza `slprec`;
   `docs/history/2026-12-25-paeth-chain.md`.
+- `PLIRON_X64_SSE2SHUF` (vendored x64 lowering and loopvec, default on
+  since 2026-12-25, `=0` off; x86-64 without SSSE3, the baseline) — a byte
+  lane reverse is LLVM's SSE2 sequence (unpack with zero, `pshufd 0x4e;
+  pshuflw 0x1b; pshufhw 0x1b` per half, `packuswb`), a word reverse the
+  word shuffles alone, any other one-source shuffle one software `pshufb`
+  call (was two and a `por`; the helper clobbers every vector register),
+  and loopvec does not unroll a loop with a descending byte or word stream
+  there. num-bigint .text 220,563 -> 208,636 B; 8-app exact instructions
+  syn -0.05%, flate2 -0.02%, the rest equal. Test
+  `pliron-clif-opt/tests/x64_sse2shuf.rs`;
+  `docs/history/2026-12-25-x64-num-bigint.md`.
+- `PLIRON_INLINE_SLOTFLOW=1|2` (opt-in, 2026-12-25, measured mixed) — the
+  inliner's specialized cost walk carried its slot memory (`specmem`
+  store-to-load forwarding) in layout order, so a join read whatever the
+  arm laid out last had stored: num-bigint's `Mul::mul for &BigUint`
+  (1,000 ops, 21 warm calls) scored 21 and was inlined into every `pow`,
+  `drop_glue::<RawVec<u8>>` scored 16 (its `dealloc` taken for dead). `=1`:
+  a block starts from the meet of its incoming edges' states, or nothing
+  while one is unvisited; `=2`: the meet of the edges visited so far.
+  x86-64 num-bigint .text -10.6% (SIZ 1.588x -> 1.340x with SSE2SHUF),
+  aarch64 syn -7.5%, regex-syntax -4.5%; exact instructions trade (`=1`:
+  x64 syn -3.5%, hashbrown -3.1%, protobuf -0.40%, but html +0.53%,
+  compression +0.45%, x64 toml +0.90%, serde +0.57%): thresholds were
+  tuned with the bug in place. Test `pliron-ir-opt/tests/inline_slotflow.rs`;
+  `docs/history/2026-12-25-x64-num-bigint.md` §3.
+- `PLIRON_EHRESUME=1` (opt-in, 2026-12-25, measured mixed; not wasm) —
+  step `ehresume` after `scopedfwd`: an inlined callee's `resume`
+  (`try_call _Unwind_Resume(e)` whose only handler is the site's cleanup
+  pad) is a jump to the pad. num-bigint `_Unwind_Resume` references 206 ->
+  105 but .text -27 B (moves on the new edges); 8-app syn +0.14%. Tests
+  `pliron-clif-opt/tests/ehresume.rs`, stanza `ehresume`.
 - `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT` (vendored, aarch64,
   default on since 2026-12-25, `=0` off each; fdeflate's literal decode, a
   pair) — `NARROWADD` (lowering, `iadd_narrow_src`/`isub_narrow_src`): an
