@@ -174,6 +174,20 @@ pub const DEFAULT_ON: &[&str] = &[
     // 1.0648x -> 1.0453x, held-out flat). `=0` off each.
     "PLIRON_A64_STMERGE",
     "PLIRON_SLP_ACC_INIT",
+    // 2026-12-25 (`docs/history/2026-12-25-image-nfold.md`): image's
+    // `horizontal_sample` tap loop. `nfold0` (pointer niches only) reads
+    // the `Enumerate<slice::Iter>` `Option` test as `p == end`, so the loop
+    // is counted; `ivptr` follows a single-predecessor block parameter to
+    // its base (jtr0 left blind-sig `mac::long`'s inner base behind one);
+    // bcheck does not version a nested loop for one check (core bignum
+    // `mul_digits`: +12% cycles versioned). image exact 1.0453x -> 1.0259x
+    // (macOS cycles 1.178x -> 1.071x); held-out html -0.157%, regex
+    // -0.035%, compression +0.042% (accepted: `BrotliPopulationCost`), the
+    // rest flat. Read on aarch64 (`_A64`); `PLIRON_NFOLD_EARLY=1` /
+    // `PLIRON_IVPTR_PARAM=1` any target, `=0` off each.
+    "PLIRON_NFOLD_EARLY_A64",
+    "PLIRON_IVPTR_PARAM_A64",
+    "PLIRON_BCHECK_NESTONE",
     // 2026-12-23 (`docs/history/2026-12-23-paeth-ehcatch.md`): `slprec`
     // packs png's serial Paeth unfilter across channels, as LLVM's SLP does
     // (image exact 1.6232x -> 1.5218x; nothing else fires). Read only on

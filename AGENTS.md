@@ -838,8 +838,25 @@ time, memory, code size, stack frames) in ~20 min and writes
   rest within 450 instructions. Tests `pliron-clif-opt/tests/
   unroll_exitmerge.rs`, `tstmask.rs`, `vnot.rs`, stanza `unrollexit`
   (`scan16`); `docs/history/2026-12-23-httparse-exitmerge.md`.
+- `PLIRON_NFOLD_EARLY_A64`, `PLIRON_IVPTR_PARAM_A64` (default on for an
+  aarch64 build since 2026-12-25, `=0` of `PLIRON_NFOLD_EARLY` /
+  `PLIRON_IVPTR_PARAM` off, `=1` on any target) and `PLIRON_BCHECK_NESTONE`
+  (default on since then, `=0` off). `nfold0` (below) now folds pointer
+  niches only: the discriminant form folded this early decided regex's
+  `Utf8Sequences::next` slice checks before `jtr` copied the stores per
+  length (+9%). `IVPTR_PARAM`: `ivptr` follows a single-predecessor block
+  parameter to its edge argument when it looks for a pointer's base (jtr0
+  left blind-sig `mac::long`'s inner base behind one: the +0.19% below).
+  `NESTONE`: bcheck does not version a loop nested in another for fewer
+  than two checks (core bignum `mul_digits`: a guard per outer trip, +12%
+  cycles). image exact 1.0453x -> 1.0259x (macOS cycles 1.178x ->
+  1.071x; `resize` + `horizontal_sample` now LLVM's count); held-out html
+  -0.157%, regex -0.035%, compression +0.042% (accepted), the rest flat.
+  Tests `ivptr_param.rs`, `bcheck_nestone.rs`;
+  `docs/history/2026-12-25-image-nfold.md`.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
-  measured mixed; image's `horizontal_sample` tap loop). `NFOLD_EARLY`
+  measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is
+  default on for aarch64 as `_A64` since 2026-12-25, see above). `NFOLD_EARLY`
   (step `nfold0` ahead of `selknown`): `select c, a, (select c, b, d)` is
   `select c, a, d`, the niche fold reads an if-converted
   `Enumerate<slice::Iter>` test as `p == end`, and a join that re-tests

@@ -792,7 +792,7 @@ column; instructions take the minimum over rounds.
 | rayon (1 worker) | 1.102x | 1.043x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
 | ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x |
-| image (png) | 1.106x | 1.182x | **1.045x** |
+| image (png) | 1.106x (1.033x\*) | 1.182x (1.071x\*) | **1.045x** (**1.026x**\*) |
 | arrow (polars slot) | 1.355x | 1.010x | 1.311x |
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
@@ -808,6 +808,17 @@ landed after that table. image's cycles stay above its instruction ratio:
 (`harness/prof.py`), LLVM's tap loop being 8 wide over the weights with
 `ld4`. That loop, fdeflate's `write_bits` inlining (the caller's growth
 budget) and png's `chunks_exact` iteration are what is left in image.
+
+\* 2026-12-25 (`docs/history/2026-12-25-image-nfold.md`): that tap loop
+never runs 8 wide on this workload; ours was not counted (the
+`Enumerate` `Option` niche). `PLIRON_NFOLD_EARLY_A64`,
+`PLIRON_IVPTR_PARAM_A64`, `PLIRON_BCHECK_NESTONE` (default on): image
+exact 1.0453x -> 1.0259x, macOS instructions 1.107x -> 1.033x, cycles
+1.178x -> 1.071x; `resize` + `horizontal_sample` 140.29M against LLVM's
+140.92M. Held-out html -0.157%, regex -0.035%, compression +0.042%
+(accepted), the other popular crates flat. Left in image (+6.26M):
+fdeflate `write_bits`/`write_data` +4.9M, png `filter_internal` +
+`filter` +4.4M, crc32 pmull +1.0M; Paeth -5.2M ours.
 
 The table at `81ff714a` (2026-12-23, the interleave flip):
 
