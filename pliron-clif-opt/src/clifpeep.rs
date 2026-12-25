@@ -307,6 +307,19 @@ fn checked_rec_expr(
 fn nonnegative_ivs(func: &Function) -> FxHashSet<Value> {
     use cranelift_codegen::loop_analysis::LoopAnalysis;
 
+    // A seed needs a back edge whose step `checked_rec_expr` reads as a
+    // positive increment, and only a `checked_sadd` result adds one: with
+    // no `sadd_overflow` in the layout there is no seed and the set is
+    // empty, so skip the CFG, dominator tree and loop analysis.
+    let any_sadd = func.layout.blocks().any(|b| {
+        func.layout
+            .block_insts(b)
+            .any(|i| func.dfg.insts[i].opcode() == Opcode::SaddOverflow)
+    });
+    if !any_sadd {
+        return FxHashSet::default();
+    }
+
     let cfg = ControlFlowGraph::with_function(func);
     let dt = DominatorTree::with_function(func, &cfg);
     let mut la = LoopAnalysis::new();
