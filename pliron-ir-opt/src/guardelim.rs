@@ -72,10 +72,52 @@ enum Atom {
     Arg(Ptr<BasicBlock>, usize),
 }
 
+/// Per-block lists in one buffer: `get(&b)` is `b`'s slice, in the order
+/// its entries were added. Replaces a `Vec` per block (an allocation per
+/// block's first push, and one per block's ops).
+struct Csr<T> {
+    at: FxHashMap<Ptr<BasicBlock>, (u32, u32)>,
+    flat: Vec<T>,
+}
+
+impl<T: Copy> Csr<T> {
+    fn get(&self, b: &Ptr<BasicBlock>) -> Option<&[T]> {
+        self.at.get(b).map(|&(s, e)| &self.flat[s as usize..e as usize])
+    }
+
+    /// From `(block, entry)` pairs: each block's entries keep their order.
+    fn from_pairs(pairs: &[(Ptr<BasicBlock>, T)]) -> Self {
+        let mut at: FxHashMap<Ptr<BasicBlock>, (u32, u32)> = FxHashMap::default();
+        for &(b, _) in pairs {
+            at.entry(b).or_insert((0, 0)).1 += 1;
+        }
+        let mut next = 0u32;
+        for v in at.values_mut() {
+            let n = v.1;
+            *v = (next, next);
+            next += n;
+        }
+        let mut flat: Vec<Option<T>> = vec![None; pairs.len()];
+        for &(b, x) in pairs {
+            let v = at.get_mut(&b).unwrap();
+            flat[v.1 as usize] = Some(x);
+            v.1 += 1;
+        }
+        Csr { at, flat: flat.into_iter().map(Option::unwrap).collect() }
+    }
+}
+
+impl<T: Copy> core::ops::Index<&Ptr<BasicBlock>> for Csr<T> {
+    type Output = [T];
+    fn index(&self, b: &Ptr<BasicBlock>) -> &[T] {
+        self.get(b).expect("block in Csr")
+    }
+}
+
 /// Per-function scratch.
 struct FnInfo {
-    bops: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<Operation>>>,
-    preds: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>>,
+    bops: Csr<Ptr<Operation>>,
+    preds: Csr<Ptr<BasicBlock>>,
     /// (slot, off, size) -> stores reaching the block head (None =
     /// overflow/unknown/mixed bytes).
     inn: FxHashMap<Ptr<BasicBlock>, FxHashMap<(Value, i64, i64), Option<Vec<Ptr<Operation>>>>>,
@@ -472,11 +514,17 @@ fn run_fn(ctx: &mut Context, st: &mut State, fop: Ptr<Operation>) -> bool {
     if cands == 0 {
         return false;
     }
-    let mut bops: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<Operation>>> =
-        FxHashMap::with_capacity_and_hasher(bs.len(), Default::default());
-    for &b in &bs {
-        bops.insert(b, ops(ctx, b));
-    }
+    let bops = {
+        let mut at: FxHashMap<Ptr<BasicBlock>, (u32, u32)> =
+            FxHashMap::with_capacity_and_hasher(bs.len(), Default::default());
+        let mut flat: Vec<Ptr<Operation>> = Vec::new();
+        for &b in &bs {
+            let s = flat.len() as u32;
+            pliron::linked_list::ContainsLinkedList::extend_vec(&*b.deref(ctx), ctx, &mut flat);
+            at.insert(b, (s, flat.len() as u32));
+        }
+        Csr { at, flat }
+    };
     let Some(dom) = Dom::new(ctx, st, fop) else {
         return false;
     };
@@ -521,8 +569,7 @@ fn run_fn(ctx: &mut Context, st: &mut State, fop: Ptr<Operation>) -> bool {
     }
     // Reachable-block preds, shared by the needed-slot closure (arg
     // forwarding edges), the fixpoint, and arg_sources.
-    let mut preds: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> =
-        FxHashMap::with_capacity_and_hasher(bs.len(), Default::default());
+    let mut edges: Vec<(Ptr<BasicBlock>, Ptr<BasicBlock>)> = Vec::new();
     let mut reach: Vec<Ptr<BasicBlock>> = Vec::with_capacity(bs.len());
     for &b in &bs {
         if !dom.contains(b) {
@@ -532,11 +579,13 @@ fn run_fn(ctx: &mut Context, st: &mut State, fop: Ptr<Operation>) -> bool {
         for op in &bops[&b] {
             for s in op.deref(ctx).successors(ctx) {
                 if dom.contains(s) {
-                    preds.entry(s).or_default().push(b);
+                    edges.push((s, b));
                 }
             }
         }
     }
+    let preds = Csr::from_pairs(&edges);
+    drop(edges);
     // Only slots both stored and loaded matter to the analysis: queries
     // happen only on loaded slots, and only store targets can reach a
     // load. Tracking the rest is what made generated-code-class fns
