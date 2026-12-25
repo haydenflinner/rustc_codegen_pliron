@@ -998,6 +998,22 @@ time, memory, code size, stack frames) in ~20 min and writes
   `clif-check` replays `bytescan` with `CLIF_CHECK_TABLES=<index>:<bytes>`
   (a corpus does not record constant tables). Tests `looprot_xpred.rs`,
   `coldremat.rs`, `joincmp.rs`; `docs/history/2026-12-25-symrow-rotation.md`.
+- `PLIRON_A64_FLAGDUP=1`, `PLIRON_A64_NEGSHL=1` (vendored, aarch64, opt-in,
+  2026-12-25; driftsort's `bidirectional_merge`, arrow's small sort).
+  `FLAGDUP`: aarch64's `flag_kind`, so the emit-time FLAGDUP elision (a
+  compare whose flags are still live: same form, operands not redefined,
+  only flag-free instructions between) runs there too; it was x64-only. A
+  `cset` and a `csel` on one `icmp` were a `cmp` each: the merge step ran
+  six compares where LLVM runs two. `NEGSHL` (lowering): `x + (-y << k)` is
+  `sub x, y, lsl k` (`p.wrapping_sub(b as usize)`: `cset; neg; add lsl #4`);
+  as an egraph rule it changed if-conversion (rayon +0.09%). `FLAGDUP`
+  alone: arrow exact 1.3081x -> 1.3031x, html -0.073%, regex -0.04%, csv
+  -0.04%, nothing worse anywhere (std 215 and clcg 1,355 corpus functions,
+  every one smaller: a pure deletion). `NEGSHL` alone: arrow -0.38M, the
+  rest flat (blind-sig montgomery noise: its code is byte-identical).
+  `PLIRON_FLAGX=1` on top (cross-block, not reviewed for aarch64): std
+  -212 more. Tests `aarch64_flagdup.rs`, `aarch64_negshl.rs`;
+  `docs/history/2026-12-25-arrow-flagdup.md`.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
   measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is
   default on for aarch64 as `_A64` since 2026-12-25, see above). `NFOLD_EARLY`

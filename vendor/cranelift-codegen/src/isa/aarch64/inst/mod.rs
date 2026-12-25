@@ -1257,6 +1257,119 @@ impl MachInst for Inst {
         }
     }
 
+    // PLIRON (`PLIRON_A64_FLAGDUP=1`, opt-in): classify flag effects for
+    // the emit-time FLAGDUP elision (`vcode.rs`), which was x64-only. A
+    // select or a materialized compare (`cset`) and a `csel` on the same
+    // `icmp` are lowered with a `cmp` each (`cmp; cset; cmp; csel`:
+    // driftsort's `bidirectional_merge`, 6 compares a trip where LLVM
+    // has 2). `Cmp`: the flag-only forms (`cmp`/`cmn`/`tst`, register
+    // or immediate, and `fcmp`) whose destination is the zero register.
+    // `Neutral`: what `nzcv_free` lists (no flag read or write) minus
+    // the SP pre/post-indexed accesses (a writeback the stream's defs do
+    // not show in prologues and epilogues), plus the flag readers that
+    // write no flags (`csel`, `cset`, ...). Everything else `Other`.
+    fn flag_kind(&self) -> FlagKind {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_A64_FLAGDUP").as_deref() == Ok("1")) {
+            return FlagKind::Other;
+        }
+        // Operands are vregs in the TAILDUP pre-pass, which only needs
+        // the discriminant (as on x64).
+        use regalloc2::PReg;
+        let preg = |r: Reg| -> PReg {
+            r.to_real_reg()
+                .map(PReg::from)
+                .unwrap_or_else(|| PReg::new(PReg::MAX, RegClass::Int))
+        };
+        let zr = |rd: &Writable<Reg>| rd.to_reg() == zero_reg();
+        let sz = |s: OperandSize| -> u64 {
+            match s {
+                OperandSize::Size32 => 0,
+                OperandSize::Size64 => 1,
+            }
+        };
+        let wb = |m: &AMode| matches!(m, AMode::SPPreIndexed { .. } | AMode::SPPostIndexed { .. });
+        let pwb = |m: &PairAMode| {
+            matches!(m, PairAMode::SPPreIndexed { .. } | PairAMode::SPPostIndexed { .. })
+        };
+        match self {
+            // Reg-reg cmp (1-8), test (9-c), reg-imm cmp (0x11-0x17),
+            // reg-imm test (0x19-0x1c): the low byte's form classes as
+            // `PLIRON_FLAGDUP_FORMS` reads them.
+            &Inst::AluRRR { alu_op, size, rd, rn, rm } if zr(&rd) => match alu_op {
+                ALUOp::SubS => FlagKind::Cmp { key: 0x01 + sz(size), a: preg(rn), b: preg(rm) },
+                ALUOp::AddS => FlagKind::Cmp { key: 0x03 + sz(size), a: preg(rn), b: preg(rm) },
+                ALUOp::AndS => {
+                    let (x, y) = (preg(rn), preg(rm));
+                    let (x, y) = if x < y { (x, y) } else { (y, x) };
+                    FlagKind::Cmp { key: 0x09 + sz(size), a: x, b: y }
+                }
+                _ => FlagKind::Other,
+            },
+            &Inst::AluRRImm12 { alu_op, size, rd, rn, imm12 } if zr(&rd) => {
+                let tag = match alu_op {
+                    ALUOp::SubS => 0x11,
+                    ALUOp::AddS => 0x13,
+                    _ => return FlagKind::Other,
+                };
+                let imm = u64::from(imm12.bits) | (u64::from(imm12.shift12) << 12);
+                let p = preg(rn);
+                FlagKind::Cmp { key: (tag + sz(size)) | (imm << 8), a: p, b: p }
+            }
+            &Inst::AluRRImmLogic { alu_op: ALUOp::AndS, size, rd, rn, ref imml } if zr(&rd) => {
+                let enc = u64::from(imml.n) << 12 | u64::from(imml.r) << 6 | u64::from(imml.s);
+                let p = preg(rn);
+                FlagKind::Cmp { key: (0x19 + sz(size)) | (enc << 8), a: p, b: p }
+            }
+            &Inst::FpuCmp { size, rn, rm } => {
+                let k = match size {
+                    ScalarSize::Size16 => 0x05,
+                    ScalarSize::Size32 => 0x06,
+                    ScalarSize::Size64 => 0x07,
+                    _ => return FlagKind::Other,
+                };
+                FlagKind::Cmp { key: k, a: preg(rn), b: preg(rm) }
+            }
+            Inst::ULoad8 { mem, .. }
+            | Inst::SLoad8 { mem, .. }
+            | Inst::ULoad16 { mem, .. }
+            | Inst::SLoad16 { mem, .. }
+            | Inst::ULoad32 { mem, .. }
+            | Inst::SLoad32 { mem, .. }
+            | Inst::ULoad64 { mem, .. }
+            | Inst::Store8 { mem, .. }
+            | Inst::Store16 { mem, .. }
+            | Inst::Store32 { mem, .. }
+            | Inst::Store64 { mem, .. }
+            | Inst::FpuLoad32 { mem, .. }
+            | Inst::FpuLoad64 { mem, .. }
+            | Inst::FpuLoad128 { mem, .. }
+            | Inst::FpuStore32 { mem, .. }
+            | Inst::FpuStore64 { mem, .. }
+            | Inst::FpuStore128 { mem, .. } => {
+                if wb(mem) { FlagKind::Other } else { FlagKind::Neutral }
+            }
+            Inst::StoreP64 { mem, .. } | Inst::LoadP64 { mem, .. } => {
+                if pwb(mem) { FlagKind::Other } else { FlagKind::Neutral }
+            }
+            Inst::CSel { .. }
+            | Inst::CSNeg { .. }
+            | Inst::CSInc { .. }
+            | Inst::CSet { .. }
+            | Inst::CSetm { .. }
+            | Inst::FpuCSel16 { .. }
+            | Inst::FpuCSel32 { .. }
+            | Inst::FpuCSel64 { .. } => FlagKind::Neutral,
+            _ => {
+                if MachInstEmit::nzcv_free(self) {
+                    FlagKind::Neutral
+                } else {
+                    FlagKind::Other
+                }
+            }
+        }
+    }
+
     fn is_included_in_clobbers(&self) -> bool {
         let (caller, callee, is_exception) = match self {
             Inst::Args { .. } => return false,

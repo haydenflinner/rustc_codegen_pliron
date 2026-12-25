@@ -5757,3 +5757,31 @@ stay. It must run before EMITCSE, whose `mirror_dead` holds item
 positions (sorted after it, the wrong reload was dropped: regex and
 brotli crashed). `pliron_epsort_selftest` (run by
 `pliron-clif-opt/tests/editpair_sort.rs`) checks which runs move.
+
+## FLAGDUP on aarch64 (2026-12-25, `PLIRON_A64_FLAGDUP=1`, opt-in)
+
+`isa/aarch64/inst/mod.rs` (`flag_kind`): FLAGDUP, the emit-time elision of
+a compare whose flags are still live (`machinst/vcode.rs`), was x64-only:
+aarch64 kept the trait's default (`Other` for everything). A `cset` and a
+`csel` on one `icmp`, or `icmp slt a, b` next to `icmp sge a, b`, are
+lowered with a `cmp` each. driftsort's `bidirectional_merge` ran six
+compares a trip where LLVM runs two (`cmp; cset; cmp; csel` per side).
+`Cmp`: `cmp`/`cmn`/`tst` with register or immediate operand and the zero
+register as destination, and `fcmp` (key: form, size, immediate encoding).
+`Neutral`: what `nzcv_free` lists minus SP pre/post-indexed accesses
+(prologue writebacks the stream's defs do not show), plus `csel`, `csinc`,
+`csneg`, `cset`, `csetm`, `fcsel`. Everything else `Other`. The TAILDUP
+pre-pass also reads `flag_kind` (a body with a `Cmp` is not copied).
+`PLIRON_FLAGX` (the cross-block mode) was not measured on aarch64. Test
+`pliron-clif-opt/tests/aarch64_flagdup.rs`.
+
+## `x + (-y << k)` as `sub x, y, lsl k` (2026-12-25, `PLIRON_A64_NEGSHL=1`, opt-in)
+
+`isa/aarch64/lower.isle` (`iadd_ineg_ishl_right`/`_left`, priorities
+44/45), `lower/isle.rs` (`pliron_a64_negshl`): `p.wrapping_sub(b as usize)`
+on 16-byte elements reaches the backend as `p + (-(uextend b) << 4)`:
+`cset; neg; add lsl #4`, LLVM `cset; sub lsl #4` (or `csetm; add`). As an
+egraph rule (`x + (-y << z) = x - (y << z)`, the mirror of upstream's) the
+cheaper `isub` changed if-conversion: rayon's `partition_in_blocks` made
+its block-end pointer steps branchless (+0.09%). Test
+`pliron-clif-opt/tests/aarch64_negshl.rs`.

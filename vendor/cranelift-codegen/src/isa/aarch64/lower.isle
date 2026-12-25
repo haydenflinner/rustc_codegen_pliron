@@ -142,6 +142,23 @@
       (if-let amt (lshl_from_imm64 ty k))
       (add_shift ty y x amt))
 
+;; PLIRON (`PLIRON_A64_NEGSHL=1`, opt-in): `x + (-y << k)` is `sub x, x, y, lsl k`
+;; (`p.wrapping_sub(b as usize)` on 16-byte elements: driftsort's `merge_down`
+;; stepped a pointer back as `cset; neg; add lsl #4`). In the lowering, not
+;; the egraph: as an egraph rule the cheaper `isub` changed if-conversion's
+;; choices (rayon's `partition_in_blocks` turned its block-end pointer steps
+;; into `csel`s).
+(decl pure pliron_a64_negshl () bool)
+(extern constructor pliron_a64_negshl pliron_a64_negshl)
+(rule iadd_ineg_ishl_right 44 (lower (iadd (ty_int_ref_scalar_64_extract ty) x (ishl _ (ineg _ y) (iconst _ k))))
+      (if-let true (pliron_a64_negshl))
+      (if-let amt (lshl_from_imm64 ty k))
+      (sub_shift ty x y amt))
+(rule iadd_ineg_ishl_left 45 (lower (iadd (ty_int_ref_scalar_64_extract ty) (ishl _ (ineg _ y) (iconst _ k)) x))
+      (if-let true (pliron_a64_negshl))
+      (if-let amt (lshl_from_imm64 ty k))
+      (sub_shift ty x y amt))
+
 ;; Same for a logical right shift by a constant. i32/i64 only: an i8/i16
 ;; value's register has unspecified bits above its width, which `lsr`
 ;; would shift into the result (`ushr` lowering zero-extends first).
