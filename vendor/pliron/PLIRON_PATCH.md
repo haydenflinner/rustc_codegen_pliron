@@ -173,3 +173,11 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   so the count is an upper bound. pliron-ir-opt's `state::Invokes` tags
   every invoke key, so block walks probe the invoke map only in blocks that
   may hold one (`docs/history/2026-12-23-invoke-tags-jtdirty-census.md`).
+- `Context::compact_ir_pools` orders each pool's span owners by offset with
+  `context::sort_owners_by_off`: a stable two-pass LSD radix sort once there
+  are 4096 of them (below that the comparison sort). Offsets are unique in
+  a well-formed pool, so the order is the comparison sort's; an equal pair
+  is an overlap, which leaves the pool alone in either order. The
+  `sort_unstable_by_key` it replaced was about 10G instructions of
+  polars_core's compile; the radix sort saves 7.3G of it. Test
+  `pliron-ir-opt/tests/sort_owners.rs`.

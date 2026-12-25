@@ -162,6 +162,49 @@ pub struct Context {
     pub dbg_notes: RefCell<rustc_hash::FxHashMap<crate::value::Value, smallvec::SmallVec<[u32; 2]>>>,
 }
 
+/// PLIRON: owners ordered by `off`, as `sort_unstable_by_key` would
+/// leave them: a stable two-pass LSD radix sort (16-bit digits)
+/// once there are enough of them. Offsets of a well-formed pool are
+/// unique, so the order is the sorted one; two equal offsets mean
+/// overlapping spans, which the caller detects in any order of the
+/// equal pair and then leaves the pool alone. The comparison sort
+/// was about 10G instructions of polars_core's compile.
+#[doc(hidden)]
+pub fn sort_owners_by_off<P: Copy>(owners: &mut Vec<(u32, u32, P)>) {
+    const RADIX_MIN: usize = 4096;
+    if owners.len() < RADIX_MIN {
+        owners.sort_unstable_by_key(|&(off, _, _)| off);
+        return;
+    }
+    let mut tmp: Vec<(u32, u32, P)> = Vec::with_capacity(owners.len());
+    let mut count = alloc::vec![0u32; 1 << 16];
+    for shift in [0u32, 16] {
+        let src: &[(u32, u32, P)] = owners;
+        count.iter_mut().for_each(|c| *c = 0);
+        for &(off, _, _) in src {
+            count[((off >> shift) & 0xffff) as usize] += 1;
+        }
+        if shift == 16 && count[0] as usize == src.len() {
+            // Every offset below 2^16: the first pass already sorted.
+            break;
+        }
+        let mut sum = 0u32;
+        for c in count.iter_mut() {
+            let n = *c;
+            *c = sum;
+            sum += n;
+        }
+        tmp.clear();
+        tmp.extend_from_slice(src);
+        for &e in src {
+            let d = ((e.0 >> shift) & 0xffff) as usize;
+            tmp[count[d] as usize] = e;
+            count[d] += 1;
+        }
+        core::mem::swap(owners, &mut tmp);
+    }
+}
+
 impl Context {
     /// PLIRON: (live operations, live blocks, values ever allocated) —
     /// for memory accounting (`PLIRON_MEM_MARK`).
@@ -312,7 +355,7 @@ impl Context {
         macro_rules! compact_pool {
             ($pool:ident, $owners:ident, $field:ident) => {{
                 let mut owners = $owners;
-                owners.sort_unstable_by_key(|&(off, _, _)| off);
+                sort_owners_by_off(&mut owners);
                 let mut end = 0u32;
                 let mut overlapped = false;
                 let mut in_order = true;
