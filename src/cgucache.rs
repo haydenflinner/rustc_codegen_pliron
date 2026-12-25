@@ -44,7 +44,8 @@
 //! the serial whole-crate path (`PLIRON_CGUPAR=0`, `PLIRON_OPT_BISECT`; the
 //! serial chunks of `PLIRON_CHUNK` take part), and every
 //! knob [`pliron_clif_opt::codecache::bypassed`] names, plus knobs that
-//! write report files ([`BYPASS`]).
+//! write report files or time and trace the compile (`PLIRON_TRACE_FILE`,
+//! `PLIRON_TIMING`, `PLIRON_MEM_MARK`, `*_PROF`, ...: [`BYPASS`]).
 //!
 //! **Disk format**: `cgu/<xx>/<key>.bin`, one file per entry (a tag byte,
 //! then the payload), written as tmp + rename, LRU-evicted with the other
@@ -71,8 +72,11 @@ use crate::cgupool::{CrateCfg, Finished};
 /// Bump when an entry's layout or the key's composition changes.
 const VERSION: &[u8] = b"plcgu1";
 
-/// Knobs that make a compile write a report file as it goes: a replay
-/// would skip the write.
+/// Knobs that make a compile write a report file, or print or time what it
+/// does, as it goes: a replay would skip the write or report nothing. The
+/// compile tier keys past some of them (`codecache::IGNORED`: it replays
+/// one function and the rest of the compile still reports); a CGU replay
+/// leaves nothing of the CGU's work to report on.
 const BYPASS: &[&str] = &[
     "PLIRON_CORPUS",
     "PLIRON_XCGU_OUTCOME",
@@ -81,7 +85,29 @@ const BYPASS: &[&str] = &[
     "PLIRON_STEP_FNS_LOG",
     "PLIRON_PGO",
     "PLIRON_PGO_USE",
+    "PLIRON_TRACE_FILE",
+    "PLIRON_TIMING",
+    "PLIRON_TIMING_CPU",
+    "PLIRON_MEM_MARK",
+    "PLIRON_MCPROF",
+    "PLIRON_MCLOGFN",
+    "PLIRON_CACHE_LOG",
+    "PLIRON_FNORDER_FILE",
+    "PLIRON_MODGEN_FILE",
+    "PLIRON_CODEBIN",
+    "PLIRON_CGDUMP",
+    "PLIRON_CGDUMP2",
+    "PLIRON_DUMPFN",
+    "PLIRON_DUMPPRE",
+    "PLIRON_RA_DUMP_MILLE",
+    "PLIRON_ICPROF",
+    "PLIRON_EPROF",
+    "PLIRON_JT_PROF2",
 ];
+
+/// Name suffixes of such knobs (`PLIRON_JT_PROF`, `PLIRON_RA_TIME`, any
+/// `*_FILE`), on top of `codecache`'s reporting suffixes.
+const BYPASS_SUFFIX: &[&str] = &["_PROF", "_TIME", "_FILE"];
 
 pub(crate) static HITS_A: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HITS_B: AtomicU64 = AtomicU64::new(0);
@@ -98,6 +124,9 @@ pub(crate) fn on() -> bool {
             && !pliron_clif_opt::stepcache::bisecting()
             && !codecache::bypassed()
             && !BYPASS.iter().any(|k| std::env::var_os(k).is_some())
+            && !std::env::vars_os().any(|(k, _)| {
+                k.to_str().is_some_and(|k| k.starts_with("PLIRON_") && BYPASS_SUFFIX.iter().any(|s| k.ends_with(s)))
+            })
     });
     *ON
 }
@@ -644,10 +673,9 @@ pub(crate) fn check_facts(name: &str, stored: &EntryA, facts: &[u8], queries: &[
     note("cgucache-checkA", name);
 }
 
-/// Trace one tier decision (`PLIRON_TRACE_FILE` lines, as the compile
-/// tier's), and the same as a `pliron::cgucache` event.
+/// Trace one tier decision as a `pliron::cgucache` event
+/// (`PLIRON_TRACE_FILE` turns the tier off: see `BYPASS`).
 pub(crate) fn note(what: &str, name: &str) {
-    pliron_cfg::trace(what, 0.0, name);
     tracing::info!(target: "pliron::cgucache", "{what} {name}");
 }
 
