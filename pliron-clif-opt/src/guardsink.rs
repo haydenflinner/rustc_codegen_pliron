@@ -22,10 +22,13 @@ use cranelift_codegen::ir::{Block, Function, Inst, InstructionData, Opcode, Stac
 use cranelift_codegen::loop_analysis::LoopAnalysis;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-fn movable(func: &Function, i: Inst) -> Option<bool> {
+fn movable(func: &Function, i: Inst, loads_only: bool) -> Option<bool> {
     let d = &func.dfg.insts[i];
     let op = d.opcode();
     if func.dfg.inst_results(i).len() != 1 || op.is_branch() || op.is_call() || op.can_store() || op.other_side_effects() {
+        return None;
+    }
+    if loads_only && !op.can_load() {
         return None;
     }
     if op.can_load() {
@@ -42,6 +45,20 @@ fn movable(func: &Function, i: Inst) -> Option<bool> {
 }
 
 pub fn run(func: &mut Function) -> usize {
+    run_with(func, false)
+}
+
+/// `PLIRON_LOADSINK=1` (step `loadsink`): the same walk for `notrap` loads
+/// alone, pure values staying where they are. tokio's
+/// `<RestoreOnPending as Drop>::drop` reads its `Cell<Budget>` (two bytes)
+/// on entry and the payload byte only on the arm that stores it back: the
+/// `ldrb` ran on the 440k of 560k calls that return at once, and its value
+/// held a register across the arm. LLVM loads it in the arm.
+pub fn run_loads(func: &mut Function) -> usize {
+    run_with(func, true)
+}
+
+fn run_with(func: &mut Function, loads_only: bool) -> usize {
     let cfg = ControlFlowGraph::with_function(func);
     let dt = DominatorTree::with_function(func, &cfg);
     let mut la = LoopAnalysis::new();
@@ -76,7 +93,7 @@ pub fn run(func: &mut Function) -> usize {
         let mut cur = func.layout.prev_inst(t);
         while let Some(i) = cur {
             cur = func.layout.prev_inst(i);
-            let Some(is_load) = movable(func, i) else {
+            let Some(is_load) = movable(func, i, loads_only) else {
                 let op = func.dfg.insts[i].opcode();
                 if op.can_store() || op.is_call() || op.other_side_effects() {
                     mem_below = true;
@@ -118,7 +135,7 @@ pub fn run(func: &mut Function) -> usize {
                 continue;
             }
             let Some(k) = pick else { continue };
-            if !pliron_cfg::bisect("guardsink") {
+            if !pliron_cfg::bisect(if loads_only { "loadsink" } else { "guardsink" }) {
                 continue;
             }
             dest.insert(i, k);

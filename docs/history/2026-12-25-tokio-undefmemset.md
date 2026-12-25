@@ -261,3 +261,22 @@ and 2.
 `PLIRON_SHRINKWRAP_FRAME` defaults to `2`. `=1` is the first mode and `=0`
 keeps the record at the entry. It is listed in the `DEFAULT_ON` doc
 comment. The numbers are §11's.
+
+## 13. The payload `ldrb` ahead of the branch (`PLIRON_LOADSINK=1`)
+
+With §12, `drop`'s early path is `ldrb w13, [x0]; ldrb w14, [x0, #1]; tbz
+w13; ret`. LLVM's is `ldrb; cbz; ret`. The second load feeds only the
+slow arm's store, through `x19`.
+
+Deleting dead loads before loadfwd (`PLIRON_LF_DEADSRC`, tried and
+dropped) fixed a repro where the early load was dead until loadfwd
+forwarded the closure's reload from it. Tokio's own load is not dead:
+measured, tokio +0.04M and the others flat.
+
+What does fix it: move a `notrap` load that only one successor's region
+reads to the top of that successor, when nothing between the load and
+the branch writes memory. `guardsink` (opt-in, measured as a loss in
+2026-11) already walks every `brif` block that way, but moves pure values
+as well. Step `loadsink` (`PLIRON_LOADSINK=1`) runs its walk for loads
+alone. On the repro, `drop` becomes `ldrsb; tbz; ret`, with the payload
+load in the arm.

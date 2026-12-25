@@ -5082,6 +5082,20 @@ fn s_guardsink(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_loadsink(p: &mut Pipe, an: &mut Analysis) -> usize {
+    if an.shape_bits(&p.clctx.func) & shape::LOAD == 0 {
+        return 0;
+    }
+    let k = crate::guardsink::run_loads(&mut p.clctx.func);
+    if k > 0 {
+        an.invalidate(&p.clctx.func);
+        if p.dump {
+            p.dump("loadsink");
+        }
+    }
+    k
+}
+
 fn s_coldstore(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = crate::guardsink::cold_stores(&mut p.clctx.func);
     if k > 0 {
@@ -7566,6 +7580,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // made the zero-trip guard: sink them past the guard's `brif` into
         // the loop side (`PLIRON_GUARDSINK=1`).
         step("guardsink", "guardsink", Gate::OptIn("PLIRON_GUARDSINK"), s_guardsink).needs(shape::CONDBR),
+        // A `notrap` load that only one successor's region reads moves
+        // to that successor (`PLIRON_LOADSINK=1`): guardsink's walk for
+        // loads alone.
+        step("loadsink", "loadsink", Gate::OptIn("PLIRON_LOADSINK"), s_loadsink).needs(shape::CONDBR),
         // `acc + a + b + c` chains rooted at a block param keep only
         // one add on the loop-carried edge; runs late so it sees the
         // final chain shapes.
