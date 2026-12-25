@@ -9,7 +9,7 @@ xenv = dict(kv.split('=',1) for kv in sys.argv[4:])
 args = ctime.inputs()[name]; xenv.update(ctime._INPUT_ENV.get(name) or {})
 out = os.path.join(os.environ.get('SIZGENUS_OUT', os.path.join(ROOT,'target','sizgenus')), f'{name}-{tag}')
 shutil.rmtree(out, ignore_errors=True); os.makedirs(out)
-backend = None if side=='llvm' else ROOT+'/target/release/librustc_codegen_pliron.dylib'
+backend = None if side=='llvm' else (os.environ.get('SIZGENUS_BACKEND') or ROOT+'/target/release/librustc_codegen_pliron.'+('dylib' if sys.platform=='darwin' else 'so'))
 xenv.setdefault('PLIRON_STEPCACHE','0')
 dt, rss, size, err = ctime.time_one(args, backend, out, xenv)
 if err: print(err); sys.exit(1)
