@@ -2316,6 +2316,13 @@ pub const DEFAULT_ON: &[&str] = &[
     // programs within 5k. Stanza `undefmemset`. Off switch:
     // `PLIRON_UNDEFMEMSET=0`.
     "PLIRON_UNDEFMEMSET",
+    // 2026-12-25 (same note, §5): partinline's drop glue guard may keep
+    // values in the callee's own allocas (a slice's drop glue loop counter
+    // before sroa), so an empty slice skips the call. tokio exact 1.1962x
+    // -> 1.1847x; the other popular crates equal to the instruction;
+    // held-out regex -17.9k, blind-sig +0.22% (placement). Stanza
+    // `partslot`. Off switch: `PLIRON_PARTINLINE_SLOT=0`.
+    "PLIRON_PARTINLINE_SLOT",
 ];
 
 /// Valued defaults: an unset variable reads as the given string.

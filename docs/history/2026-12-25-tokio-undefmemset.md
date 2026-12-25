@@ -139,3 +139,8 @@ t=12`, the guard in a local slot.
 csv still pays for it, so it stays opt-in. The `run_task` site does not
 know the `Result`'s variant either, so "the site knows the discriminant"
 (2026-12-23 §3) does not separate this winner from csv's losers.
+
+## 7. Flip
+
+`PLIRON_PARTINLINE_SLOT` default on (`DEFAULT_ON`), `=0` off; the numbers
+are §5's. Not run: the crates matrix (same as the `UNDEFMEMSET` flip).

@@ -650,7 +650,7 @@ fn prune_guard(ctx: &Context, stages: &mut [GuardStage]) -> usize {
     live_ops
 }
 
-/// `PLIRON_PARTINLINE_SLOT=1`: `guard_of_multi`'s callee-own slot rule.
+/// `PLIRON_PARTINLINE_SLOT` (default on): `guard_of_multi`'s callee-own slot rule.
 fn slot_rule() -> bool {
     crate::env_is("PLIRON_PARTINLINE_SLOT", "1")
 }
@@ -669,7 +669,7 @@ fn guard_of_multi(ctx: &Context, st: &State, f: Ptr<Operation>) -> Option<Guard>
     let mut cur_steps: Vec<Step> = Vec::new();
     let mut scanned_ops = 0usize;
     let mut b = entry;
-    // `PLIRON_PARTINLINE_SLOT=1` (opt-in): the prefix may keep values in
+    // `PLIRON_PARTINLINE_SLOT` (default on, `=0` off): the prefix may keep values in
     // the callee's own allocas, as a slice's drop glue keeps its loop
     // counter before sroa (`alloca; store 0; br header; header: load; icmp
     // eq _, len`). A store of a known value to one of them records it, and

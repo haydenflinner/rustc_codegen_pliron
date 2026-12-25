@@ -1060,8 +1060,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   exact 1.2179x -> 1.1962x; the other popular crates and held-out programs
   within 5k, checksums equal. `=0` restores the fill (sound too). Stanza
   `undefmemset`; `docs/history/2026-12-25-tokio-undefmemset.md`.
-- `PLIRON_PARTINLINE_SLOT=1` (opt-in, 2026-12-25; `partinline.rs`
-  `guard_of_multi`) — a drop glue guard may keep values in the callee's
+- `PLIRON_PARTINLINE_SLOT` (default on since 2026-12-25, `=0` off;
+  `partinline.rs` `guard_of_multi`) — a drop glue guard may keep values in the callee's
   own allocas: a store of a known value records it, a load of that slot
   and type reads it, and any other use of the alloca refuses the guard. A
   slice's drop glue keeps its loop counter that way before sroa, so its
