@@ -13151,24 +13151,38 @@ fn rpo_split(
 ) -> (Vec<Ptr<BasicBlock>>, usize) {
     // Invoke landing pads count as successors so values defined before an
     // invoke are lowered before the landing-pad code that uses them.
+    // Per op in block order: its successors, then its landing pad. Only
+    // the terminator has successors (as `domcheck::succs` relies on), so
+    // the ops ahead of it are walked only when the block may hold an
+    // invoke (`Invokes::may_be_in`), for their pads.
     let succs = |b: Ptr<BasicBlock>| -> Vec<Ptr<BasicBlock>> {
-        b.deref(ctx)
-            .iter(ctx)
-            .flat_map(|op| {
-                let mut v: Vec<_> = op.deref(ctx).successors(ctx).collect();
-                // Profile-weighted order: hottest successor first, so RPO
-                // places hot blocks earlier in the function's layout.
-                if let Some(cs) = st.prof_edges.get(op) {
-                    let mut ord: Vec<usize> = (0..v.len()).collect();
-                    ord.sort_by_key(|&i| std::cmp::Reverse(cs.get(i).copied().unwrap_or(0)));
-                    v = ord.into_iter().map(|i| v[i]).collect();
+        let bb = b.deref(ctx);
+        let tail = pliron::linked_list::ContainsLinkedList::get_tail(&*bb);
+        let mut out = Vec::new();
+        if st.invokes.may_be_in(ctx, b) {
+            for op in bb.iter(ctx) {
+                if Some(op) == tail {
+                    break;
                 }
-                v.extend(st.invokes.get(op).map(|&(l, _)| l));
-                v
-            })
-            .collect()
+                debug_assert_eq!(op.deref(ctx).get_num_successors(), 0);
+                out.extend(st.invokes.get(op).map(|&(l, _)| l));
+            }
+        }
+        if let Some(op) = tail {
+            let mut v: Vec<_> = op.deref(ctx).successors(ctx).collect();
+            // Profile-weighted order: hottest successor first, so RPO
+            // places hot blocks earlier in the function's layout.
+            if let Some(cs) = st.prof_edges.get(op) {
+                let mut ord: Vec<usize> = (0..v.len()).collect();
+                ord.sort_by_key(|&i| std::cmp::Reverse(cs.get(i).copied().unwrap_or(0)));
+                v = ord.into_iter().map(|i| v[i]).collect();
+            }
+            out.extend(v);
+            out.extend(st.invokes.get(op).map(|&(l, _)| l));
+        }
+        out
     };
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = rustc_hash::FxHashSet::default();
     let mut post = Vec::new();
     let mut stack = vec![(blocks[0], succs(blocks[0]), 0usize)];
     seen.insert(blocks[0]);
