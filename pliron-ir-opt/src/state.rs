@@ -1229,7 +1229,10 @@ pub fn frozen_values(ctx: &Context, st: &State) -> Vec<(Value, u64)> {
 /// Entry-block params of bodies in this module that rustc marks `nonnull`,
 /// as (arg, bitmask of nonnull leaf offsets within the arg).
 pub fn nonnull_values(ctx: &Context, st: &State) -> Vec<(Value, u64)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(Value, u64)> = Vec::new();
+    // `a`'s entry in `out` (first-seen order kept): was a linear search
+    // of `out` per nonnull leaf, quadratic in the module's nonnull args.
+    let mut at: FxHashMap<Value, usize> = FxHashMap::default();
     for f in st.funcs.values() {
         if f.nonnull.is_empty() {
             continue;
@@ -1242,10 +1245,12 @@ pub fn nonnull_values(ctx: &Context, st: &State) -> Vec<(Value, u64)> {
             let Some((a, off)) = leaf_arg(ctx, e, i) else {
                 continue;
             };
-            let e = out.iter_mut().find(|(x, _)| *x == a);
-            match e {
-                Some((_, m)) => *m |= 1 << off,
-                None => out.push((a, 1 << off)),
+            match at.entry(a) {
+                std::collections::hash_map::Entry::Occupied(e) => out[*e.get()].1 |= 1 << off,
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(out.len());
+                    out.push((a, 1 << off));
+                }
             }
         }
     }
