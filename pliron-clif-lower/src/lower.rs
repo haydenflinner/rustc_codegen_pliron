@@ -3262,6 +3262,7 @@ pub fn lower_module(
                     undef: Vec::new(),
                     ltloops: FxHashSet::default(),
                 cycles: FxHashSet::default(),
+                cyc_all: Default::default(),
                 small_fn: false,
                     ltdom: None,
                     dbg_slots: Default::default(),
@@ -4871,6 +4872,7 @@ pub fn lower_clif_wasm(
                 undef: Vec::new(),
                 ltloops: FxHashSet::default(),
                 cycles: FxHashSet::default(),
+                cyc_all: Default::default(),
                 small_fn: false,
                 ltdom: None,
                 dbg_slots: Default::default(),
@@ -5707,6 +5709,10 @@ struct FnLower<'a, 'b> {
     /// `PLIRON_MEMFAST_SMALL=loop`: the blocks on a CFG cycle
     /// (`cycle_blocks`); empty unless that mode is on.
     cycles: FxHashSet<Ptr<BasicBlock>>,
+    /// Every block on a CFG cycle of the function (`all_cycle_blocks`),
+    /// built the first time `const_bits` asks whether a load's block is
+    /// on one; the region it was built for rides along.
+    cyc_all: std::cell::OnceCell<(Ptr<pliron::region::Region>, FxHashSet<Ptr<BasicBlock>>)>,
     /// `PLIRON_MEMFAST_SMALLFN=<ops>` (opt-in): the function has at most
     /// that many IR ops, so its runtime-size copies are inline at every
     /// size like a loop's (`loop` mode). A small function that survives
@@ -7125,11 +7131,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             // Unless the block is on a cycle: a store positioned after the
             // load ran on an earlier iteration, so every store is a
             // candidate previous write and no same-block ordering applies.
-            let cyclic = lb
-                .deref(ctx)
-                .iter(ctx)
-                .flat_map(|o| o.deref(ctx).successors(ctx).collect::<Vec<_>>())
-                .any(|s| reaches(ctx, s, lb));
+            let cyclic = self.on_cycle(lb);
             if !cyclic {
                 let local = pre
                     .iter()
@@ -7260,6 +7262,27 @@ impl<'a, 'b> FnLower<'a, 'b> {
     /// every predecessor must forward constants. They either all agree, or
     /// the block merges the two arms of one `condbr` whose condition is
     /// itself constant (the `arm` trick from `const_bits`' `LoadOp` case).
+    /// `lb` reaches itself over one or more edges (any op's successors).
+    /// One SCC pass over the function the first time, then a lookup;
+    /// was a reachability search from `lb`'s successors per query.
+    fn on_cycle(&self, lb: Ptr<BasicBlock>) -> bool {
+        let ctx = self.ctx;
+        let walk = || {
+            lb.deref(ctx)
+                .iter(ctx)
+                .flat_map(|o| o.deref(ctx).successors(ctx).collect::<Vec<_>>())
+                .any(|s| reaches(ctx, s, lb))
+        };
+        let Some(r) = lb.deref(ctx).get_parent_region() else {
+            return walk();
+        };
+        let (cr, set) = self.cyc_all.get_or_init(|| (r, all_cycle_blocks(ctx, r)));
+        if *cr != r {
+            return walk();
+        }
+        set.contains(&lb)
+    }
+
     fn block_arg_bits(&self, blk: Ptr<BasicBlock>, ai: usize, depth: u32) -> Option<u128> {
         let ctx = self.ctx;
         let bit = |v| self.const_bits(v, depth + 1);
@@ -12773,6 +12796,34 @@ fn cycle_blocks(ctx: &Context, pblocks: &[Ptr<BasicBlock>]) -> rustc_hash::FxHas
         }
     }
     out
+}
+
+/// The blocks of region `r`, and every block their ops' successors name
+/// (transitively), that reach themselves over one or more edges, every
+/// op's successor list counted: the answer `reaches(s, b)` for some
+/// successor `s` of `b` gives, for all `b` at once.
+fn all_cycle_blocks(ctx: &Context, r: Ptr<pliron::region::Region>) -> FxHashSet<Ptr<BasicBlock>> {
+    let mut bs: Vec<Ptr<BasicBlock>> = r.deref(ctx).collect_vec(ctx);
+    let mut idx: FxHashMap<Ptr<BasicBlock>, usize> =
+        bs.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+    let mut succ: Vec<Vec<usize>> = Vec::with_capacity(bs.len());
+    let mut i = 0;
+    while i < bs.len() {
+        let mut v = Vec::new();
+        for op in bs[i].deref(ctx).iter(ctx) {
+            for d in op.deref(ctx).successors(ctx) {
+                let j = *idx.entry(d).or_insert_with(|| {
+                    bs.push(d);
+                    bs.len() - 1
+                });
+                v.push(j);
+            }
+        }
+        succ.push(v);
+        i += 1;
+    }
+    let cyc = cycle_flags(&succ);
+    bs.iter().zip(cyc).filter(|(_, c)| *c).map(|(&b, _)| b).collect()
 }
 
 /// `cyc[i]`: block `i` reaches itself over one or more `succ` edges.
