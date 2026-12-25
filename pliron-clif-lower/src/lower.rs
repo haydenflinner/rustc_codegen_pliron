@@ -1652,7 +1652,9 @@ fn compile_job(
     // covers). The key is taken here, after the last change to
     // `clctx.func` before the compile.
     let tcc = std::time::Instant::now();
-    let cc_key = pliron_clif_opt::codecache::on().then(|| {
+    let cc_key = (pliron_clif_opt::codecache::on()
+        && pliron_clif_opt::codecache::worth(&clctx.func))
+    .then(|| {
         let mut extra: Vec<u8> = Vec::with_capacity(64);
         extra.extend_from_slice(env!("PLIRON_LOWER_BUILD_ID").as_bytes());
         extra.extend_from_slice(&(vec_move_bits as u32).to_le_bytes());

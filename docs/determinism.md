@@ -46,6 +46,13 @@ must not depend on that order.
 - Under `PLIRON_XFACTS_ALL` the barrier is rustc's thin-local LTO step,
   which runs after every module's `optimize`. Every CGU then adopts from
   all of them, which is the same set however the workers ran.
+- Under `-Cincremental` a crate takes no part in the merge
+  (`CrateCfg::new`, unconditional since 2026-12-25). rustc reuses a CGU's
+  object when that CGU's own dep-graph inputs are unchanged, and adopted
+  facts are not among them: a reused object could keep a fact about a
+  callee that has changed since. Before, an incremental stage B also
+  adopted whatever had been published when it ran (no wait), and with a
+  reused CGU below it the pool deadlocked (stanza `incrxfacts`).
 
 Checked by `harness/detcheck.py` (`inflight1`, `serial`), and by the
 `inflight` cap sweep below.
@@ -111,6 +118,15 @@ for the span-pool compactor.
 - When hashing a map into a cache key, hash entries separately and sort
   (`stepcache::seq_hash`). `cranelift`'s `params` map serializes in
   per-process-random order, so `stepcache` walks it instead.
+- A cache key built from a derived `Serialize` inherits every `HashMap`
+  inside the value. `MemFlagsSet`'s and `AliasRegionSet`'s reverse indexes
+  (vendored `ir/memflags.rs`) did that: their `Hash` ignored the map but the
+  stencil's postcard bytes did not, so every function with two or more
+  distinct memory flags got a new step-cache key in every process (about
+  125 of ripgrep's 2,767 functions missed on every identical rebuild).
+  Since 2026-12-25 both serialize as their ordered entity map alone and
+  rebuild the index on read (test `pliron-clif-opt/tests/
+  memflags_canonical.rs`; `docs/history/2026-12-25-rebuild-front.md`).
 
 Suggested guard: `clippy.toml` `disallowed-types` for
 `std::collections::HashMap`/`HashSet` (use `rustc_hash::Fx*`; membership-only
@@ -200,6 +216,16 @@ phase). Four instances appeared in the 24 h ending 2026-12-20:
   then its function list) until it is found. Since then, 2026-12-23: eight
   polars_core compiles of one expected output (inliner work) gave one
   object hash.
+- **ripgrep crate, one object hash in about twenty (2026-12-25).** macOS,
+  `--emit=obj`, `PLIRON_CODECACHE=1 PLIRON_TRACE_FILE=..` on a warm cache,
+  before the `MemFlagsSet` and recorded-`TRACE_FILE` fixes: hash
+  `6fcf94d140087245` once, `a7176d274234e074` in every other run, the
+  `PLIRON_CODECACHE_CHECK=1` run right after it included (which compiles
+  every function anyway and found no stored entry different). The objects
+  were not kept. A frozen cache entry cannot cause a one-off: either a
+  cache input is missing (it would repeat) or the compile itself varied.
+  Treat it as the polars item: keep the out-dirs of repeated builds
+  (`capture.py stat --out`).
 
 ## Toward a query system
 

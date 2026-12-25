@@ -88,6 +88,7 @@ pub struct Entry {
 pub const IGNORED: &[&str] = &[
     "PLIRON_CODECACHE",
     "PLIRON_CODECACHE_CHECK",
+    "PLIRON_CODECACHE_MIN",
     "PLIRON_STEPCACHE",
     "PLIRON_STEPCACHE_MB",
     "PLIRON_STEPENTRIES",
@@ -188,6 +189,28 @@ pub fn on() -> bool {
             && !bypassed()
     });
     *ON
+}
+
+/// Whether `func` is large enough to go through the tier: at least
+/// `PLIRON_CODECACHE_MIN` instructions in its layout (default 16,
+/// `DEFAULT_VALUES`). A lookup and a store
+/// are a file each; for a small function they cost more than its compile.
+/// Which functions take part changes no output.
+pub fn worth(func: &cranelift_codegen::ir::Function) -> bool {
+    static MIN: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        crate::config::env_get("PLIRON_CODECACHE_MIN")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    });
+    let min = *MIN;
+    let mut n = 0usize;
+    for b in func.layout.blocks() {
+        n += func.layout.block_insts(b).count();
+        if n >= min {
+            return true;
+        }
+    }
+    n >= min
 }
 
 /// Correctness oracle: compile on a hit too and compare.

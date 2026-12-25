@@ -2708,6 +2708,14 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // between jobs (docs/history/2026-12-23-decay-flip.md). `=0` the old
     // immediate purge.
     ("PLIRON_JEARENA_DECAY", "100"),
+    // 2026-12-25: the compile tier (`PLIRON_CODECACHE=1`) takes only
+    // functions of at least 16 CLIF instructions: for smaller ones a
+    // lookup and a store cost more than the compile. rg crate (macOS,
+    // instructions): cold +5.25G -> +1.64G over the tier off, warm
+    // 61.36G -> 60.77G; `=64` cold +1.03G, warm 61.17G. Objects identical;
+    // `=0` takes every function
+    // (docs/history/2026-12-25-rebuild-front.md §2a).
+    ("PLIRON_CODECACHE_MIN", "16"),
 ];
 
 // r[impl par.cfg.once]
@@ -2933,6 +2941,7 @@ fn unrecorded(k: &str) -> bool {
             | "PLIRON_CACHE_LOG"
             | "PLIRON_CODECACHE"
             | "PLIRON_CODECACHE_CHECK"
+            | "PLIRON_CODECACHE_MIN"
             | "PLIRON_MCPROF"
             | "PLIRON_MCLOGFN"
             | "PLIRON_TRACE_FILE"

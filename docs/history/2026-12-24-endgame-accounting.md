@@ -260,6 +260,11 @@ already near-linear, and the constant factors have been worked.
   - The long tail is the cost: 75 buckets reach 90% of the backend.
   - A shared, version-keyed analysis cache (`pipeline.rs::Analysis`)
     already exists. The rest is each step's own scan.
+  - 2026-12-25: 36% of the CLIF pipeline's time (rg corpus replay) is
+    step runs that change nothing. That is a different genus from the
+    caches: paid cold, on every function, and caching does not touch it.
+    Pipeline specialization (per-function step lists, prescreens) would
+    act on it (`2026-12-25-rebuild-front.md` §5).
 - **SROA's per-split constant**, part of SROA/slots' 105G.
   - Splitting on polars_core is productive: on regex-syntax 4,759 of 8,600
     round-0 split calls rewrite, and refusals are cheap.

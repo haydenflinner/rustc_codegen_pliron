@@ -1325,10 +1325,16 @@ time, memory, code size, stack frames) in ~20 min and writes
   `_STATS`, ...: `codecache::bypassed`), and under `PLIRON_OPT_BISECT`.
   `PLIRON_CODECACHE_CHECK=1` compiles on each hit anyway and panics if the
   entry differs (the oracle; stanza `codecache`). With `PLIRON_TRACE_FILE`
-  each compile writes a `codecache-hit`/`-miss` line. ripgrep's crate,
-  macOS, objects only: warm rebuild 79.1G -> 63.0G (stock 94.7G), cold
-  +5.6G (+3.5%, one more file a function: mostly file-system time)
-  (`docs/history/2026-12-25-rebuild-front.md`).
+  each compile writes a `codecache-hit`/`-miss` line. Only functions of at
+  least `PLIRON_CODECACHE_MIN` CLIF instructions take part (default 16,
+  `=0` all: below that a store and a lookup cost more than the compile).
+  ripgrep's crate, objects only: warm identical rebuild Linux insn:u 82.5G
+  -> 68.2G (0.92x stock), macOS 79.1G -> 60.8G (0.64x); after a one-line
+  edit one function of 2,767 compiles; cold +1.0% (macOS, at the default
+  floor) (`docs/history/2026-12-25-rebuild-front.md`). `-Cincremental`
+  crates take no part in the xfacts merge (unconditional: rustc reuses
+  objects whose adopted facts it does not track; the merge also hung the
+  pool on the first reuse; stanza `incrxfacts`).
 - `PLIRON_ANMEMO` (vendored Cranelift, default on, `=0` off) — a
   per-thread memo of the last CFG, dominator tree and loop analysis,
   reused when a step's function has exactly the same edge list
