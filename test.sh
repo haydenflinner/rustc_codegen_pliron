@@ -658,7 +658,10 @@ t_pmulllane() {
   local cp nsp
   for e in "X=0" "$alloff"; do
     env $e rustc $BE --edition 2021 -O --emit=obj tests/pmulllane/fold.rs -o $out/crcfold.o || return 1
-    cp=$(objdump -d --no-show-raw-insn $out/crcfold.o | awk '/^[0-9a-f]+ </{fn=$2} fn ~ /calculate_pmull/')
+    # The 16-stream body is `calculate_pmull`'s own, or `fold_streams::<16>`
+    # (`Kj10_`) when the inliner keeps it out of line (PLIRON_INLINE_SLOTFLOW
+    # prices it fairly: 2026-12-25).
+    cp=$(objdump -d --no-show-raw-insn $out/crcfold.o | awk '/^[0-9a-f]+ </{fn=$2} fn ~ /calculate_pmull|fold_streamsKj10_/')
     nsp=$(echo "$cp" | grep -cE "(ldr|str|ldur|stur|ldp|stp)[[:space:]]+q.*\[sp" || true)
     if [ "$e" = "X=0" ]; then
       echo "$cp" | grep -q pmull2 || { echo "pmulllane: calculate_pmull has no pmull2" >&2; return 1; }

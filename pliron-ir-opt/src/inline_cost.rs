@@ -1021,7 +1021,8 @@ fn cost_of_ref_cap(
     // branches it controls really do fold — std `hash_one`'s SipHash tail
     // machinery is ~2/3 of the raw op count and all of it dies.
     let mut mem = SlotMem::default();
-    // `PLIRON_INLINE_SLOTFLOW=1` (opt-in): `mem` follows the edges. A block
+    // `PLIRON_INLINE_SLOTFLOW` (`DEFAULT_ON` since 2026-12-25, `=0` off,
+    // `=2` the meet of visited edges only): `mem` follows the edges. A block
     // starts from the meet of the states its incoming edges carried (a
     // folded edge carries nothing to meet), or from nothing while one of
     // its edges is still unvisited (a back edge). Without it `mem` is one

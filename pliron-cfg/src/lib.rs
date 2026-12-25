@@ -42,6 +42,17 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-25 (`docs/history/2026-12-25-x64-num-bigint.md` §3, §5): the
+    // inliner's specialized cost walk carries its slot memory along the
+    // edges (a join starts from the meet of its incoming states), not in
+    // layout order, where a join read whatever the arm laid out last had
+    // stored (num-bigint's `Mul::mul` scored 21 and went into every
+    // `pow`). 50 workloads, exact instructions: geomean -0.075% (x64
+    // 8-app -0.629%, aarch64 held-out +0.171%); x64 8-app .text -3.6%,
+    // num-bigint -10.6%. Test `pliron-ir-opt/tests/inline_slotflow.rs`.
+    // Off switch: `PLIRON_INLINE_SLOTFLOW=0` (`=2`: meet of the edges
+    // visited so far).
+    "PLIRON_INLINE_SLOTFLOW",
     // 2026-12-25 (`docs/history/2026-12-25-x64-num-bigint.md`): on x86-64
     // without SSSE3 (the baseline), a byte or word lane reverse is LLVM's
     // SSE2 unpack/shuffle/pack sequence instead of two calls of

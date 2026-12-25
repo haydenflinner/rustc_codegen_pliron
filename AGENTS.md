@@ -964,7 +964,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   syn -0.05%, flate2 -0.02%, the rest equal. Test
   `pliron-clif-opt/tests/x64_sse2shuf.rs`;
   `docs/history/2026-12-25-x64-num-bigint.md`.
-- `PLIRON_INLINE_SLOTFLOW=1|2` (opt-in, 2026-12-25, measured mixed) — the
+- `PLIRON_INLINE_SLOTFLOW` (default on since 2026-12-25, `=0` off, `=2` the
+  meet of visited edges only) — the
   inliner's specialized cost walk carried its slot memory (`specmem`
   store-to-load forwarding) in layout order, so a join read whatever the
   arm laid out last had stored: num-bigint's `Mul::mul for &BigUint`
@@ -976,7 +977,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   aarch64 syn -7.5%, regex-syntax -4.5%; exact instructions trade (`=1`:
   x64 syn -3.5%, hashbrown -3.1%, protobuf -0.40%, but html +0.53%,
   compression +0.45%, x64 toml +0.90%, serde +0.57%): thresholds were
-  tuned with the bug in place. Test `pliron-ir-opt/tests/inline_slotflow.rs`;
+  tuned with the bug in place. Flipped on the full surface (50 workloads,
+  exact instructions, geomean -0.075%; §5). Test
+  `pliron-ir-opt/tests/inline_slotflow.rs`;
   `docs/history/2026-12-25-x64-num-bigint.md` §3.
 - `PLIRON_EHRESUME=1` (opt-in, 2026-12-25, measured mixed; not wasm) —
   step `ehresume` after `scopedfwd`: an inlined callee's `resume`
