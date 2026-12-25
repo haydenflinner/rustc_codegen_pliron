@@ -42,6 +42,15 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-25 (`docs/history/2026-12-25-x64-num-bigint.md` §10): on an
+    // x86-64 ELF target (`src/lib.rs` checks it) a function's constants
+    // go to one `.rodata` pool per object, reached by `R_X86_64_PC32`,
+    // not an island in `.text`; MERGEFN's key reads the pool. No
+    // instruction changes. 8-app .text -36.6 KB, ctime x86-64 SIZ 1.110x
+    // -> 1.094x, checksums equal. Test
+    // `lower::tests::merge_key_reads_rodata_constants` (x86-64 host). Off
+    // switch: `PLIRON_X64_CONSTRO=0`.
+    "PLIRON_X64_CONSTRO",
     // 2026-12-25 (`docs/history/2026-12-25-x64-num-bigint.md` §3, §5): the
     // inliner's specialized cost walk carries its slot memory along the
     // edges (a join starts from the meet of its incoming states), not in

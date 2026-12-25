@@ -964,8 +964,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   syn -0.05%, flate2 -0.02%, the rest equal. Test
   `pliron-clif-opt/tests/x64_sse2shuf.rs`;
   `docs/history/2026-12-25-x64-num-bigint.md`.
-- `PLIRON_X64_CONSTRO=1` (opt-in, 2026-12-25; x86-64 ELF only, read in
-  `src/lib.rs`; vendored `MachBuffer`, cranelift-object) — a function's
+- `PLIRON_X64_CONSTRO` (default on since 2026-12-25, `=0` off; x86-64 ELF
+  only, read in `src/lib.rs`; vendored `MachBuffer`, cranelift-object) — a function's
   constants (vector masks, float literals) go to one `.rodata` pool per
   object instead of an island after the function's code: the RIP-relative
   use is an `R_X86_64_PC32` relocation, not a label, and equal constants

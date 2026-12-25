@@ -5815,7 +5815,7 @@ helper call. num-bigint .text -5.7 KB from the lowering (loopvec's
 matching unroll rule another -6.2 KB). Test
 `pliron-clif-opt/tests/x64_sse2shuf.rs` (JIT: no call, runs correctly).
 
-## Constants out of line (2026-12-25, `PLIRON_X64_CONSTRO=1`, opt-in; x86-64 ELF)
+## Constants out of line (2026-12-25, `PLIRON_X64_CONSTRO`, default on since then, `=0` off; x86-64 ELF)
 
 `machinst/buffer.rs`, `lib.rs` (`pliron_set_consts_out`, set by the
 backend for an x86-64 ELF target under the knob). `get_label_for_constant`
