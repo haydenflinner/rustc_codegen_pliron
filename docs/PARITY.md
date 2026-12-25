@@ -67,7 +67,7 @@ outright** (`0.957x`).
 | SPD runtime speed | 30 | 0.836 | 113 | native **0.791** (19 kernels; exact geomean `0.881x` ins / **`0.794x` cycles**, `0.909/0.891` without `chars_ascii`) · wasm **0.885** (16 kernels, perturb=8 `0.891`; `matmul 0.476`, `iterw 0.779`, `tokenize 0.692`) — [`history/2026-12-22-final-macos-verification.md`](history/2026-12-22-final-macos-verification.md) |
 | CMP compile time | 15 | 0.865 | 110 | 14 inputs, `ctime-v3` at the freeze (`v2 0.860`, `v1 0.796` — **small crates in 80% of LLVM's time**; `regex-wasm 0.71x`, `syn 0.79x`, `regex-syntax 0.79x`; `regex-automata` the remaining outlier, its residual diffuse across ~200 passes: [`history/2026-12-21-regex-automata-cmp-reprofile.md`](history/2026-12-21-regex-automata-cmp-reprofile.md)) |
 | MEM compile memory | 10 | 1.027 | 98 | peak RSS, 14 inputs (`v2 1.029`, `v1 0.976` — small crates under LLVM; the overhead is CGU-parallel IR in flight, [`history/2026-12-21-compile-mem-attrib.md`](history/2026-12-21-compile-mem-attrib.md); the giant-`cgu-1` dsa crates measure **`0.930x` stock** under default-on `PLIRON_CHUNK` — memory superiority where it matters most) |
-| SIZ code size | 10 | 1.068 | 95 | machine code, 14 inputs `1.071x` + wasm module `1.029`; total bytes `0.957x` LLVM. **Axis closed** — genus accounting: 53% deliberate speed purchases, 17.5% RA quality, ~3.5% remaining waste; floor ~95 at current speed choices: [`history/2026-12-22-siz-closing.md`](history/2026-12-22-siz-closing.md), methodology in [`size-speed.md`](size-speed.md) |
+| SIZ code size | 10 | 1.068 | 95 | machine code, 14 inputs `1.071x` + wasm module `1.029`; total bytes `0.957x` LLVM. **Axis closed** — genus accounting: 53% deliberate speed purchases, 17.5% RA quality, ~3.5% remaining waste; floor ~95 at current speed choices: [`history/2026-12-22-siz-closing.md`](history/2026-12-22-siz-closing.md); 2026-12-25 `PLIRON_INLINE_SMALLSLOT=16` is a further deliberate purchase, single-run ctime SIZ 1.063x -> 1.095x ([`history/2026-12-25-image-nfold.md`](history/2026-12-25-image-nfold.md)), methodology in [`size-speed.md`](size-speed.md) |
 | STK stack frames | 15 | 0.961 | 103 | `regex-syntax`, 345 shared fns — beats LLVM |
 | COR correctness | 20 | 1.000 | 100 | at freeze `e2459412`: macOS `gate --full` **168/168** (twice), x64 **168/168**; corpora `0` bad on both platforms incl. the full x64 `clcg` corpus **18,291 fns** at `b9839d61`; `34/34` tier-1+2 crates `0` pliron-only failures |
 
@@ -792,7 +792,7 @@ column; instructions take the minimum over rounds.
 | rayon (1 worker) | 1.102x | 1.043x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
 | ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x |
-| image (png) | 1.106x (1.033x\*) | 1.182x (1.071x\*) | **1.045x** (**1.026x**\*) |
+| image (png) | 1.106x (1.033x\*, 1.000x\*\*) | 1.182x (1.071x\*) | **1.045x** (**1.026x**\*, **0.992x**\*\*) |
 | arrow (polars slot) | 1.355x | 1.010x | 1.311x |
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
@@ -819,6 +819,15 @@ exact 1.0453x -> 1.0259x, macOS instructions 1.107x -> 1.033x, cycles
 (accepted), the other popular crates flat. Left in image (+6.26M):
 fdeflate `write_bits`/`write_data` +4.9M, png `filter_internal` +
 `filter` +4.4M, crc32 pmull +1.0M; Paeth -5.2M ours.
+
+\*\* 2026-12-25, later: `PLIRON_INLINE_SMALLSLOT=16` (default; small
+`Result`/`Option` temporaries free in the inliner's lean walks): image
+exact **0.9918x**, the first popular crate under LLVM (fdeflate
+`write_bits` inlines, `ImageBuffer::new` goes into the samplers); macOS
+instructions 1.000x. Held-out html -0.80%, json -0.87%, blind-sig
+-0.42%, protobuf +0.27% (accepted); ripgrep Linux exact -1.9%, tokio
+-0.3%, arrow -0.2% (macOS). A size purchase: ctime SIZ 1.063x -> 1.095x
+(single run).
 
 The table at `81ff714a` (2026-12-23, the interleave flip):
 

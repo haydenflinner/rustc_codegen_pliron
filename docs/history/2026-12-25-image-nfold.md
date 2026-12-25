@@ -160,3 +160,33 @@ Both forms buy speed with code size on an axis PARITY records as closed
 (SIZ 1.068x, score 95), so both stay opt-in pending that call. CMP was
 not measured cleanly (single runs on a loaded machine, one of them
 during a dylib rebuild).
+
+### Flip (`=16` default, coordinator decision)
+
+Precondition: ripgrep's macOS +0.65% against Linux's -1.9% exact.
+Placement check by hand (`bench/popular/run.py ripgrep`, 5 rounds, each
+side at `PLIRON_PLACE_PHASE` 0, 36, 24, 12), macOS instructions per
+iteration:
+
+| phase | default | `=16` |
+|---:|---:|---:|
+| 0 | 599.24M | 602.60M |
+| 36 | 605.02M | 604.75M |
+| 24 | 605.10M | 604.85M |
+| 12 | 605.05M | 604.78M |
+
+The default's phase-0 build is the outlier (5.8M under its own other
+three phases); paired by phase `=16` is -0.27M (-0.045%) at every other
+phase. Placement, not code: flipped. A samply profile of the two phase-0
+binaries also has `search_imp` at 1,469 against 1,754 cycle samples.
+SIZ: 1.063x -> 1.095x on the single-run ctime, accepted by the
+coordinator as the price of image below LLVM and the four held-out
+gains; protobuf +0.27% accepted with it.
+
+Gate fallout of the flip: `PLIRON_INLINE_SMALLSLOT` also lowers plain
+lean counts (ops that only address skipped slot accesses are dead), so
+the opt-in `PLIRON_INLINE_V8CAP` calibration (4.4 B per lean op, from
+rapier2d) now reads low: the `inlinev8cap` stanza's `mix` is 15 lean ops,
+was 30 (cap resized 30 -> 20). Recalibrate before using V8CAP. The
+`inline_specref_lean` test registers its callee's own slot at 32 bytes so
+the two-pass baseline it tests still counts the slot traffic.

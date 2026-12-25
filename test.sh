@@ -1178,7 +1178,9 @@ t_inlinev8cap() {
   local f n_pick n_drive
   for f in off on; do
     rm -f $out/inlinev8cap_$f.rem.*
-    if [ $f = on ]; then cap=30; else cap=0; fi
+    # cap 20: `pick` 6 lean ops, `mix` 15 (30 before PLIRON_INLINE_SMALLSLOT
+    # stopped counting the address ops of `mix`'s skipped slot accesses).
+    if [ $f = on ]; then cap=20; else cap=0; fi
     PLIRON_INLINE_V8CAP=$cap PLIRON_REMARKS=$out/inlinev8cap_$f.rem \
       rustc $BE --crate-type=lib --edition 2021 -O -C codegen-units=1 --target wasm32-unknown-unknown \
         --emit obj -o $out/inlinev8cap_$f.o tests/inlinev8cap/lib.rs || return 1

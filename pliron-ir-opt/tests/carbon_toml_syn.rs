@@ -3363,7 +3363,9 @@ fn inline_specref_lean_scores_a_leaf_by_its_lean_size_where_the_site_passes_cons
     use pliron_ir_opt::state::CallInfo;
     use pliron_llvm::ops::CallIntrinsicOp;
 
-    // 600 stores to the callee's own slot: raw ops the CLIF pipeline
+    // 600 stores to the callee's own slot (32 bytes: over
+    // `PLIRON_INLINE_SMALLSLOT`, so the two-pass score still counts them,
+    // the baseline this test needs): raw ops the CLIF pipeline
     // removes, and nothing in the lean count (with them the callee is over
     // the threshold of 320, and under the caller's growth budget). Behind
     // them 100 adds of real work: more than a wrapper
@@ -3389,7 +3391,7 @@ fn inline_specref_lean_scores_a_leaf_by_its_lean_size_where_the_site_passes_cons
         format!(
             r#"  llvm.func @{name}: {scan_ty} [] {{
   ^entry(set: llvm.ptr (0), x: builtin.integer i64):
-{consts}    tmp = llvm.alloca [builtin.integer i64 x one] : llvm.ptr (0);
+{consts}    tmp = llvm.alloca [llvm.array [32 x builtin.integer i8] x one] : llvm.ptr (0);
 {traffic}    lo = llvm.load set : builtin.integer i64;
 {work}    hit = llvm.icmp a99 <EQ> lo : builtin.integer i1;
     llvm.cond_br if hit ^yes() else ^no()
@@ -3510,7 +3512,10 @@ builtin.module @m {{
                         .to_u128();
                     st.consts.insert(op.deref(ctx).get_result(ctx, 0), ConstVal::Bits(bits));
                 } else if Operation::is_op::<AllocaOp>(op, ctx) {
-                    st.allocas.insert(op.deref(ctx).get_result(ctx, 0), (16, 8));
+                    // The callee's own `tmp` (in its entry, which has
+                    // arguments) is 32 bytes, the callers' `set` 16.
+                    let big = op.deref(ctx).get_parent_block().is_some_and(|b| b.deref(ctx).get_num_arguments() == 2);
+                    st.allocas.insert(op.deref(ctx).get_result(ctx, 0), (if big { 32 } else { 16 }, 8));
                 } else if Operation::is_op::<CallIntrinsicOp>(op, ctx) {
                     st.intrinsics.insert(op, "llvm.memcpy".to_string());
                 }

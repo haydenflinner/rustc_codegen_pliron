@@ -4559,6 +4559,9 @@ pub fn run(
                                 lean_memo.insert(cs.clone(), v);
                                 v.n
                             };
+                            if pliron_cfg::tracing_on() {
+                                tracing::debug!(target: "pliron::inline", "v8cap {sym} <- {cs}: caller lean={cl} calls={ccalls} callee lean={ce}");
+                            }
                             // A call-dense caller is a dispatcher, not a leaf:
                             // keeping it small only moves its callees into
                             // each of its callers (dragon's `mul_pow10`).

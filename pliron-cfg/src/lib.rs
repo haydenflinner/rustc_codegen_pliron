@@ -2730,6 +2730,16 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // `=0` takes every function
     // (docs/history/2026-12-25-rebuild-front.md §2a).
     ("PLIRON_CODECACHE_MIN", "16"),
+    // 2026-12-25 (`docs/history/2026-12-25-image-nfold.md`): the inliner's
+    // lean walks count no load or store of a non-escaping slot of at most
+    // 16 bytes (an `io::Result<usize>`, an `Option<ptr>`: CLIF promotes
+    // them), nor the geps that only address them. image exact 1.0259x ->
+    // 0.9918x, held-out html -0.80%, json -0.87%, blind-sig -0.42%,
+    // protobuf +0.27%, ripgrep Linux exact -1.9% (macOS +0.65% is
+    // placement: -0.045% at phases 36/24/12). A size purchase: ctime SIZ
+    // 1.063x -> 1.095x. `=0` off; `PLIRON_INLINE_SMALLSLOT_LEAF=1` the
+    // narrower form (SIZ 1.078x).
+    ("PLIRON_INLINE_SMALLSLOT", "16"),
 ];
 
 // r[impl par.cfg.once]
