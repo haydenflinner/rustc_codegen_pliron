@@ -2915,16 +2915,27 @@ fn record_hot(e: &mut Hot) {
     });
 }
 
-/// Cache-machinery knobs: inputs to the cache itself, never recorded.
+/// Cache-machinery knobs (inputs to the cache itself) and reporting knobs
+/// that only write a trace: never recorded. `PLIRON_TRACE_FILE` was
+/// recorded until 2026-12-25, so two builds with different trace paths (or
+/// one with a trace and one without) never shared a pipe entry, and a
+/// traced rebuild measured a cold pipeline
+/// (`docs/history/2026-12-25-rg-smallfn-attrib.md`). Its readers only
+/// write the trace and decide whether to read the step clock.
 fn unrecorded(k: &str) -> bool {
     matches!(
         k,
         "PLIRON_STEPCACHE"
             | "PLIRON_STEPCACHE_MB"
             | "PLIRON_CACHE_KEYDBG"
+            | "PLIRON_CACHE_DBGFN"
             | "PLIRON_CACHE_DIR"
             | "PLIRON_CACHE_LOG"
+            | "PLIRON_CODECACHE"
+            | "PLIRON_CODECACHE_CHECK"
             | "PLIRON_MCPROF"
+            | "PLIRON_MCLOGFN"
+            | "PLIRON_TRACE_FILE"
     )
 }
 

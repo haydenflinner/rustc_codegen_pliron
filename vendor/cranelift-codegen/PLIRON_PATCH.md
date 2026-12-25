@@ -5668,3 +5668,20 @@ operand order, priorities 96-99: what loopvec emits for
 absolute difference. png's fpnge Paeth filter: 25 -> 15 instructions per
 16 bytes, as LLVM's. `a64_uabd_on` reads `PLIRON_A64_UABD != "0"`
 (lowering, not a step: not in `stepcache::VENDOR_KNOBS`). Stanza `uabd`.
+
+## Canonical serialization of `MemFlagsSet` and `AliasRegionSet` (2026-12-25, unconditional)
+
+`ir/memflags.rs`: both sets serialize as their ordered entity map alone
+(`mem_flags`, `alias_regions`); `dedupe_map`, the reverse index, is rebuilt
+on read (later entries replace earlier ones, as `insert` and `push` leave
+it). It is a `std` `HashMap` (`RandomState`), and the derived `Serialize`
+wrote it in iteration order, a different order in every process and for
+every map. `Hash` and `PartialEq` already ignored it, but pliron-clif-opt's
+step cache keys a function on its serialized stencil: a function with more
+than one distinct `MemFlagsData` got a new pipe key on every compile and
+missed the cache on every identical rebuild (ripgrep: about 125 of 2,767
+functions a build, its largest generic copies, `-16.6G` instructions on a
+warm rebuild with the fix). Not a knob: the serialized form is a cache
+input, not a transform. Test `pliron-clif-opt/tests/memflags_canonical.rs`
+(fails without the change). Upstream has the same order dependence in its
+`incremental-cache` keys' serialized blobs.

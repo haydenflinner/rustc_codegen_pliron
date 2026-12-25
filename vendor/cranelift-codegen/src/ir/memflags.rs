@@ -444,8 +444,10 @@ impl fmt::Display for MemFlagsData {
 pub struct MemFlagsSetOverflow;
 
 /// A deduplicated set of mem flags.
+///
+/// PLIRON: serialized as the ordered `mem_flags` map alone; `dedupe_map`,
+/// its reverse index, is rebuilt on read (see `canonical_serde` below).
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "enable-serde", derive(Serialize, Deserialize))]
 pub struct MemFlagsSet {
     mem_flags: PrimaryMap<MemFlags, MemFlagsData>,
     dedupe_map: HashMap<MemFlagsData, MemFlags>,
@@ -529,8 +531,10 @@ impl Index<MemFlags> for MemFlagsSet {
 ///
 /// Deduplication is based on `user_id`; the description string is not
 /// considered.
+///
+/// PLIRON: serialized as the ordered `alias_regions` map alone (see
+/// `canonical_serde` below).
 #[derive(Clone, PartialEq)]
-#[cfg_attr(feature = "enable-serde", derive(Serialize, Deserialize))]
 pub struct AliasRegionSet {
     alias_regions: PrimaryMap<AliasRegion, AliasRegionData>,
     dedupe_map: HashMap<u32, AliasRegion>,
@@ -670,5 +674,56 @@ mod tests {
         assert!(!set.is_valid(custom_key));
         let trusted = set.insert(MemFlagsData::trusted()).unwrap();
         assert_eq!(set[trusted], MemFlagsData::trusted());
+    }
+}
+
+/// PLIRON: canonical serialization of the two deduplicated sets. Their
+/// `dedupe_map` is a `std` `HashMap` (`RandomState`), and the derived
+/// `Serialize` wrote it in iteration order, which differs from one process
+/// to the next. `Hash` and `PartialEq` already ignored it, but the step
+/// cache keys a function on its serialized stencil, so a function with more
+/// than one distinct `MemFlagsData` got a new key on every compile and
+/// missed the cache on every identical rebuild (ripgrep: about 125 large
+/// generic copies a build, `docs/history/2026-12-25-rebuild-front.md`).
+/// The map is a reverse index of the ordered entity map, so it is left out
+/// and rebuilt on read, entry by entry in order with later entries
+/// replacing earlier ones, as `push` and `insert` leave it.
+#[cfg(feature = "enable-serde")]
+mod canonical_serde {
+    use super::*;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    impl Serialize for MemFlagsSet {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            self.mem_flags.serialize(s)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for MemFlagsSet {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            let mem_flags = PrimaryMap::<MemFlags, MemFlagsData>::deserialize(d)?;
+            let mut dedupe_map = HashMap::new();
+            for (k, data) in mem_flags.iter() {
+                dedupe_map.insert(*data, k);
+            }
+            Ok(Self { mem_flags, dedupe_map })
+        }
+    }
+
+    impl Serialize for AliasRegionSet {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            self.alias_regions.serialize(s)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for AliasRegionSet {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            let alias_regions = PrimaryMap::<AliasRegion, AliasRegionData>::deserialize(d)?;
+            let mut dedupe_map = HashMap::new();
+            for (k, data) in alias_regions.iter() {
+                dedupe_map.insert(data.user_id, k);
+            }
+            Ok(Self { alias_regions, dedupe_map })
+        }
     }
 }
