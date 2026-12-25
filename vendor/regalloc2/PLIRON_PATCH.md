@@ -1165,7 +1165,7 @@ the same in the same order. `ins`/`outs` were 4 KiB per block each, every
 function: ripgrep's `rg` crate 2.0G fewer instructions (-0.9%) and fewer
 page faults (`docs/history/2026-12-23-table-reuse.md`).
 
-## `PLIRON_RA2_REGION_WALK`, `PLIRON_RA2_POTTS_OIDX` (2026-12-24; compile time only, output-identical)
+## `PLIRON_RA2_REGION_WALK`, `PLIRON_RA2_POTTS_OIDX` (2026-12-24, default on, `=0` off each; compile time only, output-identical)
 
 - `REGION_WALK` (`ion/regionsplit.rs`, `try_region_split`): the
   candidate scan tested each block piece of the bundle against each

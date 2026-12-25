@@ -2696,6 +2696,16 @@ time, memory, code size, stack frames) in ~20 min and writes
   fallback maps the caller's frozen params to entry args once per
   `frozen_args` call, not once per clone load. polars_core insn:u -0.70%
   and -0.08%. `docs/history/2026-12-24-inline-movekind.md`.
+- `PLIRON_RA2_REGION_WALK`, `PLIRON_RA2_POTTS_OIDX` (vendored regalloc2,
+  default on since 2026-12-24, `=0` off each; compile time only, objects
+  identical). `REGION_WALK`: region split's candidate scan walks one
+  range iterator per preg along the bundle's pieces (block order; it
+  seeks again after 8 steps) instead of a `BTreeMap::range` seek per
+  piece. `POTTS_OIDX`: `potts_build` reads each vreg's start in
+  `blockparam_outs` from a one-sweep index. polars_core insn:u -0.29%,
+  syn -0.36%. The regalloc attribution behind it (core ion about 30-33G
+  against LLVM's 54.9G; the excess is region split, Potts and postopt):
+  `docs/history/2026-12-24-regalloc-attrib.md`.
 - `PLIRON_INLINE_WARMCALLW` (default `3` since 2026-11-22, `=0` off) — the inliner's
   per-call charge (`call_w`, 20 per nested call) is waived for a callee's
   cold calls (panic and unwind paths) when the callee has no warm call
