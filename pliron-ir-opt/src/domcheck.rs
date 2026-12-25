@@ -56,6 +56,18 @@ fn mid_invoke(ctx: &Context, st: &State, f: Ptr<Operation>) -> Option<String> {
 
 pub(crate) fn succs(ctx: &Context, st: &State, b: Ptr<BasicBlock>) -> Vec<Ptr<BasicBlock>> {
     let mut v = Vec::new();
+    succs_into(ctx, st, b, &mut v);
+    v
+}
+
+/// `succs`, appended to `v` (same order): callers that visit many blocks
+/// reuse one buffer instead of allocating a list per block.
+pub(crate) fn succs_into(
+    ctx: &Context,
+    st: &State,
+    b: Ptr<BasicBlock>,
+    v: &mut Vec<Ptr<BasicBlock>>,
+) {
     // An invoke is a non-terminator CallOp (`call; br then`) whose landing
     // pad lives in `st.invokes`, so every op is looked up; successor lists
     // live only on the terminator. Checking just the terminator left every
@@ -75,7 +87,6 @@ pub(crate) fn succs(ctx: &Context, st: &State, b: Ptr<BasicBlock>) -> Vec<Ptr<Ba
     if let Some(t) = bb.get_tail() {
         v.extend(t.deref(ctx).successors(ctx));
     }
-    v
 }
 
 fn check(ctx: &Context, st: &State, f: Ptr<Operation>) -> Option<String> {
@@ -149,11 +160,15 @@ impl Dom {
         let mut ord: FxHashMap<Ptr<BasicBlock>, usize> =
             bs.iter().enumerate().map(|(i, &b)| (b, i)).collect();
         let mut seen: Vec<bool> = vec![false; bs.len()];
-        let mut smap: Vec<Vec<Ptr<BasicBlock>>> = vec![Vec::new(); bs.len()];
+        // Successor lists in one flat buffer: block ordinal `o`'s list is
+        // `sflat[srange[o].0..srange[o].1]` (filled when the DFS first
+        // sees `o`, so the lists of distinct blocks never interleave).
+        let mut sflat: Vec<Ptr<BasicBlock>> = Vec::with_capacity(2 * bs.len());
+        let mut srange: Vec<(u32, u32)> = vec![(0, 0); bs.len()];
         let get_ord = |ord: &mut FxHashMap<Ptr<BasicBlock>, usize>,
                            bs: &mut Vec<Ptr<BasicBlock>>,
                            seen: &mut Vec<bool>,
-                           smap: &mut Vec<Vec<Ptr<BasicBlock>>>,
+                           srange: &mut Vec<(u32, u32)>,
                            b: Ptr<BasicBlock>| {
             match ord.get(&b) {
                 Some(&o) => o,
@@ -162,28 +177,34 @@ impl Dom {
                     bs.push(b);
                     ord.insert(b, o);
                     seen.push(false);
-                    smap.push(Vec::new());
+                    srange.push((0, 0));
                     o
                 }
             }
+        };
+        let fill = |sflat: &mut Vec<Ptr<BasicBlock>>, b: Ptr<BasicBlock>| {
+            let s0 = sflat.len() as u32;
+            succs_into(ctx, st, b, sflat);
+            (s0, sflat.len() as u32)
         };
         // Reverse post-order over reachable blocks. Successor lists are
         // memoized: the DFS needs each block's once, and the `preds`
         // build below needs them all again — `succs` walks the block's
         // linked-list ops, so a second call doubles the pass's scan cost.
         let mut post: Vec<usize> = Vec::new();
-        let eord = get_ord(&mut ord, &mut bs, &mut seen, &mut smap, entry);
-        smap[eord] = succs(ctx, st, entry);
+        let eord = get_ord(&mut ord, &mut bs, &mut seen, &mut srange, entry);
+        srange[eord] = fill(&mut sflat, entry);
         seen[eord] = true;
         let mut stack = vec![(eord, 0usize)];
         while let Some(&(bo, i)) = stack.last() {
-            match smap[bo].get(i).copied() {
+            let (s0, s1) = srange[bo];
+            match (s0 as usize + i < s1 as usize).then(|| sflat[s0 as usize + i]) {
                 Some(n) => {
                     stack.last_mut().unwrap().1 += 1;
-                    let no = get_ord(&mut ord, &mut bs, &mut seen, &mut smap, n);
+                    let no = get_ord(&mut ord, &mut bs, &mut seen, &mut srange, n);
                     if !seen[no] {
                         seen[no] = true;
-                        smap[no] = succs(ctx, st, n);
+                        srange[no] = fill(&mut sflat, n);
                         stack.push((no, 0));
                     }
                 }
@@ -203,8 +224,9 @@ impl Dom {
         let n = post.len();
         let mut tgt: Vec<usize> = Vec::new();
         let mut pstart = vec![0usize; n + 1];
+        let smap = |o: usize| &sflat[srange[o].0 as usize..srange[o].1 as usize];
         for &o in &post {
-            for &s in &smap[o] {
+            for &s in smap(o) {
                 let t = rpo_of[ord[&s]];
                 tgt.push(t);
                 pstart[t + 1] += 1;
@@ -217,7 +239,7 @@ impl Dom {
         let mut pflat = vec![0usize; tgt.len()];
         let mut e = 0;
         for (i, &o) in post.iter().enumerate() {
-            for _ in 0..smap[o].len() {
+            for _ in 0..smap(o).len() {
                 let t = tgt[e];
                 e += 1;
                 pflat[fill[t]] = i;
@@ -313,8 +335,11 @@ impl Dom {
         let mut preds: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> = FxHashMap::default();
         let mut latches: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> = FxHashMap::default();
         let mut budget = 64 * self.order.len() + 64;
+        let mut sv: Vec<Ptr<BasicBlock>> = Vec::new();
         'edges: for &b in &self.order {
-            for s in succs(ctx, st, b) {
+            sv.clear();
+            succs_into(ctx, st, b, &mut sv);
+            for &s in &sv {
                 if budget == 0 {
                     break 'edges;
                 }
