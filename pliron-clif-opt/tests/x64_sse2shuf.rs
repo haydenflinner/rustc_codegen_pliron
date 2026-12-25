@@ -1,4 +1,4 @@
-//! x86-64 `PLIRON_X64_SSE2SHUF=1` on the baseline target (no SSSE3): a byte
+//! x86-64 `PLIRON_X64_SSE2SHUF` (default on) on the baseline target (no SSSE3): a byte
 //! reverse `shuffle` (loopvec's `slice::reverse`) lowers as LLVM's SSE2
 //! unpack / `pshufd; pshuflw; pshufhw` / `packuswb` form instead of two
 //! calls of the software `pshufb` helper (a 16-bit lane reverse is its

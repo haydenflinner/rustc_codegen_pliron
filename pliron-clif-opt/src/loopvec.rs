@@ -1610,7 +1610,7 @@ pub struct WideCaps {
     pub avx512bw: bool,
     /// x86-64 without SSSE3 (the baseline target): no `pshufb`, so a byte
     /// or word lane reverse is an SSE2 unpack/shuffle/pack sequence (with
-    /// `PLIRON_X64_SSE2SHUF=1`) or calls of a software helper.
+    /// `PLIRON_X64_SSE2SHUF`, on by default) or calls of a software helper.
     pub sse2_only: bool,
 }
 
@@ -3054,7 +3054,7 @@ fn plan(
             unroll = eu;
         }
     }
-    // `PLIRON_X64_SSE2SHUF=1` (opt-in): on x86-64 without SSSE3 the lane
+    // `PLIRON_X64_SSE2SHUF` (`DEFAULT_ON`, `=0` off): on x86-64 without SSSE3 the lane
     // reverse of a byte or word stream is nine (bytes) or three (words)
     // shuffles a vector, all on one port, so unrolling it buys code and no
     // speed: one vector a trip, as LLVM (num-bigint's `to_be_bytes` and

@@ -5785,3 +5785,18 @@ egraph rule (`x + (-y << z) = x - (y << z)`, the mirror of upstream's) the
 cheaper `isub` changed if-conversion: rayon's `partition_in_blocks` made
 its block-end pointer steps branchless (+0.09%). Test
 `pliron-clif-opt/tests/aarch64_negshl.rs`.
+
+## Shuffles without SSSE3 (2026-12-25, `PLIRON_X64_SSE2SHUF`, default on since then, `=0` off)
+
+`isa/x64/lower.isle` (rules ahead of the generic `shuffle` lowering),
+`lower/isle.rs` (`pliron_sse2shuf`, `pliron_rev_lhs/rhs/any`,
+`pliron_rev_mask`): on x86-64 without SSSE3 (the baseline target) every
+byte `shuffle` was two calls of the software `pshufb` helper
+(`__cranelift_x86_pshufb`, 894 B) and a `por`, and each call clobbers
+every vector register. A byte reverse of one source is now LLVM's SSE2
+form (`punpcklbw`/`punpckhbw` with zero, `pshufd 0x4e; pshuflw 0x1b;
+pshufhw 0x1b` per half, `packuswb`), a 16-bit lane reverse the three word
+shuffles, and any other shuffle of one source (or one value twice) one
+helper call. num-bigint .text -5.7 KB from the lowering (loopvec's
+matching unroll rule another -6.2 KB). Test
+`pliron-clif-opt/tests/x64_sse2shuf.rs` (JIT: no call, runs correctly).

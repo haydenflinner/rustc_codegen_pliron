@@ -31,7 +31,7 @@ pub struct PassConfig {
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
 /// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`,
-/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD`, `PLIRON_A64_PMULL_LANE`, `PLIRON_A64_UABDL`, `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT`, `PLIRON_A64_FLAGDUP` and `PLIRON_A64_NEGSHL` (aarch64), and the vendored
+/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD`, `PLIRON_A64_PMULL_LANE`, `PLIRON_A64_UABDL`, `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT`, `PLIRON_A64_FLAGDUP` and `PLIRON_A64_NEGSHL` (aarch64), `PLIRON_X64_SSE2SHUF` (x86-64 without SSSE3), and the vendored
 /// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`,
 /// `PLIRON_WTREE_EFFECT`, `PLIRON_WDCE`, `PLIRON_WIVREBASE`
 /// (and `PLIRON_WBRIF`, whose unset value is the `lean` mode), and
@@ -42,6 +42,16 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-25 (`docs/history/2026-12-25-x64-num-bigint.md`): on x86-64
+    // without SSSE3 (the baseline), a byte or word lane reverse is LLVM's
+    // SSE2 unpack/shuffle/pack sequence instead of two calls of
+    // Cranelift's software `pshufb`, and loopvec does not unroll such a
+    // loop (read here by loopvec; the vendored x64 lowering reads it
+    // itself). num-bigint .text 220,563 -> 208,636 B; 8-app exact
+    // instructions syn -0.05%, flate2 -0.02%, the rest equal. Test
+    // `pliron-clif-opt/tests/x64_sse2shuf.rs`. Off switch:
+    // `PLIRON_X64_SSE2SHUF=0`.
+    "PLIRON_X64_SSE2SHUF",
     // 2026-12-22 (`docs/history/2026-12-22-a64-crypto.md`): the aarch64
     // crypto intrinsics (AES, SHA-1, SHA-256, SHA-512, PMULL) as `a64_*`
     // CLIF ops, one instruction each, and stdarch's `sha2`/`sha3` wrappers

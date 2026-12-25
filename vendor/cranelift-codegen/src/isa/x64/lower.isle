@@ -5567,7 +5567,7 @@
 (rule 1 (lower (vconst ty (u128_from_constant -1))) (vector_all_ones))
 
 ;; Rules for `shuffle` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; PLIRON (`PLIRON_X64_SSE2SHUF=1`, opt-in): shuffles on a target without
+;; PLIRON (`PLIRON_X64_SSE2SHUF`, default on, `=0` off): shuffles on a target without
 ;; SSSE3 (the x86-64 baseline). A byte reverse (`slice::reverse` once
 ;; loopvec takes it) is LLVM's SSE2 form: both halves zero-extended to
 ;; words, each half's words reversed with `pshufd; pshuflw; pshufhw`, and
@@ -5779,7 +5779,7 @@
       (if-let true (has_avx512vbmi))
       (x64_vpermi2b (x64_xmm_load_const $I8X16 (perm_from_mask mask)) a b))
 
-;; PLIRON (`PLIRON_X64_SSE2SHUF=1`): without SSSE3, a shuffle of one source
+;; PLIRON (`PLIRON_X64_SSE2SHUF`): without SSSE3, a shuffle of one source
 ;; is one software `pshufb`, not two and a `por`.
 (rule -2 (lower (shuffle _ a a (vec_mask_from_immediate mask)))
          (if-let true (pliron_sse2shuf))

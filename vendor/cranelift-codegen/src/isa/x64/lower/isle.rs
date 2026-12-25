@@ -2549,12 +2549,12 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             .use_constant(VCodeConstantData::Generated(mask))
     }
 
-    /// PLIRON (`PLIRON_X64_SSE2SHUF=1`, opt-in): shuffles without SSSE3 (byte
-    /// reverse as SSE2 unpack/shuffle/pack, one software `pshufb` for a
-    /// one-source shuffle).
+    /// PLIRON (`PLIRON_X64_SSE2SHUF`, default on since 2026-12-25, `=0` off):
+    /// shuffles without SSSE3 (byte reverse as SSE2 unpack/shuffle/pack, one
+    /// software `pshufb` for a one-source shuffle).
     fn pliron_sse2shuf(&mut self) -> bool {
         static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            matches!(std::env::var("PLIRON_X64_SSE2SHUF").as_deref(), Ok("1"))
+            !matches!(std::env::var("PLIRON_X64_SSE2SHUF").as_deref(), Ok("0"))
         });
         *ON
     }
