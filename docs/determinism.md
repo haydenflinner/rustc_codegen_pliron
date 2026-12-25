@@ -216,16 +216,25 @@ phase). Four instances appeared in the 24 h ending 2026-12-20:
   then its function list) until it is found. Since then, 2026-12-23: eight
   polars_core compiles of one expected output (inliner work) gave one
   object hash.
-- **ripgrep crate, one object hash in about twenty (2026-12-25).** macOS,
-  `--emit=obj`, `PLIRON_CODECACHE=1 PLIRON_TRACE_FILE=..` on a warm cache,
-  before the `MemFlagsSet` and recorded-`TRACE_FILE` fixes: hash
-  `6fcf94d140087245` once, `a7176d274234e074` in every other run, the
-  `PLIRON_CODECACHE_CHECK=1` run right after it included (which compiles
-  every function anyway and found no stored entry different). The objects
-  were not kept. A frozen cache entry cannot cause a one-off: either a
-  cache input is missing (it would repeat) or the compile itself varied.
-  Treat it as the polars item: keep the out-dirs of repeated builds
-  (`capture.py stat --out`).
+- **ripgrep crate, one object hash in about twenty (2026-12-25): found
+  and fixed the same day.** macOS, `--emit=obj`, `PLIRON_CODECACHE=1` on a
+  warm cache: hash `6fcf94d140087245` once, `a7176d274234e074` in every
+  other run. It reproduced as cold `PLIRON_CODECACHE=1` builds: of
+  seven, six differed from the tier-off hash and from each other, while
+  warm and tier-off builds agreed. Cause: MERGEFN's key (`lower.rs` `merge_key`) printed the frame
+  layout with `{:?}`. Its slot map is a `SecondaryMap`, whose `Debug`
+  prints the backing vector; a serde round trip drops the vector's
+  trailing default entries (a function with one stack slot, at offset 0,
+  loses it), and its `PartialEq` ignores them. Two functions with the same
+  final CLIF share a compile-cache key, so inside one cold build the
+  second of a pair often replays the entry the first just stored. The
+  replayed twin then keyed differently from the fresh one and was not
+  merged; which pairs did depended on the order the pool finished them.
+  `PLIRON_CODECACHE_CHECK` could not see it: the entry *is* equal to the
+  fresh compile. Fix: the key writes the slots up to the last non-default
+  one. Stanza `codecache` leg `twins` (serial lowering, so the replay is
+  deterministic) fails without it. Rule: a consumer of `CompiledCode`
+  compares values, never their `Debug` text.
 
 ## Toward a query system
 

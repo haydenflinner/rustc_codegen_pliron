@@ -1454,7 +1454,8 @@ t_codecache() {
   # build with it, of a warm rebuild that replays every compile, and of a
   # -g pair must be byte-identical to the tier-off build's; the warm build
   # must replay (no compile); and PLIRON_CODECACHE_CHECK=1 compiles on each
-  # hit and panics if a stored entry differs from the fresh compile.
+  # hit and panics if a stored entry differs from the fresh compile. Leg
+  # twins: below.
   local f d
   for g in "" "-g"; do
     d=$out/codecache$g
@@ -1471,6 +1472,18 @@ t_codecache() {
       done
     done
   done
+  # Leg twins (tests/codecache): two instances with identical CLIF and one
+  # stack slot, which MERGEFN aliases. Serial lowering on an empty cache,
+  # so the second replays the entry the first stored within one build: the
+  # merge must survive the replay (the merge key once printed the replayed
+  # frame layout differently, and cold rg builds varied with which twin
+  # won the race).
+  d=$out/codecache-twins
+  rm -rf $d && mkdir -p $d
+  PLIRON_PAR=1 PLIRON_CACHE_DIR=$d/off-cache rustc $BE --edition 2024 -O -C codegen-units=1 --emit obj --out-dir $d/off tests/codecache/main.rs || return 1
+  PLIRON_PAR=1 PLIRON_CODECACHE=1 PLIRON_CACHE_DIR=$d/cache PLIRON_TRACE_FILE=$d/cold.trace rustc $BE --edition 2024 -O -C codegen-units=1 --emit obj --out-dir $d/cold tests/codecache/main.rs || return 1
+  grep -q " codecache-hit .*mix" $d/cold.trace || { echo "codecache-twins: no twin replayed within the cold build" >&2; return 1; }
+  cmp $d/off/main.o $d/cold/main.o || { echo "codecache-twins: a replayed twin changed the object (MERGEFN)" >&2; return 1; }
 }
 
 t_cgucache() {

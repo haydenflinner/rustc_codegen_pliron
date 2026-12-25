@@ -2945,12 +2945,25 @@ fn merge_key(
         }
         let _ = write!(s, ":{};", r.addend);
     }
-    let _ = write!(
-        s,
-        "|{:?}|{:?}|",
-        code.buffer.unwind_info(),
-        code.buffer.frame_layout()
-    );
+    let _ = write!(s, "|{:?}|", code.buffer.unwind_info());
+    // The frame layout's slot map is a `SecondaryMap`: its `Debug` prints
+    // the backing vector, whose trailing default entries a serde round trip
+    // drops (a compile replayed by `PLIRON_CODECACHE`; a function with one
+    // stack slot, at offset 0, loses it), while its equality ignores them.
+    // Written up to the last non-default slot, so a replayed compile keys as
+    // the fresh one does: with `{:?}` a hit never merged with a freshly
+    // compiled twin, and which twin hit in a cold build was a race.
+    match code.buffer.frame_layout() {
+        None => s.push_str("-|"),
+        Some(fl) => {
+            let slots: Vec<_> = fl.stackslots.values().collect();
+            let n = slots
+                .iter()
+                .rposition(|v| **v != Default::default())
+                .map_or(0, |i| i + 1);
+            let _ = write!(s, "{}:{:?}|", fl.frame_to_fp_offset, &slots[..n]);
+        }
+    }
     for cs in code.buffer.call_sites() {
         let _ = write!(s, "{}:{:?};", cs.ret_addr, cs.exception_handlers);
     }
