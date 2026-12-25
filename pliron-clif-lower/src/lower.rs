@@ -282,11 +282,21 @@ pub fn make_sig(ctx: &Context, fn_ty: TypeHandle, exts: &Exts, cc: CallConv) -> 
 // r[impl front.abi.internal]
 // r[impl clif.lower.tailcc]
 pub fn internal_fns(ctx: &Context, st: &State) -> rustc_hash::FxHashSet<String> {
+    internal_fns_with(ctx, st, None)
+}
+
+/// `internal_fns` with `address_taken(ctx, st)` already computed, when the
+/// caller has it for the same IR.
+fn internal_fns_with(
+    ctx: &Context,
+    st: &State,
+    taken: Option<rustc_hash::FxHashSet<String>>,
+) -> rustc_hash::FxHashSet<String> {
     use rustc_hash::FxHashSet;
     if !crate::pass_enabled("PLIRON_TAILCC") {
         return FxHashSet::default();
     }
-    let mut taken = address_taken(ctx, st);
+    let mut taken = taken.unwrap_or_else(|| address_taken(ctx, st));
     // A `try_call` into a tail-CC callee clobbers every register, so callees
     // reached by an invoke keep the platform ABI.
     taken.extend(
@@ -2455,7 +2465,14 @@ fn avx1_wide_op_ok(ctx: &Context, op: Ptr<Operation>, key: (TypeHandle, u64)) ->
     false
 }
 
-fn scan_avx2_wide(ctx: &Context, st: &State, isa: &Arc<dyn TargetIsa>) -> std::collections::HashSet<(TypeHandle, u64)> {
+/// `taken` is `address_taken(ctx, st)`, computed here on first need and
+/// left for the caller's `internal_fns_with`.
+fn scan_avx2_wide(
+    ctx: &Context,
+    st: &State,
+    isa: &Arc<dyn TargetIsa>,
+    taken: &mut Option<rustc_hash::FxHashSet<String>>,
+) -> std::collections::HashSet<(TypeHandle, u64)> {
     if isa.triple().architecture != target_lexicon::Architecture::X86_64
         || !crate::env_is("PLIRON_AVX2_YMM", "1")
     {
@@ -2474,7 +2491,7 @@ fn scan_avx2_wide(ctx: &Context, st: &State, isa: &Arc<dyn TargetIsa>) -> std::c
         .find(|f| f.name == "has_avx")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let taken = address_taken(ctx, st);
+    let taken: &rustc_hash::FxHashSet<String> = taken.get_or_insert_with(|| address_taken(ctx, st));
     // `collect_vec256` per type, once: every operand and result of every
     // op asks, and a CGU uses a few hundred types.
     let mut vmemo: FxHashMap<TypeHandle, SmallVec<[(TypeHandle, u64); 2]>> = FxHashMap::default();
@@ -2827,7 +2844,10 @@ pub fn lower_module(
 ) -> Lowered {
     let ctx: &Context = ctx_slot.get();
     va_tramps_push();
-    let cgu_wide = scan_avx2_wide(ctx, st, isa);
+    // `address_taken` for `scan_avx2_wide` and `internal_fns`: nothing
+    // between the two changes the IR.
+    let mut taken0: Option<rustc_hash::FxHashSet<String>> = None;
+    let cgu_wide = scan_avx2_wide(ctx, st, isa, &mut taken0);
     crate::types::set_wide_avx2(cgu_wide.clone());
     st.leaf_memo.borrow_mut().clear();
     let macho = isa.triple().binary_format == target_lexicon::BinaryFormat::Macho;
@@ -2849,7 +2869,7 @@ pub fn lower_module(
     let mut internal = if tpde_on {
         FxHashSet::default()
     } else {
-        internal_fns(ctx, st)
+        internal_fns_with(ctx, st, taken0.take())
     };
     if matches!(
         isa.triple().architecture,
