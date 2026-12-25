@@ -89,6 +89,8 @@ pub const IGNORED: &[&str] = &[
     "PLIRON_CODECACHE",
     "PLIRON_CODECACHE_CHECK",
     "PLIRON_CODECACHE_MIN",
+    "PLIRON_CGUCACHE",
+    "PLIRON_CGUCACHE_CHECK",
     "PLIRON_STEPCACHE",
     "PLIRON_STEPCACHE_MB",
     "PLIRON_STEPENTRIES",
@@ -142,6 +144,9 @@ struct Env {
     /// `K=V;` for every keyed variable, sorted.
     fp: String,
     bypass: bool,
+    /// `PLIRON_TRACE` names only `pliron::cgucache` (the CGU tier's own
+    /// decisions): neither keyed nor a bypass.
+    trace_cgu: bool,
 }
 
 fn env() -> &'static Env {
@@ -152,9 +157,14 @@ fn env() -> &'static Env {
             .collect();
         kv.sort();
         let mut bypass = false;
+        let mut trace_cgu = false;
         let mut fp = String::new();
         for (k, v) in &kv {
             if IGNORED.contains(&k.as_str()) {
+                continue;
+            }
+            if k == "PLIRON_TRACE" && v.split(',').all(|d| d.trim().starts_with("pliron::cgucache")) {
+                trace_cgu = true;
                 continue;
             }
             if BYPASS.contains(&k.as_str())
@@ -168,7 +178,7 @@ fn env() -> &'static Env {
             fp.push_str(v);
             fp.push(';');
         }
-        Env { fp, bypass }
+        Env { fp, bypass, trace_cgu }
     });
     &E
 }
@@ -176,7 +186,8 @@ fn env() -> &'static Env {
 /// Whether this process reports or checks what a compile does (see the
 /// module comment): the tier stays off.
 pub fn bypassed() -> bool {
-    env().bypass || pliron_cfg::tracing_on() || pliron_cfg::remarks_on()
+    let e = env();
+    e.bypass || (pliron_cfg::tracing_on() && !e.trace_cgu) || pliron_cfg::remarks_on()
 }
 
 /// The tier is on: `PLIRON_CODECACHE=1`, the step cache's disk tier on
@@ -271,40 +282,56 @@ pub fn fcc_bytes(callees: &[((u32, u32), PlironRegSet)]) -> Vec<u8> {
 
 /// The entry stored under `k`, if any decodes.
 pub fn get(k: &[u8; 32]) -> Option<Entry> {
-    let path = file_path("code", k)?;
-    let got = std::fs::read(&path)
-        .ok()
-        .and_then(|b| postcard::from_bytes::<Entry>(&b).ok());
+    let got = blob_get("code", k).and_then(|b| postcard::from_bytes::<Entry>(&b).ok());
     match &got {
-        Some(_) => {
-            touch(&path);
-            HITS.fetch_add(1, Relaxed);
-        }
-        None => {
-            MISSES.fetch_add(1, Relaxed);
-        }
-    }
+        Some(_) => HITS.fetch_add(1, Relaxed),
+        None => MISSES.fetch_add(1, Relaxed),
+    };
     got
 }
 
 /// Store `e` under `k`. Failures are silent (a later miss).
 pub fn put(k: &[u8; 32], e: &Entry) {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let Some(path) = file_path("code", k) else { return };
-    let Some(parent) = path.parent() else { return };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
     let Ok(blob) = postcard::to_allocvec(e) else { return };
+    if blob_put("code", k, &blob) {
+        STORES.fetch_add(1, Relaxed);
+    }
+}
+
+/// The file stored under `k` in the cache tree `kind` (`code`, `cgu`),
+/// touched for the LRU on a read.
+pub fn blob_get(kind: &str, k: &[u8; 32]) -> Option<Vec<u8>> {
+    let path = file_path(kind, k)?;
+    let b = std::fs::read(&path).ok()?;
+    touch(&path);
+    Some(b)
+}
+
+/// Store `blob` under `k` in the tree `kind`: written to a temporary and
+/// renamed, so a reader sees a whole file or none. False on failure (a
+/// later miss).
+pub fn blob_put(kind: &str, k: &[u8; 32], blob: &[u8]) -> bool {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let Some(path) = file_path(kind, k) else { return false };
+    let Some(parent) = path.parent() else { return false };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
     let seq = TMP_SEQ.fetch_add(1, Relaxed);
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("entry");
     let tmp = parent.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
-    if std::fs::write(&tmp, &blob).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-        STORES.fetch_add(1, Relaxed);
-    } else {
+    let ok = std::fs::write(&tmp, blob).is_ok() && std::fs::rename(&tmp, &path).is_ok();
+    if !ok {
         let _ = std::fs::remove_file(&tmp);
     }
     crate::stepcache::evict_scan();
+    ok
+}
+
+/// The keyed environment: every `PLIRON_*` variable but [`IGNORED`], as
+/// sorted `K=V;` pairs.
+pub fn env_fingerprint() -> &'static str {
+    &env().fp
 }
 
 /// One line of counters (`PLIRON_MCPROF=1`).

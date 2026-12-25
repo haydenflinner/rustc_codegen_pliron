@@ -1473,6 +1473,78 @@ t_codecache() {
   done
 }
 
+t_cgucache() {
+  # PLIRON_CGUCACHE: the CGU tier replays a CGU's IR passes and lowering
+  # (cgucache.rs). Leg `pool` (tests/cgucache, 16 CGUs requested so `a` and `b` stay apart, the job pool): a
+  # cold build, a warm rebuild that hits every CGU, an edit that makes
+  # `a::f` write the static its callers read around the call (its `nowrite`
+  # fact goes), and PLIRON_CGUCACHE_CHECK=1 (recompute every hit and
+  # compare) on the edit; each binary must equal the tier-off build of the
+  # same source and print what it should. Leg `poolx`: the same with
+  # PLIRON_XCGU=0 PLIRON_REPART=0, so the callers know `a::f` only by the facts they adopt
+  # (copies put the edit in their IR, the repartitioner moves them next to it). Leg `chunk` (tests/std chunked
+  # into two serial chunks): the same over an edit to `main`. Then the
+  # stanza proves it would see a key gap: under
+  # PLIRON_UNSAFE_CGUCACHE_NOIR=1 (key A without the IR) and
+  # PLIRON_UNSAFE_CGUCACHE_NODIGEST=1 (key B without the adopted facts) the
+  # edited build must come out stale, and the oracle must panic on it.
+  local d leg src cg ed want0 want1 n
+  local -a E
+  for leg in pool poolx chunk; do
+    d=$out/cgucache-$leg
+    rm -rf $d && mkdir -p $d
+    case $leg in
+      pool) src=tests/cgucache/main.rs; cg=16; E=(); ed='s|// EDIT_WRITE|unsafe { S += 1 }|' ;;
+      poolx) src=tests/cgucache/main.rs; cg=16; E=(PLIRON_XCGU=0 PLIRON_REPART=0); ed='s|// EDIT_WRITE|unsafe { S += 1 }|' ;;
+      chunk) src=tests/std/main.rs; cg=1; E=(PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=2); ed='s|(1..=10).map|(1..=11).map|' ;;
+    esac
+    cp $src $d/m.rs
+    # cc_build NAME CACHE [K=V..]: $d/m.rs -> $d/NAME/m, log $d/NAME.log.
+    cc_build() {
+      local n=$1 c=$2; shift 2
+      env ${E[@]+"${E[@]}"} PLIRON_CACHE_DIR=$d/$c PLIRON_TRACE=pliron::cgucache "$@" \
+        rustc $BE --edition 2024 -O -C codegen-units=$cg -o $d/$n/m $d/m.rs 2> $d/$n.log
+    }
+    cc_stat() { grep -o "cgucache hitsA=.*" $d/$1.log | tail -1; }
+    for n in off0 cold0 warm0 off1 warm1 check1 nr0 nr1 nrchk nd0 nd1 ndchk; do mkdir -p $d/$n; done
+    cc_build off0 offcache || return 1
+    cc_build cold0 cache PLIRON_CGUCACHE=1 || return 1
+    cc_build warm0 cache PLIRON_CGUCACHE=1 || return 1
+    want0=$($d/off0/m 2>/dev/null | tr '\n' ' ')
+    cc_stat warm0 | grep -q "misses=0 bypassed=0" && ! cc_stat warm0 | grep -q "hitsB=0 " \
+      || { echo "cgucache-$leg: the warm build did not replay every CGU: $(cc_stat warm0)" >&2; return 1; }
+    sed -i.bak "$ed" $d/m.rs
+    cc_build off1 offcache || return 1
+    cc_build warm1 cache PLIRON_CGUCACHE=1 || return 1
+    cc_build check1 cache PLIRON_CGUCACHE=1 PLIRON_CGUCACHE_CHECK=1 || { grep -E "panicked|CGUCACHE" $d/check1.log | head -3 >&2; return 1; }
+    want1=$($d/off1/m 2>/dev/null | tr '\n' ' ')
+    [ "$want0" != "$want1" ] || { echo "cgucache-$leg: the edit changed nothing the program prints" >&2; return 1; }
+    cc_stat warm1 | grep -q "misses=0 " && { echo "cgucache-$leg: the edited build missed nothing: $(cc_stat warm1)" >&2; return 1; }
+    cc_stat check1 | grep -q "checked=0" && { echo "cgucache-$leg: the oracle compared nothing" >&2; return 1; }
+    for n in cold0 warm0; do cmp -s $d/off0/m $d/$n/m || { echo "cgucache-$leg: the $n binary differs from the tier-off build" >&2; return 1; }; done
+    for n in warm1 check1; do cmp -s $d/off1/m $d/$n/m || { echo "cgucache-$leg: the $n binary differs from the tier-off build" >&2; return 1; }; done
+    [ "$($d/warm1/m 2>/dev/null | tr '\n' ' ')" = "$want1" ] || { echo "cgucache-$leg: the edited warm build printed the wrong thing" >&2; return 1; }
+    # Sensitivity: a broken key must show up as a stale binary and an oracle panic.
+    cp $src $d/m.rs
+    cc_build nr0 ucache-nr PLIRON_CGUCACHE=1 PLIRON_UNSAFE_CGUCACHE_NOIR=1 || return 1
+    sed -i.bak "$ed" $d/m.rs
+    cc_build nr1 ucache-nr PLIRON_CGUCACHE=1 PLIRON_UNSAFE_CGUCACHE_NOIR=1 # a stale CGU may not even link
+    ! cmp -s $d/off1/m $d/nr1/m || { echo "cgucache-$leg: without the IR in key A the edited build still came out right: the stanza cannot see a key gap" >&2; return 1; }
+    if cc_build nrchk ucache-nr PLIRON_CGUCACHE=1 PLIRON_UNSAFE_CGUCACHE_NOIR=1 PLIRON_CGUCACHE_CHECK=1; then
+      echo "cgucache-$leg: the oracle did not panic on a stale entry" >&2; return 1
+    fi
+    [ $leg = poolx ] || continue
+    cp $src $d/m.rs
+    cc_build nd0 ucache-nd PLIRON_CGUCACHE=1 PLIRON_UNSAFE_CGUCACHE_NODIGEST=1 || return 1
+    sed -i.bak "$ed" $d/m.rs
+    cc_build nd1 ucache-nd PLIRON_CGUCACHE=1 PLIRON_UNSAFE_CGUCACHE_NODIGEST=1
+    [ "$($d/nd1/m 2>/dev/null | tr '\n' ' ')" != "$want1" ] || { echo "cgucache-$leg: without the adopted facts in key B the edited build still ran right: the stanza cannot see a digest gap" >&2; return 1; }
+    if cc_build ndchk ucache-nd PLIRON_CGUCACHE=1 PLIRON_UNSAFE_CGUCACHE_NODIGEST=1 PLIRON_CGUCACHE_CHECK=1; then
+      echo "cgucache-$leg: the oracle did not panic on a stale key B" >&2; return 1
+    fi
+  done
+}
+
 t_incrxfacts() {
   # An optimized -Cincremental build, then two rebuilds after edits to one
   # function, so rustc reuses the other CGUs' objects. Incremental builds
@@ -3507,6 +3579,7 @@ want lowerfree && t_lowerfree
 want dbgcompact && t_dbgcompact
 want codecache && t_codecache
 want incrxfacts && t_incrxfacts
+want cgucache && t_cgucache
 want ircompact && t_ircompact
 want constinter && t_constinter
 want lowerfree-wasm && t_lowerfree_wasm

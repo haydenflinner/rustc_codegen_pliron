@@ -28,6 +28,7 @@ mod abi;
 mod asm;
 mod hot_layout;
 mod builder;
+mod cgucache;
 mod cgupool;
 mod debuginfo;
 mod devirt;
@@ -102,6 +103,13 @@ pub struct PlironModule {
     /// `Some` while this module's finish work is queued in `cgupool`;
     /// `optimize` resolves it into `obj`/`ir`/`asm` on a worker thread.
     pub pending: Option<u32>,
+}
+
+impl PlironModule {
+    /// A module finished inline.
+    fn of(f: cgupool::Finished) -> Self {
+        PlironModule { obj: f.obj, ir: f.ir, asm: f.asm, lto_ir: f.lto_ir, pending: None }
+    }
 }
 
 pub struct PlironBuffer(Vec<u8>);
@@ -1192,6 +1200,9 @@ impl CodegenBackend for PlironCodegenBackend {
         cgupool::finish_deferred(sess);
         // `PLIRON_FIELD_HEAT`: every CGU is done, append the crate's totals.
         field_order::flush();
+        if cgucache::on() {
+            tracing::info!(target: "pliron::cgucache", "{}", cgucache::stats_line());
+        }
         r
     }
 
@@ -1757,20 +1768,28 @@ fn finish_module_chunk(cx: CodegenCx<'_>, name: &str, ord: u32) -> PlironModule 
     let cfg = cgupool::CrateCfg::new(cx.tcx);
     let mut ctx = cx.pctx.into_inner();
     let mut st = cx.st.into_inner();
+    let staged = cfg.optimize && cfg.xfacts;
+    // The CGU tier (`cgucache.rs`): a stored output, or what to skip.
+    let mut cc = match cgupool::cc_serial_begin(&ctx, &st, cx.module, name, &cfg, staged, ord) {
+        cgupool::CcStart::Done(f) => return PlironModule::of(f),
+        cgupool::CcStart::Run(cc) => cc,
+    };
     let (ir, lto_ir) = cgupool::finish_pre(&mut ctx, &mut st, cx.module, name, &cfg);
     let iropt = if cfg.optimize {
         let _siro = tracing::info_span!(target: "pliron::phase", "iropt").entered();
         let _pgiro = cx.tcx.sess.prof.generic_activity("pliron_iropt");
         let t = std::time::Instant::now();
         if cfg.xfacts {
-            cgupool::iropt_head(
-                &mut ctx,
-                &mut st,
-                &cx.tcx.sess.prof,
-                name,
-                &cfg,
-                cgupool::FactsMode::Publish(ord),
-            );
+            let facts = match &cc {
+                Some(c) => c.facts_mode(ord),
+                None => cgupool::FactsMode::Publish(ord),
+            };
+            cgupool::iropt_head(&mut ctx, &mut st, &cx.tcx.sess.prof, name, &cfg, facts);
+            if let Some(c) = cc.as_mut()
+                && let Some(f) = c.after_head(&ctx, &st, name, ord)
+            {
+                return PlironModule::of(f);
+            }
             if env_is("PLIRON_IRCOMPACT", "1") {
                 ctx.compact_ir_pools();
             }
@@ -1816,13 +1835,10 @@ fn finish_module_chunk(cx: CodegenCx<'_>, name: &str, ord: u32) -> PlironModule 
         lto_ir,
         iropt,
     );
-    PlironModule {
-        obj: fin.obj,
-        ir: fin.ir,
-        asm: fin.asm,
-        lto_ir: fin.lto_ir,
-        pending: None,
+    if let Some(c) = cc {
+        c.finish(name, &fin);
     }
+    PlironModule::of(fin)
 }
 
 /// Locate `llvm-objcopy` (preferring the sysroot's bundled tool, falling back

@@ -157,6 +157,7 @@ def out_hash(outdir):
             x = tempfile.mkdtemp(dir=outdir)
             subprocess.run(["ar", "x", os.path.abspath(p)], cwd=x, check=True)
             for m in sorted(os.listdir(x)):
+                os.chmod(os.path.join(x, m), 0o644)  # macOS ar: __.SYMDEF comes out 0
                 h.update(m.encode())
                 h.update(hashlib.sha256(open(os.path.join(x, m), "rb").read()).digest())
             shutil.rmtree(x)

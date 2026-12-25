@@ -17,6 +17,9 @@
 //!   fallback: a gate flip misses the pipe variants, runs the
 //!   pipeline, and still hits every step whose input hash and read-set
 //!   are unchanged.
+//! - `cgu/<key>` — the opt-in CGU tier (`PLIRON_CGUCACHE=1`, the
+//!   backend's `src/cgucache.rs`): a whole codegen unit's published
+//!   facts and object.
 //! - `code/<key>` — the opt-in compile tier (`PLIRON_CODECACHE=1`,
 //!   `codecache.rs`): one function's Cranelift compile, keyed on its
 //!   final CLIF. Its hit rules are in that module.
@@ -37,7 +40,7 @@
 //! recorded `(ran, reads)` pair.
 //!
 //! Size is bounded by `PLIRON_STEPCACHE_MB` (default 2048, `0` =
-//! uncapped): LRU eviction by file mtime across all three trees combined,
+//! uncapped): LRU eviction by file mtime across all four trees combined,
 //! hits touching their file. Eviction is a scan-and-delete with no
 //! coordination — a deleted file is just a future miss — rate-limited
 //! across processes by the `.evictscan` marker and run at most once
@@ -184,13 +187,13 @@ impl StatDelta {
 /// un-run a step. Bisection is a debugging tool; keep it exact by
 /// turning both cache tiers off while `PLIRON_OPT_BISECT` is set.
 // r[impl par.cache.bypass]
-pub(crate) fn bisecting() -> bool {
+pub fn bisecting() -> bool {
     static B: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| crate::config::bisect_limit().is_some());
     *B
 }
 
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     // `PLIRON_STEPCACHE` is process-fixed and excluded from read
     // recording (it configures the cache, not the computation), so a
     // one-time parse is safe — called per cached step per function.
@@ -598,16 +601,16 @@ fn log_fn(what: &str, p: &Pipe) {
 /// without SHA instructions (i7-7700: 15.3G of polars_core's
 /// 2,022G was its software rounds). Lengths are framed by the callers,
 /// as before (`stencil_hash` writes the buffer's length ahead of it).
-pub(crate) struct Sha(xxhash_rust::xxh3::Xxh3, xxhash_rust::xxh3::Xxh3);
+pub struct Sha(xxhash_rust::xxh3::Xxh3, xxhash_rust::xxh3::Xxh3);
 
 impl Sha {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Sha(
             xxhash_rust::xxh3::Xxh3::with_seed(0x9e37_79b9_7f4a_7c15),
             xxhash_rust::xxh3::Xxh3::with_seed(0xc2b2_ae3d_27d4_eb4f),
         )
     }
-    pub(crate) fn finish32(&self) -> [u8; 32] {
+    pub fn finish32(&self) -> [u8; 32] {
         let mut r = [0u8; 32];
         r[..16].copy_from_slice(&self.0.digest128().to_le_bytes());
         r[16..].copy_from_slice(&self.1.digest128().to_le_bytes());
@@ -1033,7 +1036,7 @@ pub(crate) fn file_path(kind: &str, k: &[u8; 32]) -> Option<PathBuf> {
 // ---------------------------------------------------------------------
 // Eviction (`PLIRON_STEPCACHE_MB`, default 2048, `0` = uncapped): the
 // disk cache is LRU by file mtime — hits touch their file — and capped
-// across all three trees combined. Eviction needs no coordination with
+// across all four trees combined. Eviction needs no coordination with
 // readers or writers: every IO/serde failure already degrades to a
 // miss, so a deleted file is simply a future miss, and a concurrent
 // evictor can never break correctness. The scan runs at most once per
@@ -1105,6 +1108,7 @@ pub(crate) fn evict_scan() {
         walk_files(&root.join("pipe"), &mut files);
         walk_files(&root.join("step"), &mut files);
         walk_files(&root.join("code"), &mut files);
+        walk_files(&root.join("cgu"), &mut files);
         let total: u64 = files.iter().map(|f| f.1).sum();
         if total <= cap as u64 {
             let _ = std::fs::write(&marker, b"");

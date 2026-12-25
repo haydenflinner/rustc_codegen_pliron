@@ -1053,7 +1053,7 @@ impl<'a> Encoder<'a> {
 /// module uses features not yet carried by the LTO IR format (inline/global
 /// asm, debuginfo, symbol aliases, wasm imports, or an unrecognized attr/op),
 /// in which case `lto::fat` seamlessly falls back to its native `.o`.
-pub fn encode_module(ctx: &Context, st: &State, _module: Ptr<Operation>) -> Option<Vec<u8>> {
+pub fn encode_module(ctx: &Context, st: &State, module: Ptr<Operation>) -> Option<Vec<u8>> {
     if !st.asm.is_empty()
         || !st.aliases.is_empty()
         || st.dbg.is_some()
@@ -1064,6 +1064,21 @@ pub fn encode_module(ctx: &Context, st: &State, _module: Ptr<Operation>) -> Opti
     if pliron_cfg::env_is("PLIRON_LTO_STREAM", "1") {
         return encode_module_stream(ctx, st);
     }
+    encode_module_body(ctx, st, module)
+}
+
+/// `encode_module` for the CGU cache's key (`cgucache.rs`): the same
+/// bytes, but without the refusal of global asm, symbol aliases and wasm
+/// imports, which are plain strings the key hashes itself. Debug info is
+/// still refused.
+pub fn encode_module_key(ctx: &Context, st: &State, module: Ptr<Operation>) -> Option<Vec<u8>> {
+    if st.dbg.is_some() {
+        return None;
+    }
+    encode_module_body(ctx, st, module)
+}
+
+fn encode_module_body(ctx: &Context, st: &State, _module: Ptr<Operation>) -> Option<Vec<u8>> {
     let mut enc = Encoder::new(ctx, st);
 
     let mut globals = Vec::with_capacity(st.globals.len());

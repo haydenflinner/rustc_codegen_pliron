@@ -1335,6 +1335,41 @@ time, memory, code size, stack frames) in ~20 min and writes
   crates take no part in the xfacts merge (unconditional: rustc reuses
   objects whose adopted facts it does not track; the merge also hung the
   pool on the first reuse; stanza `incrxfacts`).
+- `PLIRON_CGUCACHE=1` (opt-in, 2026-12-25; compile time only, objects
+  identical) — the step cache's CGU tier (`src/cgucache.rs`,
+  `$PLIRON_CACHE_DIR/cgu/`): a codegen unit's IR passes, lowering, CLIF
+  pipeline and compile replayed. Key A: the module as
+  `lto_ir::encode_module_key` writes it, every `State` field (`residue`, an
+  exhaustive destructure: a new field does not compile until it is
+  classified), `CrateCfg`, the stage mode, the `PLIRON_*` fingerprint, the
+  dylib's bytes, and the CGU name only where it reaches the object (ELF and
+  COFF file symbols; rustc renumbers CGUs by size). Entry A: the facts stage
+  A published and stage B's adopt keys; an A hit publishes them with no IR
+  pass run. Key B: A plus the digest of the facts adopt reads
+  (`State::adopt_digest`); entry B: the outputs. An A hit with a B miss
+  reruns stage A and compares its facts with the stored ones (a difference
+  is fatal). Pool and `PLIRON_CHUNK` serial paths; bypassed under `-g` (the
+  key encoder declines debug info), PGO, devirt, LTO, wasm,
+  `PLIRON_XFACTS_ALL` and what `codecache::bypassed` names, except
+  `PLIRON_TRACE=pliron::cgucache` (hits and misses, one stats line a
+  crate). `PLIRON_CGUCACHE_CHECK=1` is the oracle (every CGU recomputed and
+  compared with its entries; a difference panics); `PLIRON_CGUCACHE_PARTS=1`
+  traces each CGU's key parts (which part moved after an edit). Probes, for
+  the stanza only: `PLIRON_UNSAFE_CGUCACHE_NOIR=1` (key A without the IR),
+  `PLIRON_UNSAFE_CGUCACHE_NODIGEST=1` (key B without the digest). rg as
+  cargo builds it (16 CGUs, `-Cdebuginfo=0`): warm identical rebuild macOS
+  13.85G (stock 120.40G, 0.115x), Linux 10.05G (stock 67.62G, 0.149x); cold
+  +1.7% (Linux). Stanza `cgucache` (four legs, both probes must fail it);
+  `docs/history/2026-12-25-cgu-tier.md`.
+- `harness/editsweep.py [--crate rg|syn] [--n N] [--check] [--same-line]
+  [K=V..] [-- RUSTC ARGS]` — seeded one-line edits (`black_box` as a body's
+  first statement) to a `capture.py` crate: each rebuilt warm on a kept
+  cache and cold with the tiers off, outputs compared, hits and
+  instructions per edit. Keep cargo's `--emit` (`--emit=obj` makes rustc
+  use one CGU: the chunked path); a registry crate is edited in a private
+  copy; one sweep per crate at a time (a lock: two sweeps write each
+  other's edits back). `--same-line` keeps later lines (panic `Location`s)
+  where they were.
 - `PLIRON_ANMEMO` (vendored Cranelift, default on, `=0` off) — a
   per-thread memo of the last CFG, dominator tree and loop analysis,
   reused when a step's function has exactly the same edge list

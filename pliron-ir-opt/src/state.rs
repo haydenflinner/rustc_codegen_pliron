@@ -1450,8 +1450,14 @@ impl State {
     /// participant ordinal `ord`.
     // r[impl par.facts.publish]
     pub fn facts_publish(&mut self, ctx: &Context, ord: u32) {
-        let filt = pliron_cfg::env_get("PLIRON_STATS_XCGU").unwrap_or("");
+        let cf = self.facts_build(ctx);
         let mut g = GLOBAL_FACTS.lock().unwrap_or_else(|e| e.into_inner());
+        g.by_ord.insert(ord, cf);
+    }
+
+    /// The facts [`State::facts_publish`] would publish for this CGU.
+    fn facts_build(&self, ctx: &Context) -> CguFacts {
+        let filt = pliron_cfg::env_get("PLIRON_STATS_XCGU").unwrap_or("");
         let mut cf = CguFacts::default();
         let mut exported = 0usize;
         for (sym, f) in self.funcs.iter() {
@@ -1468,13 +1474,13 @@ impl State {
         if pliron_cfg::env_set("PLIRON_MEM_MARK") {
             let maps = [cf.copies.len(), cf.nocapture.len(), cf.nowrite_strict.len(), cf.nowrite_relaxed.len(), cf.nnret.len(), cf.willreturn.len(), cf.nounwind.len()];
             let kb: usize = cf.copies.keys().map(|(a, b)| a.len() + b.len()).sum();
-            pliron_cfg::mark(&format!("facts {} ord={ord} exported={exported} entries={maps:?} copy-key-bytes={kb}", self.cgu));
+            pliron_cfg::mark(&format!("facts {} exported={exported} entries={maps:?} copy-key-bytes={kb}", self.cgu));
         }
-        g.by_ord.insert(ord, cf);
         if pliron_cfg::tracing_on() {
             tracing::info!(target: "pliron::stats",
                 "xfacts {}: published {exported}", self.cgu);
         }
+        cf
     }
 
     /// Adopt merged contract facts for symbols this CGU only declares —
@@ -1590,9 +1596,337 @@ impl State {
     }
 }
 
+// ---------------------------------------------------------------------
+// The CGU tier (`PLIRON_CGUCACHE`, the backend's `cgucache.rs`): what a
+// cached stage A publishes, and the part of the merged facts a stage B
+// reads, both as canonical bytes (sorted, so equal facts are equal bytes).
+
+/// Canonical byte writer for the facts encodings below.
+struct FactW(Vec<u8>);
+
+impl FactW {
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn str(&mut self, v: &str) {
+        self.u32(v.len() as u32);
+        self.0.extend_from_slice(v.as_bytes());
+    }
+    fn key(&mut self, k: &CopyKey) {
+        self.str(&k.0);
+        self.str(&k.1);
+    }
+    fn set(&mut self, v: &FxHashSet<u32>) {
+        let mut e: Vec<u32> = v.iter().copied().collect();
+        e.sort_unstable();
+        self.u32(e.len() as u32);
+        for x in e {
+            self.u32(x);
+        }
+    }
+    fn capsum(&mut self, v: &[crate::nocapture::CapSum]) {
+        self.u32(v.len() as u32);
+        for c in v {
+            match c {
+                crate::nocapture::CapSum::Captured => self.0.push(0),
+                crate::nocapture::CapSum::Deps(d) => {
+                    self.0.push(1);
+                    self.u32(d.len() as u32);
+                    for (a, b, n) in d {
+                        self.str(a);
+                        self.str(b);
+                        self.u32(*n);
+                    }
+                }
+            }
+        }
+    }
+    fn map<V>(&mut self, m: &FxHashMap<CopyKey, V>, mut f: impl FnMut(&mut Self, &V)) {
+        let mut e: Vec<(&CopyKey, &V)> = m.iter().collect();
+        e.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        self.u32(e.len() as u32);
+        for (k, v) in e {
+            self.key(k);
+            f(self, v);
+        }
+    }
+}
+
+/// Reader for [`FactW`]'s output; `None` on any malformed input.
+struct FactR<'a>(&'a [u8]);
+
+impl FactR<'_> {
+    fn take(&mut self, n: usize) -> Option<&[u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Some(a)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn str(&mut self) -> Option<String> {
+        let n = self.u32()? as usize;
+        String::from_utf8(self.take(n)?.to_vec()).ok()
+    }
+    fn key(&mut self) -> Option<CopyKey> {
+        Some((self.str()?, self.str()?))
+    }
+    fn set(&mut self) -> Option<FxHashSet<u32>> {
+        let n = self.u32()?;
+        (0..n).map(|_| self.u32()).collect()
+    }
+    fn capsum(&mut self) -> Option<Vec<crate::nocapture::CapSum>> {
+        let n = self.u32()?;
+        let mut v = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            v.push(match self.u8()? {
+                0 => crate::nocapture::CapSum::Captured,
+                1 => {
+                    let m = self.u32()?;
+                    let mut d = Vec::with_capacity(m as usize);
+                    for _ in 0..m {
+                        d.push((self.str()?, self.str()?, self.u32()?));
+                    }
+                    crate::nocapture::CapSum::Deps(d)
+                }
+                _ => return None,
+            });
+        }
+        Some(v)
+    }
+    fn map<V>(&mut self, mut f: impl FnMut(&mut Self) -> Option<V>) -> Option<FxHashMap<CopyKey, V>> {
+        let n = self.u32()?;
+        let mut m = FxHashMap::default();
+        for _ in 0..n {
+            let k = self.key()?;
+            let v = f(self)?;
+            m.insert(k, v);
+        }
+        Some(m)
+    }
+}
+
+impl CguFacts {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = FactW(Vec::new());
+        w.map(&self.copies, |w, v| w.u32(*v));
+        w.map(&self.nocapture, |w, v| w.set(v));
+        w.map(&self.nowrite_strict, |w, v| w.u32(*v));
+        w.map(&self.nowrite_relaxed, |w, v| w.u32(*v));
+        w.map(&self.nnret, |w, v| w.u32(*v));
+        w.map(&self.willreturn, |w, v| w.u32(*v));
+        w.map(&self.nounwind, |w, v| w.u32(*v));
+        w.map(&self.capsum, |w, v| w.capsum(v));
+        w.map(&self.writefx, |w, v| w.u64(*v));
+        w.0
+    }
+
+    fn decode(b: &[u8]) -> Option<Self> {
+        let mut r = FactR(b);
+        let cf = CguFacts {
+            copies: r.map(|r| r.u32())?,
+            nocapture: r.map(|r| r.set())?,
+            nowrite_strict: r.map(|r| r.u32())?,
+            nowrite_relaxed: r.map(|r| r.u32())?,
+            nnret: r.map(|r| r.u32())?,
+            willreturn: r.map(|r| r.u32())?,
+            nounwind: r.map(|r| r.u32())?,
+            capsum: r.map(|r| r.capsum())?,
+            writefx: r.map(|r| r.u64())?,
+        };
+        r.0.is_empty().then_some(cf)
+    }
+}
+
+impl State {
+    /// What [`State::facts_publish`] would publish now, as canonical bytes
+    /// (the CGU tier stores them with a cached stage A).
+    pub fn facts_bytes(&self, ctx: &Context) -> Vec<u8> {
+        self.facts_build(ctx).encode()
+    }
+
+    /// Publish stored [`State::facts_bytes`] under `ord` (a cached stage A
+    /// that ran no IR pass). False, publishing nothing, if they do not
+    /// decode.
+    pub fn facts_publish_bytes(bytes: &[u8], ord: u32) -> bool {
+        let Some(cf) = CguFacts::decode(bytes) else {
+            return false;
+        };
+        GLOBAL_FACTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_ord
+            .insert(ord, cf);
+        true
+    }
+
+    /// The keys [`State::facts_adopt`] looks up: each bodiless function's
+    /// `(symbol, type as this CGU declares it)`, in `funcs` order.
+    pub fn adopt_queries(&self, ctx: &Context) -> Vec<(String, String)> {
+        self.funcs
+            .iter()
+            .filter(|(_, f)| !crate::has_body(ctx, f.op))
+            .map(|(sym, f)| (sym.clone(), f.ty.disp(ctx).to_string()))
+            .collect()
+    }
+
+    /// Canonical bytes of everything [`State::facts_adopt`] (not `_all`)
+    /// at `ord` reads from the merged facts for `queries`: adopt writes
+    /// to the State a function of these and of the State it starts from.
+    /// Call only once the ordinals adopt waits for have published.
+    pub fn adopt_digest(queries: &[(String, String)], ord: u32) -> Vec<u8> {
+        let mut g = CguFacts::default();
+        {
+            let global = GLOBAL_FACTS.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, cf) in global.by_ord.range(..ord) {
+                g.merge(cf);
+            }
+        }
+        g.digest(queries)
+    }
+}
+
+impl CguFacts {
+    /// [`State::adopt_digest`] over already merged facts: per queried key,
+    /// each value `facts_adopt_from` (not `all`) reads.
+    fn digest(&self, queries: &[(String, String)]) -> Vec<u8> {
+        let g = self;
+        let mut w = FactW(Vec::new());
+        w.u32(queries.len() as u32);
+        for key in queries {
+            w.key(key);
+            if !g.copies.contains_key(key) {
+                w.0.push(0);
+                continue;
+            }
+            w.0.push(1);
+            match g.nocapture.get(key) {
+                Some(v) => {
+                    w.0.push(1);
+                    w.set(v);
+                }
+                None => w.0.push(0),
+            }
+            w.0.push(match g.nowrite(key) {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            });
+            match g.writefx.get(key) {
+                Some(&m) => {
+                    w.0.push(1);
+                    w.u64(m);
+                }
+                None => w.0.push(0),
+            }
+            w.0.push(CguFacts::proven(&g.nnret, &g.copies, key) as u8);
+            w.0.push(CguFacts::proven(&g.willreturn, &g.copies, key) as u8);
+            w.0.push(CguFacts::proven(&g.nounwind, &g.copies, key) as u8);
+        }
+        w.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ck(s: &str) -> CopyKey {
+        (s.to_string(), "fn(ptr) -> i32".to_string())
+    }
+
+    fn sample(order: bool) -> CguFacts {
+        let mut f = CguFacts::default();
+        let mut keys = vec![ck("a"), ck("b"), ck("c")];
+        if order {
+            keys.reverse();
+        }
+        for (i, k) in keys.iter().enumerate() {
+            let n = if order { 2 - i as u32 } else { i as u32 };
+            f.copies.insert(k.clone(), n + 1);
+            f.nocapture.insert(k.clone(), if order { [2, 0].into_iter().collect() } else { [0, 2].into_iter().collect() });
+            f.nowrite_strict.insert(k.clone(), n);
+            f.nounwind.insert(k.clone(), 1);
+            f.writefx.insert(k.clone(), 0xf0 | n as u64);
+            f.capsum.insert(
+                k.clone(),
+                vec![
+                    crate::nocapture::CapSum::Captured,
+                    crate::nocapture::CapSum::Deps(vec![("x".into(), "y".into(), n)]),
+                ],
+            );
+        }
+        f
+    }
+
+    // The CGU tier stores facts as bytes and keys on them: equal facts
+    // must be equal bytes whatever the hash maps' insertion order, and the
+    // bytes must decode back to the same facts.
+    #[test]
+    fn cgu_facts_encoding_is_canonical_and_round_trips() {
+        let a = sample(false).encode();
+        let b = sample(true).encode();
+        assert_eq!(a, b);
+        let d = CguFacts::decode(&a).expect("decodes");
+        assert_eq!(d.encode(), a);
+        assert!(CguFacts::decode(&a[..a.len() - 1]).is_none());
+        let mut t = a.clone();
+        t.push(0);
+        assert!(CguFacts::decode(&t).is_none());
+    }
+
+    // The adopt digest is key B's view of the merged facts: every value
+    // `facts_adopt_from` reads for a queried key changes it, and facts
+    // about keys nobody queries do not.
+    #[test]
+    fn adopt_digest_sees_every_adopted_fact_of_queried_keys_only() {
+        let q = vec![ck("a"), ck("b")];
+        let base = sample(false);
+        let d0 = base.digest(&q);
+        assert_eq!(d0, sample(true).digest(&q));
+        let edits: Vec<(&str, Box<dyn Fn(&mut CguFacts)>)> = vec![
+            ("copies", Box::new(|f| *f.copies.get_mut(&ck("a")).unwrap() += 1)),
+            ("nocapture", Box::new(|f| {
+                f.nocapture.get_mut(&ck("a")).unwrap().insert(1);
+            })),
+            ("nowrite_strict", Box::new(|f| *f.nowrite_strict.get_mut(&ck("b")).unwrap() += 1)),
+            ("nowrite_relaxed", Box::new(|f| {
+                f.nowrite_relaxed.insert(ck("a"), 1);
+            })),
+            ("nnret", Box::new(|f| {
+                f.nnret.insert(ck("a"), 1);
+            })),
+            ("willreturn", Box::new(|f| {
+                f.willreturn.insert(ck("b"), 2);
+            })),
+            ("nounwind", Box::new(|f| {
+                f.nounwind.remove(&ck("a"));
+            })),
+            ("writefx", Box::new(|f| *f.writefx.get_mut(&ck("a")).unwrap() ^= 1)),
+        ];
+        for (what, e) in &edits {
+            let mut f = sample(false);
+            e(&mut f);
+            assert_ne!(f.digest(&q), d0, "{what} of a queried key must change the digest");
+        }
+        let mut f = sample(false);
+        *f.copies.get_mut(&ck("c")).unwrap() += 5;
+        f.nounwind.remove(&ck("c"));
+        f.writefx.insert(ck("c"), 7);
+        assert_eq!(f.digest(&q), d0, "an unqueried key must not change the digest");
+    }
     use pliron::builtin::op_interfaces::SymbolOpInterface;
     use pliron::builtin::ops::ModuleOp;
     use pliron::irfmt::parsers::spaced;

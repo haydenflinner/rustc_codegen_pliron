@@ -116,6 +116,7 @@ impl CrateCfg {
                  removed; wasm always uses the CLIF pipeline",
             );
         }
+        crate::cgucache::init(sess);
         CrateCfg {
             optimize,
             // Correctness guard, unconditional: under `-Cincremental` rustc
@@ -277,6 +278,48 @@ struct Job {
     /// before `finish_pre` (see xcgu_share.rs). Empty when sharing is
     /// off, forced serial, or this CGU has no shared copies.
     share_repl: Vec<String>,
+    /// The CGU tier's state for this job (`cgucache.rs`), from stage A on.
+    cc: Option<CcJob>,
+}
+
+/// A job's CGU-tier state between its stages.
+struct CcJob {
+    /// Key A.
+    a: [u8; 32],
+    /// Entry A, when one was found.
+    hit: Option<crate::cgucache::EntryA>,
+    /// Stage A ran nothing: its facts were published from `hit`, and
+    /// `parts` is still the CGU as submitted.
+    skipped: bool,
+    /// The keys stage B's adopt looks up (`State::adopt_queries`).
+    queries: Vec<(String, String)>,
+}
+
+/// Key A for `job` and its entry, or `None` when the CGU is not cached.
+fn cc_begin(job: &Job, mode: crate::cgucache::Mode) -> Option<CcJob> {
+    use crate::cgucache;
+    if !cgucache::on() {
+        return None;
+    }
+    if matches!(mode, cgucache::Mode::Staged) && holding() {
+        cgucache::BYPASSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        cgucache::note("cgucache-bypass xfacts-all", &job.name);
+        return None;
+    }
+    match cgucache::key_a(&job.parts.ctx, &job.parts.st, job.parts.module, &job.name, &job.cfg, mode) {
+        Ok(a) => {
+            let hit = match mode {
+                cgucache::Mode::Staged => cgucache::get_a(&a),
+                cgucache::Mode::Whole => None,
+            };
+            Some(CcJob { a, hit, skipped: false, queries: Vec::new() })
+        }
+        Err(why) => {
+            cgucache::BYPASSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            cgucache::note(&format!("cgucache-bypass {why}"), &job.name);
+            None
+        }
+    }
 }
 
 enum RunOut {
@@ -677,6 +720,7 @@ pub(crate) fn serial_publish_or_defer(
             est_mib: 0,
             ops: 0,
             share_repl: Vec::new(),
+            cc: None,
         },
     );
     Err(key)
@@ -874,6 +918,7 @@ pub(crate) fn submit(
         est_mib,
         ops: jops,
         share_repl,
+        cc: None,
     });
     CV.notify_one();
     key
@@ -951,10 +996,22 @@ fn step_once_impl(prof: &SelfProfilerRef, errors: ErrSink<'_>) -> bool {
             let min_ord = if g.submitted.contains(&0) { 0 } else { 1 };
             job.needs = if prefix_submitted && pass_enabled("PLIRON_XNEED") {
                 let mut v = Vec::new();
-                for (sym, f) in job.parts.st.funcs.iter() {
-                    if pliron_ir_opt::has_body(&job.parts.ctx, f.op) {
-                        continue;
-                    }
+                // A stage A the CGU tier skipped has the pre-pass `funcs`:
+                // the stored adopt keys are the post-pass bodiless set.
+                let cached: Option<Vec<&str>> =
+                    job.cc.as_ref().map(|c| c.queries.iter().map(|q| q.0.as_str()).collect());
+                let bodiless: Vec<&str> = match cached {
+                    Some(q) => q,
+                    None => job
+                        .parts
+                        .st
+                        .funcs
+                        .iter()
+                        .filter(|(_, f)| !pliron_ir_opt::has_body(&job.parts.ctx, f.op))
+                        .map(|(sym, _)| sym.as_str())
+                        .collect(),
+                };
+                for sym in bodiless {
                     if let Some(ords) = g.owners.get(sym) {
                         v.extend(ords.iter().copied().filter(|&o| o < job.ord));
                     }
@@ -1403,6 +1460,20 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
         Step::A => {
             pliron_cfg::mark(&format!("stageA+ {} ord={}", job.name, job.ord));
             replicate_share(&mut job);
+            let mut cc = cc_begin(&job, crate::cgucache::Mode::Staged);
+            if let Some(c) = cc.as_mut()
+                && let Some(e) = &c.hit
+                && !crate::cgucache::check()
+                && State::facts_publish_bytes(&e.facts, job.ord)
+            {
+                crate::cgucache::HITS_A.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::cgucache::note("cgucache-hitA", &job.name);
+                c.skipped = true;
+                c.queries = e.queries.clone();
+                job.cc = cc;
+                job.step = Step::B;
+                return RunOut::Published { job };
+            }
             let (ir, lto_ir) = finish_pre(
                 &mut job.parts.ctx,
                 &mut job.parts.st,
@@ -1424,6 +1495,18 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                 FactsMode::Publish(job.ord),
             );
             job.iropt += t.elapsed();
+            if let Some(mut c) = cc.take() {
+                let facts = job.parts.st.facts_bytes(&job.parts.ctx);
+                c.queries = job.parts.st.adopt_queries(&job.parts.ctx);
+                match &c.hit {
+                    Some(e) => crate::cgucache::check_facts(&job.name, e, &facts, &c.queries),
+                    None => crate::cgucache::put_a(
+                        &c.a,
+                        &crate::cgucache::EntryA { facts, queries: c.queries.clone() },
+                    ),
+                }
+                job.cc = Some(c);
+            }
             if env_is("PLIRON_IRCOMPACT", "1") {
                 let dropped = job.parts.ctx.compact_ir_pools();
                 if pliron_cfg::env_set("PLIRON_MEM_MARK") {
@@ -1525,6 +1608,53 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
         }
         Step::B => {
             pliron_cfg::mark(&format!("stageB+ {} ord={}", job.name, job.ord));
+            // CGU tier: key B, then the stored output or the rest of the work.
+            let mut cc_b = None;
+            if let Some(c) = job.cc.take() {
+                let digest = State::adopt_digest(&c.queries, job.ord);
+                let kb = crate::cgucache::key_b(&c.a, &digest);
+                let stored = crate::cgucache::get_b(&kb);
+                if let Some(f) = stored {
+                    if !crate::cgucache::check() {
+                        crate::cgucache::HITS_B.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        crate::cgucache::note("cgucache-hitB", &job.name);
+                        return RunOut::Done { key: job.key, out: f };
+                    }
+                    cc_b = Some((kb, Some(f)));
+                } else {
+                    crate::cgucache::MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::cgucache::note("cgucache-miss", &job.name);
+                    cc_b = Some((kb, None));
+                }
+                if c.skipped {
+                    // Entry A without entry B: stage A's work after all, its
+                    // facts already published (from the entry) and checked.
+                    let (ir, lto_ir) = finish_pre(
+                        &mut job.parts.ctx,
+                        &mut job.parts.st,
+                        job.parts.module,
+                        &job.name,
+                        &job.cfg,
+                    );
+                    job.ir = ir;
+                    job.lto_ir = lto_ir;
+                    let t = std::time::Instant::now();
+                    iropt_head(
+                        &mut job.parts.ctx,
+                        &mut job.parts.st,
+                        prof,
+                        &job.name,
+                        &job.cfg,
+                        FactsMode::Skip,
+                    );
+                    job.iropt += t.elapsed();
+                    let facts = job.parts.st.facts_bytes(&job.parts.ctx);
+                    let queries = job.parts.st.adopt_queries(&job.parts.ctx);
+                    if let Some(e) = &c.hit {
+                        crate::cgucache::check_facts(&job.name, e, &facts, &queries);
+                    }
+                }
+            }
             let _siro = tracing::info_span!(target: "pliron::phase", "iropt").entered();
             let _pgiro = prof.generic_activity("pliron_iropt");
             let t = std::time::Instant::now();
@@ -1552,10 +1682,29 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
             );
             pliron_cfg::mark(&format!("doneB {} ord={}", job.name, job.ord));
             pliron_cfg::jearena::purge_at(1);
+            cc_finish(&job.name, cc_b, &out);
             RunOut::Done { key: job.key, out }
         }
         Step::Whole => {
             replicate_share(&mut job);
+            let mut cc_b = None;
+            if let Some(c) = cc_begin(&job, crate::cgucache::Mode::Whole) {
+                let kb = crate::cgucache::key_b(&c.a, b"");
+                match crate::cgucache::get_b(&kb) {
+                    Some(f) if !crate::cgucache::check() => {
+                        crate::cgucache::HITS_B.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        crate::cgucache::note("cgucache-hitB", &job.name);
+                        return RunOut::Done { key: job.key, out: f };
+                    }
+                    stored => {
+                        if stored.is_none() {
+                            crate::cgucache::MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            crate::cgucache::note("cgucache-miss", &job.name);
+                        }
+                        cc_b = Some((kb, stored));
+                    }
+                }
+            }
             let (ir, lto_ir) = finish_pre(
                 &mut job.parts.ctx,
                 &mut job.parts.st,
@@ -1600,8 +1749,161 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                 job.iropt,
             );
             pliron_cfg::jearena::purge_at(1);
+            cc_finish(&job.name, cc_b, &out);
             RunOut::Done { key: job.key, out }
         }
+    }
+}
+
+/// The CGU tier on the serial staged paths (`finish_module_chunk`): what
+/// [`cc_serial_begin`] decided, carried through the CGU's passes.
+pub(crate) struct SerialCc {
+    a: [u8; 32],
+    hit: Option<crate::cgucache::EntryA>,
+    /// Facts published from entry A: stage A's head runs with
+    /// `FactsMode::Skip`.
+    published: bool,
+    /// Key B once known, and in check mode the stored output under it.
+    kb: Option<[u8; 32]>,
+    stored: Option<Finished>,
+}
+
+pub(crate) enum CcStart {
+    /// The CGU's stored output: nothing to run.
+    Done(Finished),
+    /// Run the CGU (with the tier's state, unless it is bypassed).
+    Run(Option<SerialCc>),
+}
+
+/// Key A for a CGU finished inline, and whatever it lets the caller skip.
+/// `staged`: the CGU publishes facts under `ord` and adopts its
+/// predecessors' (`cfg.optimize && cfg.xfacts`), else it is one stage.
+pub(crate) fn cc_serial_begin(
+    ctx: &Context,
+    st: &State,
+    module: Ptr<Operation>,
+    name: &str,
+    cfg: &CrateCfg,
+    staged: bool,
+    ord: u32,
+) -> CcStart {
+    use crate::cgucache;
+    use std::sync::atomic::Ordering::Relaxed;
+    if !cgucache::on() {
+        return CcStart::Run(None);
+    }
+    if staged && holding() {
+        cgucache::BYPASSED.fetch_add(1, Relaxed);
+        cgucache::note("cgucache-bypass xfacts-all", name);
+        return CcStart::Run(None);
+    }
+    let mode = if staged { cgucache::Mode::Staged } else { cgucache::Mode::Whole };
+    let t = std::time::Instant::now();
+    let ka = cgucache::key_a(ctx, st, module, name, cfg, mode);
+    pliron_cfg::trace("cgucache-keyA", t.elapsed().as_secs_f64() * 1e3, name);
+    let a = match ka {
+        Ok(a) => a,
+        Err(why) => {
+            cgucache::BYPASSED.fetch_add(1, Relaxed);
+            cgucache::note(&format!("cgucache-bypass {why}"), name);
+            return CcStart::Run(None);
+        }
+    };
+    let mut cc = SerialCc { a, hit: None, published: false, kb: None, stored: None };
+    if !staged {
+        let kb = cgucache::key_b(&a, b"");
+        match cgucache::get_b(&kb) {
+            Some(f) if !cgucache::check() => {
+                cgucache::HITS_B.fetch_add(1, Relaxed);
+                cgucache::note("cgucache-hitB", name);
+                return CcStart::Done(f);
+            }
+            stored => {
+                if stored.is_none() {
+                    cgucache::MISSES.fetch_add(1, Relaxed);
+                    cgucache::note("cgucache-miss", name);
+                }
+                cc.kb = Some(kb);
+                cc.stored = stored;
+            }
+        }
+        return CcStart::Run(Some(cc));
+    }
+    cc.hit = cgucache::get_a(&a);
+    if let Some(e) = &cc.hit
+        && !cgucache::check()
+        && State::facts_publish_bytes(&e.facts, ord)
+    {
+        cgucache::HITS_A.fetch_add(1, Relaxed);
+        cgucache::note("cgucache-hitA", name);
+        cc.published = true;
+        let kb = cgucache::key_b(&a, &State::adopt_digest(&e.queries, ord));
+        if let Some(f) = cgucache::get_b(&kb) {
+            cgucache::HITS_B.fetch_add(1, Relaxed);
+            cgucache::note("cgucache-hitB", name);
+            return CcStart::Done(f);
+        }
+        cgucache::MISSES.fetch_add(1, Relaxed);
+        cgucache::note("cgucache-miss", name);
+        cc.kb = Some(kb);
+    }
+    CcStart::Run(Some(cc))
+}
+
+impl SerialCc {
+    /// How stage A's head publishes: not at all when entry A already did.
+    pub(crate) fn facts_mode(&self, ord: u32) -> FactsMode {
+        if self.published { FactsMode::Skip } else { FactsMode::Publish(ord) }
+    }
+
+    /// After a staged CGU's `iropt_head`: store or check entry A, then look
+    /// up key B. A stored output returned here replaces the rest of the CGU.
+    pub(crate) fn after_head(&mut self, ctx: &Context, st: &State, name: &str, ord: u32) -> Option<Finished> {
+        use crate::cgucache;
+        use std::sync::atomic::Ordering::Relaxed;
+        let t = std::time::Instant::now();
+        let facts = st.facts_bytes(ctx);
+        let queries = st.adopt_queries(ctx);
+        pliron_cfg::trace("cgucache-facts", t.elapsed().as_secs_f64() * 1e3, name);
+        match &self.hit {
+            Some(e) => cgucache::check_facts(name, e, &facts, &queries),
+            None => cgucache::put_a(&self.a, &cgucache::EntryA { facts, queries: queries.clone() }),
+        }
+        if self.kb.is_some() {
+            return None;
+        }
+        let kb = cgucache::key_b(&self.a, &State::adopt_digest(&queries, ord));
+        match cgucache::get_b(&kb) {
+            Some(f) if !cgucache::check() => {
+                cgucache::HITS_B.fetch_add(1, Relaxed);
+                cgucache::note("cgucache-hitB", name);
+                return Some(f);
+            }
+            stored => {
+                if stored.is_none() {
+                    cgucache::MISSES.fetch_add(1, Relaxed);
+                    cgucache::note("cgucache-miss", name);
+                }
+                self.kb = Some(kb);
+                self.stored = stored;
+            }
+        }
+        None
+    }
+
+    /// Store the CGU's output, or in check mode compare it.
+    pub(crate) fn finish(self, name: &str, out: &Finished) {
+        cc_finish(name, self.kb.map(|k| (k, self.stored)), out);
+    }
+}
+
+/// Store a CGU's output under key B, or in check mode compare it with the
+/// stored one.
+fn cc_finish(name: &str, cc_b: Option<([u8; 32], Option<Finished>)>, out: &Finished) {
+    match cc_b {
+        Some((_, Some(stored))) => crate::cgucache::check_b(name, &stored, out),
+        Some((kb, None)) => crate::cgucache::put_b(&kb, out),
+        None => {}
     }
 }
 

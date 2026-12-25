@@ -29,7 +29,7 @@ Short answers:
 - **What a warm rebuild still pays is the IR passes**, 43.5 of about 62G
   (macOS). A CGU-level memo is the design that fits the pipeline as it is.
   - It is exact by construction if its key is complete.
-  - Design below. Nothing is built yet.
+  - Design below; built as `PLIRON_CGUCACHE=1` (`2026-12-25-cgu-tier.md`).
 
 ## 1. Why the large copies missed on every identical rebuild
 
@@ -225,6 +225,8 @@ profile, for example `[profile.dev] opt-level = 1`, a common choice. It is
 the "rebuild after a small edit" setting by definition.
 
 ## 4. Design: caching the IR passes
+
+Built the same day as `PLIRON_CGUCACHE=1`: `2026-12-25-cgu-tier.md`.
 
 **What is left warm.** After the two fixes and the compile tier, a warm rg
 rebuild on macOS is about 62G:
