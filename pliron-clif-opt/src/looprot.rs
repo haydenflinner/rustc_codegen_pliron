@@ -413,7 +413,7 @@ fn sink_to_latch(func: &mut Function, an: &mut crate::pipeline::Analysis, h: Blo
     moves.len()
 }
 
-/// `PLIRON_LOOPROT_SUCCSINK` (opt-in): before rotating, a pure header
+/// `PLIRON_LOOPROT_SUCCSINK` (default on for aarch64): before rotating, a pure header
 /// instruction whose every use lies in the region of one successor that
 /// only `h` enters moves to the top of that successor. Left in `h`, the
 /// rotation makes it a carried parameter recomputed in every latch copy:
@@ -909,7 +909,7 @@ fn rotate(
         }
     }
 
-    // `PLIRON_LOOPROT_XPRED` (opt-in): a pred of `succ[side]` inside the
+    // `PLIRON_LOOPROT_XPRED` (default on for aarch64): a pred of `succ[side]` inside the
     // other successor's region, neither `h` nor a latch: the second test of
     // a header chain. `take(n)` over a slice iterator, once `jtr0` threads
     // its `Option` join, is `h: n == 0 -> E` and `succ1: p == end -> E`, both

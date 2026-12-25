@@ -6549,9 +6549,12 @@ fn s_looprot(p: &mut Pipe, an: &mut Analysis) -> usize {
     if wasm_small_fn(p, an) {
         return 0;
     }
+    // `=0` turns each off on every target (the `_A64` default included).
     let chain = looprot::Chain {
-        xpred: on_or_a64(p, "PLIRON_LOOPROT_XPRED", "PLIRON_LOOPROT_XPRED_A64"),
-        succsink: on_or_a64(p, "PLIRON_LOOPROT_SUCCSINK", "PLIRON_LOOPROT_SUCCSINK_A64"),
+        xpred: pliron_cfg::pass_enabled("PLIRON_LOOPROT_XPRED")
+            && on_or_a64(p, "PLIRON_LOOPROT_XPRED", "PLIRON_LOOPROT_XPRED_A64"),
+        succsink: pliron_cfg::pass_enabled("PLIRON_LOOPROT_SUCCSINK")
+            && on_or_a64(p, "PLIRON_LOOPROT_SUCCSINK", "PLIRON_LOOPROT_SUCCSINK_A64"),
     };
     let k = looprot::run(&mut p.clctx.func, an, p.derived, p.prof, chain);
     p.dump("looprot");
@@ -7510,7 +7513,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // `p + i == p + n` into `i == n`, a compare on the join's parameter
         // that the entry guard and the latch test each decide (a loop that
         // `looprot` rotated around an inner loop's own guard).
-        // Opt-in: `PLIRON_JOINCMP_LATE=1` (any target), `_A64=1` (aarch64).
+        // Default on for aarch64 (`PLIRON_JOINCMP_LATE_A64`); `=1` any target, `=0` off.
         step(
             "joincmp2",
             "",
@@ -7866,7 +7869,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         step("sibcall", "", Gate::OptIn("PLIRON_SIBCALL"), s_sibcall).needs(shape::CALL),
         // Ahead of `panicstub` (which turns a cold site's operands into a
         // shared tail's parameters): cheap hot values a cold block reads
-        // are rebuilt there. Opt-in: `PLIRON_COLDREMAT=1` (any target), `_A64=1` (aarch64).
+        // are rebuilt there. Default on for aarch64 (`PLIRON_COLDREMAT_A64`); `=1` any target, `=0` off.
         step("coldremat", "coldremat", Gate::Env("PLIRON_COLDREMAT"), s_coldremat)
             .needs(shape::CALL),
         step("panicstub", "panicstub", Gate::OptIn("PLIRON_PANICSTUB"), s_panicstub)

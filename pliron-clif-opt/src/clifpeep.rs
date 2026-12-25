@@ -4210,8 +4210,8 @@ pub fn coldargs(func: &mut Function, copy: bool) -> usize {
     n
 }
 
-/// `PLIRON_COLDREMAT` (opt-in, step `coldremat` ahead of `panicstub`): a
-/// cold block's operand `a = op x, K` defined in a hot block (a slice
+/// `PLIRON_COLDREMAT` (default on for aarch64, step `coldremat` ahead of
+/// `panicstub`): a cold block's operand `a = op x, K` defined in a hot block (a slice
 /// bound's `i * 4` or `i * 4 + 4` that the panic reports) is rebuilt in the
 /// cold block from a disguised copy of `x`, so a hot `a` whose other uses
 /// fold into a shifted operand or an addressing mode dies: image's

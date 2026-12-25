@@ -972,6 +972,32 @@ time, memory, code size, stack frames) in ~20 min and writes
   instructions (the sort alone: no corpus function worse). Tests
   `aarch64_narrowadd.rs`, `editpair_sort.rs`;
   `docs/history/2026-12-25-fdeflate-narrowadd.md`.
+- `PLIRON_LOOPROT_XPRED`, `PLIRON_LOOPROT_SUCCSINK`, `PLIRON_JOINCMP_LATE`,
+  `PLIRON_COLDREMAT` (default on for an aarch64 build since 2026-12-25 as
+  `_A64`, `PLIRON_X=1` any target, `=0` off each; image's tap loops).
+  `XPRED` (`looprot::rotate`): a header whose exit is also entered from
+  inside the other successor's region (`take(n)` over a slice iterator,
+  after `jtr0`: `n == 0 -> E`, `p == end -> E`) rotates; the cross edge
+  passes that region's copy of what `E` reads (was `bail multipred`).
+  `SUCCSINK` (`sink_to_succ`): before that, pure header work used only
+  under the successor that leads into `E` moves there (single latch,
+  nothing the latch passes back), else it becomes a carried parameter
+  (`s = i << 2`: `rangechk` lost its fused check). `JOINCMP_LATE` (step
+  `joincmp2` after `cmpcancel`): `joincmp` where a strict order on the edge
+  (`i <u n`) also decides `i == n` (the rotated loop's inner guard:
+  pulldown's `escape_html_scalar` paid a `cmp; b.eq` per escape).
+  `COLDREMAT` (step `coldremat` ahead of `panicstub`): a cold block's
+  operand `x << K` (or another cheap op of a constant) defined in hot code
+  is rebuilt in the cold block when every hot use takes a shifted operand,
+  so the hot shift dies (the panic's start index: an `lsl` per tap in
+  `horizontal_sample`/`vertical_sample`). image exact 0.9684x -> 0.9420x,
+  macOS cycles 0.9850x -> 0.9736x; held-out compression -0.37%, pulldown
+  -0.12%, blind-sig -0.09%, html +0.10% (a cross edge's copies, a FASTCC
+  ripple); popular rayon -0.22%, httparse +0.37% after placement (store
+  pairing in `parse_headers_iter_uninit`), zstd +0.09%: accepted.
+  `clif-check` replays `bytescan` with `CLIF_CHECK_TABLES=<index>:<bytes>`
+  (a corpus does not record constant tables). Tests `looprot_xpred.rs`,
+  `coldremat.rs`, `joincmp.rs`; `docs/history/2026-12-25-symrow-rotation.md`.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
   measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is
   default on for aarch64 as `_A64` since 2026-12-25, see above). `NFOLD_EARLY`

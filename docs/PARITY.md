@@ -792,7 +792,7 @@ column; instructions take the minimum over rounds.
 | rayon (1 worker) | 1.102x | 1.043x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
 | ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x |
-| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§) |
+| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶) |
 | arrow (polars slot) | 1.355x | 1.010x | 1.311x |
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
@@ -881,6 +881,19 @@ instructions 0.9768x -> 0.9736x; cycles 0.9975x -> 0.9916x and wall
 fdeflate repro cycles 977M -> 884M (LLVM 890M). zstd -0.17%, held-out
 within 0.012% (blind-sig +0.06%, allocator noise), std corpus -72 and clcg
 -707 static instructions.
+
+¶ 2026-12-25 (`docs/history/2026-12-25-symrow-rotation.md`):
+`PLIRON_LOOPROT_XPRED_A64`, `PLIRON_LOOPROT_SUCCSINK_A64`,
+`PLIRON_JOINCMP_LATE_A64`, `PLIRON_COLDREMAT_A64` (default on): the
+`take(n)` tap loop of `filter_symmetric_row` rotates around its two-test
+header, and the panic's start index no longer keeps an `lsl` per tap in
+the samplers. image exact 0.9684x -> **0.9420x** (`horizontal_sample`
+-2.81M, `vertical_sample` -2.71M, `filter_symmetric_row` -0.70M), macOS
+instructions 0.9751x -> 0.9486x, cycles 0.9850x -> **0.9736x**, wall
+0.9839x -> 0.9701x (load average 22-25, the default in the same run).
+Held-out compression -0.37%, pulldown -0.12%, blind-sig -0.09%, html
++0.10% (accepted); rayon -0.22%, httparse +0.37% after placement
+(accepted), zstd +0.09%.
 
 The table at `81ff714a` (2026-12-23, the interleave flip):
 

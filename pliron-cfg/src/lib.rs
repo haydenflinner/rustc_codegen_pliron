@@ -221,6 +221,20 @@ pub const DEFAULT_ON: &[&str] = &[
     // op it keeps (alone it adds one); `PLIRON_RECASSOC=1` on any target,
     // `=0` off.
     "PLIRON_RECASSOC_A64",
+    // 2026-12-25 (`docs/history/2026-12-25-symrow-rotation.md`): image's
+    // tap loops. `looprot` rotates a two-test header chain whose exit the
+    // second test also enters (`XPRED`), sinking header work used only under
+    // that test first (`SUCCSINK`); `joincmp2` after `cmpcancel` decides the
+    // rotated guard `i == n` from `i <u n` on each edge (`JOINCMP_LATE`); a
+    // cold block rebuilds a hot `x << K` whose hot uses take a shifted
+    // operand (`COLDREMAT`). image exact 0.9684x -> 0.9420x, macOS cycles
+    // 0.9850x -> 0.9736x; held-out compression -0.37%, pulldown -0.12%,
+    // html +0.10% and httparse +0.37% non-placement (accepted). Read on
+    // aarch64, `PLIRON_X=1` any target, `=0` off each.
+    "PLIRON_LOOPROT_XPRED_A64",
+    "PLIRON_LOOPROT_SUCCSINK_A64",
+    "PLIRON_JOINCMP_LATE_A64",
+    "PLIRON_COLDREMAT_A64",
     // 2026-12-23 (`docs/history/2026-12-23-paeth-ehcatch.md`): `slprec`
     // packs png's serial Paeth unfilter across channels, as LLVM's SLP does
     // (image exact 1.6232x -> 1.5218x; nothing else fires). Read only on
