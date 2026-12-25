@@ -1071,6 +1071,12 @@ time, memory, code size, stack frames) in ~20 min and writes
   instruction; held-out regex -17.9k, blind-sig +0.22% (placement: its
   hot functions are byte-identical). Stanza `partslot`;
   `docs/history/2026-12-25-tokio-undefmemset.md` §5.
+- `PLIRON_A64_TLSOUT=1` (opt-in, 2026-12-25; vendored aarch64,
+  `ElfTlsGetAddrOut`) — the ELF TLSDESC sequence adds the thread pointer
+  into a free register, not x0 (a TLS address live past a call took a
+  `mov x20, x0`). tokio exact 1.1889x -> 1.1860x; the other popular crates
+  and held-out flat. Test `aarch64_tlsout.rs`;
+  `docs/history/2026-12-25-tokio-undefmemset.md` §8.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
   measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is
   default on for aarch64 as `_A64` since 2026-12-25, see above). `NFOLD_EARLY`

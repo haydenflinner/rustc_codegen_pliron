@@ -144,3 +144,27 @@ know the `Result`'s variant either, so "the site knows the discriminant"
 
 `PLIRON_PARTINLINE_SLOT` default on (`DEFAULT_ON`), `=0` off; the numbers
 are §5's. Not run: the crates matrix (same as the `UNDEFMEMSET` flip).
+
+## 8. The TLSDESC `mov`
+
+On today's main (`cdd177e3`, `PLIRON_INLINE_SLOTFLOW` default on) tokio
+is 1.1889x. SLOTFLOW added +1.14M over §5's 1.1847x, and csv +1.34M.
+
+`TaskIdGuard::enter` is 18 instructions to LLVM's 17. The difference is a
+`mov x20, x0` after the TLS sequence. Our ELF TLSDESC pseudo-instruction
+ended in `add x0, x0, tmp`, its result fixed in x0, and the address is
+needed past a call (the lazy-init path). In tokio, 17 of the 40 sequences
+are followed by such a `mov`: 746k executions.
+
+`PLIRON_A64_TLSOUT=1` (vendored, `ElfTlsGetAddrOut`): the last `add`
+writes any register but x0 and `tmp`.
+
+Results:
+- tokio exact 1.1889x -> **1.1860x** (-0.79M);
+- the other popular crates are equal to the instruction (five
+  byte-identical), and checksums are equal;
+- held-out is flat (blind-sig +0.049%, protobuf +0.004%, the rest within
+  0.002%).
+
+Test `aarch64_tlsout.rs`: the result register is not x0, no `mov` follows,
+and both accesses use the result register. It fails without the knob.

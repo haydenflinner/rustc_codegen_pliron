@@ -4782,8 +4782,19 @@ impl MachInstEmit for Inst {
                 ref symbol,
                 rd,
                 tmp,
+            }
+            | &Inst::ElfTlsGetAddrOut {
+                ref symbol,
+                rd,
+                tmp,
+                ..
             } => {
                 assert_eq!(xreg(0), rd.to_reg());
+                // PLIRON (`PLIRON_A64_TLSOUT`): the last `add` writes `out`.
+                let out = match self {
+                    &Inst::ElfTlsGetAddrOut { out, .. } => out,
+                    _ => rd,
+                };
 
                 // See the original proposal for TLSDESC.
                 // http://www.fsfla.org/~lxoliva/writeups/TLS/paper-lk2006.pdf
@@ -4833,11 +4844,11 @@ impl MachInstEmit for Inst {
                 // mrs tmp, tpidr_el0
                 sink.put4(0xd53bd040 | machreg_to_gpr(tmp.to_reg()));
 
-                // add x0, x0, tmp
+                // add out, x0, tmp (`out` is x0 but under `PLIRON_A64_TLSOUT`)
                 Inst::AluRRR {
                     alu_op: ALUOp::Add,
                     size: OperandSize::Size64,
-                    rd,
+                    rd: out,
                     rn: rd.to_reg(),
                     rm: tmp.to_reg(),
                 }

@@ -5786,6 +5786,20 @@ cheaper `isub` changed if-conversion: rayon's `partition_in_blocks` made
 its block-end pointer steps branchless (+0.09%). Test
 `pliron-clif-opt/tests/aarch64_negshl.rs`.
 
+## The TLSDESC result in a free register (2026-12-25, `PLIRON_A64_TLSOUT=1`, opt-in)
+
+`isa/aarch64/inst.isle` (`MInst.ElfTlsGetAddrOut`, a rule ahead of
+`elf_tls_get_addr`), `inst/mod.rs` (operands: x0 a fixed def as before,
+`out` a late def), `inst/emit.rs` (the last `add` writes `out`),
+`lower/isle.rs` (`pliron_a64_tlsout`): the ELF TLSDESC sequence ended in
+`add x0, x0, tmp`, its result fixed in x0, so a thread-local address
+needed past a call took a `mov x20, x0` after it (tokio's `TaskIdGuard`,
+coop budget and context accesses: 17 of its 40 sequences, 746k executions).
+LLVM adds into the register it wants. Under the knob the `add` writes any
+register but x0 and `tmp`; x0 stays the descriptor call's result (the
+linker's TLSDESC relaxation only rewrites the first four instructions).
+Test `pliron-clif-opt/tests/aarch64_tlsout.rs`.
+
 ## Shuffles without SSSE3 (2026-12-25, `PLIRON_X64_SSE2SHUF`, default on since then, `=0` off)
 
 `isa/x64/lower.isle` (rules ahead of the generic `shuffle` lowering),

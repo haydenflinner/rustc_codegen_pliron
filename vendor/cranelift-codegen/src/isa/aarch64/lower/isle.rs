@@ -2337,13 +2337,21 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         SImm9::maybe_from_i64(off).is_some() || UImm12Scaled::maybe_from_i64(off, ty).is_some()
     }
 
-    /// PLIRON (`PLIRON_PAIRWISE_ISLE`, default on, `=0` off): `umax`/`iadd` of a vector's even
-    /// and odd lanes (`uzp1`/`uzp2` shuffles) as one `umaxp`/`addp`.
+    /// PLIRON (`PLIRON_A64_NEGSHL`, default on, `=0` off): `x + (-y << k)` as `sub x, y, lsl k`.
     fn pliron_a64_negshl(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("PLIRON_A64_NEGSHL").as_deref() != Ok("0"))
     }
 
+    /// PLIRON (`PLIRON_A64_TLSOUT=1`, opt-in): the ELF TLSDESC sequence adds the
+    /// thread pointer into a free register (`ElfTlsGetAddrOut`), not x0.
+    fn pliron_a64_tlsout(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_TLSOUT").as_deref() == Ok("1"))
+    }
+
+    /// PLIRON (`PLIRON_PAIRWISE_ISLE`, default on, `=0` off): `umax`/`iadd` of a vector's even
+    /// and odd lanes (`uzp1`/`uzp2` shuffles) as one `umaxp`/`addp`.
     fn pliron_pairwise_isle(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("PLIRON_PAIRWISE_ISLE").as_deref() != Ok("0"))

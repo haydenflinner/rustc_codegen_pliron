@@ -1193,6 +1193,16 @@
         (rd WritableReg)
         (tmp WritableReg))
 
+       ;; PLIRON (`PLIRON_A64_TLSOUT`): `ElfTlsGetAddr` whose last `add` of the
+       ;; thread pointer writes `out`, any register, instead of x0 (`rd`, the
+       ;; descriptor call's fixed result, is then dead). LLVM's form: the
+       ;; result needs no `mov` out of x0.
+       (ElfTlsGetAddrOut
+        (symbol BoxExternalName)
+        (rd WritableReg)
+        (tmp WritableReg)
+        (out WritableReg))
+
        (MachOTlsGetAddr
         (symbol ExternalName)
         (rd WritableReg))
@@ -5700,6 +5710,15 @@
 ;; Helper for emitting ElfTlsGetAddr.
 (attr elf_tls_get_addr (veri chain))
 (decl elf_tls_get_addr (ExternalName) Reg)
+(decl pure pliron_a64_tlsout () bool)
+(extern constructor pliron_a64_tlsout pliron_a64_tlsout)
+(rule 1 (elf_tls_get_addr name)
+      (if-let true (pliron_a64_tlsout))
+      (let ((dst WritableReg (temp_writable_reg $I64))
+            (tmp WritableReg (temp_writable_reg $I64))
+            (out WritableReg (temp_writable_reg $I64))
+            (_ Unit (emit (MInst.ElfTlsGetAddrOut (box_external_name name) dst tmp out))))
+        out))
 (rule (elf_tls_get_addr name)
       (let ((dst WritableReg (temp_writable_reg $I64))
             (tmp WritableReg (temp_writable_reg $I64))

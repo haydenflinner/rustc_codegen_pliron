@@ -1180,6 +1180,13 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             collector.reg_fixed_def(rd, regs::xreg(0));
             collector.reg_early_def(tmp);
         }
+        Inst::ElfTlsGetAddrOut { rd, tmp, out, .. } => {
+            // As `ElfTlsGetAddr`, plus `out`: a late def, so never x0 (the
+            // fixed def) or `tmp` (an early def).
+            collector.reg_fixed_def(rd, regs::xreg(0));
+            collector.reg_early_def(tmp);
+            collector.reg_def(out);
+        }
         Inst::MachOTlsGetAddr { rd, .. } => {
             collector.reg_fixed_def(rd, regs::xreg(0));
             let mut clobbers =
@@ -1471,6 +1478,7 @@ impl MachInst for Inst {
             Inst::Call { .. }
             | Inst::CallInd { .. }
             | Inst::ElfTlsGetAddr { .. }
+            | Inst::ElfTlsGetAddrOut { .. }
             | Inst::MachOTlsGetAddr { .. } => CallType::Regular,
 
             Inst::ReturnCall { .. } | Inst::ReturnCallInd { .. } => CallType::TailCall,
@@ -4121,6 +4129,17 @@ impl Inst {
                 let rd = pretty_print_reg(rd.to_reg());
                 let tmp = pretty_print_reg(tmp.to_reg());
                 format!("elf_tls_get_addr {}, {}, {}", rd, tmp, symbol.display(None))
+            }
+            &Inst::ElfTlsGetAddrOut {
+                ref symbol,
+                rd,
+                tmp,
+                out,
+            } => {
+                let rd = pretty_print_reg(rd.to_reg());
+                let tmp = pretty_print_reg(tmp.to_reg());
+                let out = pretty_print_reg(out.to_reg());
+                format!("elf_tls_get_addr_out {}, {}, {}, {}", out, rd, tmp, symbol.display(None))
             }
             &Inst::MachOTlsGetAddr { ref symbol, rd } => {
                 let rd = pretty_print_reg(rd.to_reg());
