@@ -40,6 +40,17 @@ pub fn facts(func: &Function) -> Facts {
 /// (`dse`, `celim`) shouldn't pay for a second `with_function`.
 // r[impl clif.phiweb]
 pub fn facts_cfg(func: &Function, cfg: &ControlFlowGraph) -> Facts {
+    facts_impl(func, cfg, true)
+}
+
+/// `facts_cfg` without `detail` (left empty): for `alias_of` and
+/// `canon_map_facts`, which read only `edge` and `blocked`, so the
+/// per-param edge lists are not built.
+fn edge_facts_cfg(func: &Function, cfg: &ControlFlowGraph) -> Facts {
+    facts_impl(func, cfg, false)
+}
+
+fn facts_impl(func: &Function, cfg: &ControlFlowGraph, detail: bool) -> Facts {
     let Some(entry) = func.layout.entry_block() else {
         return Facts {
             edge: Vec::new(),
@@ -66,7 +77,11 @@ pub fn facts_cfg(func: &Function, cfg: &ControlFlowGraph) -> Facts {
     let mut f = Facts {
         edge: Vec::with_capacity(nb),
         blocked: Vec::new(),
-        detail: FxHashMap::with_capacity_and_hasher(nb / 2, Default::default()),
+        detail: if detail {
+            FxHashMap::with_capacity_and_hasher(nb / 2, Default::default())
+        } else {
+            FxHashMap::default()
+        },
     };
     // Layout order (not the `reach` set's iteration order) keeps `edge`
     // and `detail` deterministic — `acc_leaves`'s leaf order feeds
@@ -93,7 +108,9 @@ pub fn facts_cfg(func: &Function, cfg: &ControlFlowGraph) -> Facts {
                             let v = func.dfg.resolve_aliases(v);
                             if v != p {
                                 f.edge.push((p, v));
-                                f.detail.entry(p).or_default().push((i, slot, b, v));
+                                if detail {
+                                    f.detail.entry(p).or_default().push((i, slot, b, v));
+                                }
                             }
                         }
                         _ => f.blocked.push(p),
@@ -136,12 +153,12 @@ pub fn alias_of(f: &Facts) -> VMap< Value> {
 
 /// The alias relation alone — `param_src`'s job.
 pub fn alias_map(func: &Function) -> VMap< Value> {
-    alias_of(&facts(func))
+    alias_of(&edge_facts_cfg(func, &ControlFlowGraph::with_function(func)))
 }
 
 /// `alias_map` over a caller-built CFG.
 pub fn alias_map_cfg(func: &Function, cfg: &ControlFlowGraph) -> VMap< Value> {
-    alias_of(&facts_cfg(func, cfg))
+    alias_of(&edge_facts_cfg(func, cfg))
 }
 
 /// Param → its web's canonical representative (the transitive uniform
@@ -154,7 +171,7 @@ pub fn canon_map(func: &Function) -> VMap< Value> {
 
 /// `canon_map` over a caller-built CFG.
 pub fn canon_map_cfg(func: &Function, cfg: &ControlFlowGraph) -> VMap< Value> {
-    canon_map_facts(&facts_cfg(func, cfg))
+    canon_map_facts(&edge_facts_cfg(func, cfg))
 }
 
 /// `canon_map_cfg` over caller-supplied edge facts — the same `Facts`
