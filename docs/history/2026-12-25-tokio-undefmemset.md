@@ -255,3 +255,9 @@ Against today's default (TLSOUT, §9), `=2` is:
 Test `aarch64_swframe2.rs` (a call with no value live across it). It fails
 under `=1`. The `shrinkwrap` stanza has `=2` legs and `unwind.rs` at 0, 1
 and 2.
+
+## 12. Flip
+
+`PLIRON_SHRINKWRAP_FRAME` defaults to `2`. `=1` is the first mode and `=0`
+keeps the record at the entry. It is listed in the `DEFAULT_ON` doc
+comment. The numbers are §11's.

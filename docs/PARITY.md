@@ -791,13 +791,13 @@ column; instructions take the minimum over rounds.
 | ripgrep | 1.032x | 0.991x | 1.093x |
 | rayon (1 worker) | 1.102x | 1.043x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
-| ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x |
+| ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x (1.130x at `e3c71e43`, **1.125x**♭) |
 | image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶) |
 | arrow (polars slot) | 1.355x | 1.010x | 1.311x (1.308x at `6e3202ec`, **1.300x**♯) |
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
 | httparse | 1.173x | 0.943x | 1.187x |
-| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, **1.186x**♭) |
+| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, **1.174x**♭) |
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
 (1.082x), exact **1.142x** (1.177x). Only image's code moved (exact
@@ -918,7 +918,14 @@ tokio's empty `[Waker]` drops (225,602 calls) skip the call: **1.1847x**;
 the other popular crates equal to the instruction, held-out regex -17.9k.
 `PLIRON_INLINE_SLOTFLOW` (another lane, default on) then cost tokio +1.14M
 (1.1889x), and `PLIRON_A64_TLSOUT` (default on: the TLSDESC result in a
-free register, no `mov` out of x0) took 0.79M back: **1.1860x**.
+free register, no `mov` out of x0) took 0.79M back: **1.1860x**. Then
+`PLIRON_SHRINKWRAP_FRAME` (default `2`): shrink-wrapping moves the frame
+record with the callee saves, and also places it in functions whose frame
+is the record alone, so an early return is a bare `ret`
+(`<RestoreOnPending as Drop>::drop` returns at once on 440k of 560k
+calls): tokio **1.1741x** (-3.28M), zstd 1.1304x -> **1.1245x**; the
+other six popular crates equal, held-out pulldown -0.115%, html -0.091%,
+protobuf -0.092%, blind-sig -0.066%, none worse.
 tokio was 1.242x at the 2026-12-22 attribution. Left: `ResetGuard`'s
 glue (`PLIRON_INLINE_CAPSAVE=1` gets tokio -3.84M for csv +0.40%), the
 task-id and coop budget TLS rows.

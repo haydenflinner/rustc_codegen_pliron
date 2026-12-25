@@ -5800,7 +5800,7 @@ register but x0 and `tmp`; x0 stays the descriptor call's result (the
 linker's TLSDESC relaxation only rewrites the first four instructions).
 Test `pliron-clif-opt/tests/aarch64_tlsout.rs`.
 
-## Shrink-wrapping the frame record (2026-12-25, `PLIRON_SHRINKWRAP_FRAME=1`, opt-in)
+## Shrink-wrapping the frame record (2026-12-25, `PLIRON_SHRINKWRAP_FRAME`, default `2` since then, `=0` off)
 
 `machinst/vcode.rs` (`pliron_shrink_wrap` returns the split, emission at the
 entry, the save block and the returns outside it), `machinst/abi.rs`

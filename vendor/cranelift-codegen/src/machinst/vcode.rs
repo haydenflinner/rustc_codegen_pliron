@@ -763,10 +763,12 @@ impl<I: VCodeInst> VCode<I> {
             return None;
         }
         static FRAME: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        // Default `2` since 2026-12-25; `=1` record moves only where saves do,
+        // `=0` the record stays at the entry.
         let frame_mode = *FRAME.get_or_init(|| match std::env::var("PLIRON_SHRINKWRAP_FRAME").as_deref() {
+            Ok("0") => 0,
             Ok("1") => 1,
-            Ok("2") => 2,
-            _ => 0,
+            _ => 2,
         });
         let fl = self.abi.frame_layout();
         // Nothing but the frame record to place: only `=2` moves it.

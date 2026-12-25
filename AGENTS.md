@@ -1437,8 +1437,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   `PLIRON_SHRINKWRAP_FNS=lo..hi` limits it to functions whose content
   hash is in range (bisecting; `PLIRON_SHRINKWRAP_DEBUG` prints hashes).
   Stanza `shrinkwrap`; PARITY item 10. The frame record stayed at the
-  entry: `PLIRON_SHRINKWRAP_FRAME=1` (opt-in, 2026-12-25) moves it to the
-  save block too, and a return before it is a bare `ret` (not with pointer
+  entry: `PLIRON_SHRINKWRAP_FRAME` (default `2` since 2026-12-25, `=0`
+  off, `=1` only where callee saves move) moves it to the save block too, and a return before it is a bare `ret` (not with pointer
   authentication, stack arguments, or fp/lr allocated before the save
   block). tokio's `<RestoreOnPending as Drop>::drop` returns at once on
   440k of 560k calls through `stp x29, x30; mov x29, sp; .. ldp; ret`
