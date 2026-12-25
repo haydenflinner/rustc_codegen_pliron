@@ -3244,13 +3244,18 @@ fn forward_single_store_d(
     // undefined bytes, which the single stored value refines.
     let skip_markers = crate::env_is("PLIRON_LTUNDEF", "1");
     let mut n = 0;
+    let mut ubuf = Vec::new();
     for op in allocs {
         let (mut store, mut loads, mut geps, mut ok) = (None, Vec::new(), Vec::new(), true);
         let mut work = vec![op.deref(ctx).get_result(ctx, 0)];
-        let mut ubuf = Vec::new();
-        while let Some(p) = work.pop() {
+        // The walk stops at the first use that disqualifies the alloca:
+        // nothing it gathered is read once `ok` is false.
+        'walk: while let Some(p) = work.pop() {
             p.uses_into(ctx, &mut ubuf);
             for u in ubuf.iter().copied() {
+                if !ok {
+                    break 'walk;
+                }
                 let o = u.user_op();
                 ok &= !st.volatile.contains(o)
                     && if Operation::is_op::<StoreOp>(o, ctx) && u.find_index(ctx) == 1 {
