@@ -816,7 +816,7 @@ column; instructions take the minimum over rounds.
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
 | httparse | 1.173x | 0.943x | 1.187x |
-| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, **1.174x**♭) |
+| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, **1.1737x**♭) |
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
 (1.082x), exact **1.142x** (1.177x). Only image's code moved (exact
@@ -944,7 +944,9 @@ is the record alone, so an early return is a bare `ret`
 (`<RestoreOnPending as Drop>::drop` returns at once on 440k of 560k
 calls): tokio **1.1741x** (-3.28M), zstd 1.1304x -> **1.1245x**; the
 other six popular crates equal, held-out pulldown -0.115%, html -0.091%,
-protobuf -0.092%, blind-sig -0.066%, none worse.
+protobuf -0.092%, blind-sig -0.066%, none worse. `PLIRON_A64_ISB`
+(default on): `spin_loop` is an inline `isb`, not a stub call: tokio
+**1.1737x**, the rest byte-identical or equal.
 tokio was 1.242x at the 2026-12-22 attribution. Left: `ResetGuard`'s
 glue (`PLIRON_INLINE_CAPSAVE=1` gets tokio -3.84M for csv +0.40%), the
 task-id and coop budget TLS rows.

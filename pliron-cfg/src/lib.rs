@@ -2335,6 +2335,12 @@ pub const DEFAULT_ON: &[&str] = &[
     // held-out regex -17.9k, blind-sig +0.22% (placement). Stanza
     // `partslot`. Off switch: `PLIRON_PARTINLINE_SLOT=0`.
     "PLIRON_PARTINLINE_SLOT",
+    // 2026-12-25 (same note, §14): `core::hint::spin_loop` on aarch64 is
+    // one inline `isb` (CLIF `a64_isb`), not a call to the asm stub that
+    // made every spinning function a non-leaf. tokio exact 1.1741x ->
+    // 1.1737x; the other popular crates equal, held-out `.text`
+    // byte-identical. Stanza `a64isb`. Off switch: `PLIRON_A64_ISB=0`.
+    "PLIRON_A64_ISB",
 ];
 
 /// Valued defaults: an unset variable reads as the given string.
