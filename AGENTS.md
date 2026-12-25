@@ -1443,7 +1443,13 @@ time, memory, code size, stack frames) in ~20 min and writes
   `detcheck.py`, `run.py`'s determinism suite, the `test.sh` legs that
   compare builds) pass `PLIRON_CGUCACHE=0` unless asked for the tier.
   `PLIRON_CGUCACHE_CHECK=1` is the oracle (every CGU recomputed and
-  compared with its entries; a difference panics); `PLIRON_CGUCACHE_PARTS=1`
+  compared with its entries; a difference panics). Unconditionally, a
+  staged CGU's adopt returns the digest of what it read, and an output
+  whose digest differs from key B's is not stored (`races=` on the stats
+  line; CHECK panics). Chunks are numbered from `cgupool::CHUNK_ORD0` (1)
+  and adopt from it: at 0 they shared the allocator shim's ordinal and
+  followed thread timing (`PLIRON_TEST_SHIM_LATE=1` holds the shim back;
+  leg `shimlate`); `PLIRON_CGUCACHE_PARTS=1`
   traces each CGU's key parts (which part moved after an edit). Probes, for
   the stanza only: `PLIRON_UNSAFE_CGUCACHE_NOIR=1` (key A without the IR),
   `PLIRON_UNSAFE_CGUCACHE_NODIGEST=1` (key B without the digest),
@@ -1461,7 +1467,7 @@ time, memory, code size, stack frames) in ~20 min and writes
   +1.7% (Linux), peak RSS +0..1.4%. Flipped on the tier-2 crate matrix
   (tier on, then under CHECK) and edit sweeps of seven kinds on rg and syn,
   macOS and Linux, every object equal to a tier-off build. Stanza
-  `cgucache` (legs `pool`, `poolx`, `chunk`, `chunks`, `g` (16 CGUs at `-g`, two edits) and
+  `cgucache` (legs `pool`, `poolx`, `chunk`, `chunks`, `shimlate`, `g` (16 CGUs at `-g`, two edits) and
   `slrank`; the three probes must fail it);
   `docs/history/2026-12-25-cgu-tier.md` §7.
 - `PLIRON_PIPECACHE` (cache configuration, not keyed; default `opt` since

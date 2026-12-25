@@ -1642,6 +1642,28 @@ t_cgucache() {
       echo "cgucache-$leg: the oracle did not panic on a stale key B" >&2; return 1
     fi
   done
+  # Leg `shimlate`: the chunked path under PLIRON_TEST_SHIM_LATE=1 (the
+  # allocator shim's pool job publishes its facts only after a chunk has).
+  # Chunks numbered from 0 shared ordinal 0 with the shim, so a late shim
+  # overwrote chunk0's facts and chunk1 adopted the shim's: a compile that
+  # followed thread timing, and under the tier a key B miss (the flake of
+  # 2026-12-25) or an entry stored under a digest its adopt did not read.
+  # The late build must equal the default one, chunk by chunk import counts
+  # included, and the shim must really have published after chunk0.
+  d=$out/cgucache-shimlate
+  rm -rf $d && mkdir -p $d/base $d/late
+  local v
+  for v in base late; do
+    env $([ $v = late ] && echo PLIRON_TEST_SHIM_LATE=1) PLIRON_CGUCACHE=0 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=3 \
+      PLIRON_REPART_STABLE=1 PLIRON_TRACE=pliron::stats \
+      rustc $BE --edition 2024 -O -C codegen-units=1 -o $d/$v/m tests/std/main.rs 2> $d/$v.log || return 1
+    grep -oE "xfacts [^ ]*chunk[0-9]+: imported [0-9]+" $d/$v.log | sort > $d/$v.imp
+  done
+  grep -nE "xfacts (: |[^ ]*chunk0: )published" $d/late.log | head -1 | grep -q chunk0 \
+    || { echo "cgucache-shimlate: the shim published ahead of chunk0: the hook did not hold it" >&2; return 1; }
+  [ -s $d/base.imp ] && cmp -s $d/base.imp $d/late.imp \
+    || { echo "cgucache-shimlate: a late shim changed what the chunks adopt: $(paste -d' ' $d/base.imp $d/late.imp | tr '\n' ';')" >&2; return 1; }
+  cmp -s $d/base/m $d/late/m || { echo "cgucache-shimlate: a late shim changed the binary" >&2; return 1; }
   # Leg `g`: -g (16 CGUs, the pool). Edit 1 renames `a::f`'s parameter
   # (`x` -> `xx`): only DWARF changes (a name and columns). Edit 2 puts a
   # blank line on top, which moves every line. After each, every CGU

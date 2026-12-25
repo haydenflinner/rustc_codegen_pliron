@@ -115,6 +115,9 @@ pub(crate) static MISSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BYPASSED: AtomicU64 = AtomicU64::new(0);
 /// Entries the oracle compared with a fresh run (both stages).
 pub(crate) static CHECKED: AtomicU64 = AtomicU64::new(0);
+/// Outputs not stored because their adopt read other facts than key B's
+/// digest (`cgupool::cc_finish`); always 0 in a correct schedule.
+pub(crate) static RACES: AtomicU64 = AtomicU64::new(0);
 
 /// The tier is on for this process.
 pub(crate) fn on() -> bool {
@@ -692,11 +695,12 @@ pub(crate) fn note(what: &str, name: &str) {
 /// One line of counters.
 pub(crate) fn stats_line() -> String {
     format!(
-        "cgucache hitsA={} hitsB={} misses={} bypassed={} checked={}",
+        "cgucache hitsA={} hitsB={} misses={} bypassed={} checked={} races={}",
         HITS_A.load(Relaxed),
         HITS_B.load(Relaxed),
         MISSES.load(Relaxed),
         BYPASSED.load(Relaxed),
-        CHECKED.load(Relaxed)
+        CHECKED.load(Relaxed),
+        RACES.load(Relaxed)
     )
 }

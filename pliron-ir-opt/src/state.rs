@@ -1317,6 +1317,8 @@ struct GlobalFacts {
     by_ord: std::collections::BTreeMap<u32, CguFacts>,
     /// Next ordinal for the serial path (`share_facts`).
     next_ord: u32,
+    /// Publishes since the last reset (`PLIRON_TEST_SHIM_LATE` waits on it).
+    publishes: u64,
     /// The crate-wide capture solve over every ordinal's summaries
     /// (`PLIRON_NOCAPSUM`): computed once, by the first `facts_adopt_all`,
     /// which runs behind the LTO barrier with every CGU published.
@@ -1453,6 +1455,12 @@ impl State {
         let cf = self.facts_build(ctx);
         let mut g = GLOBAL_FACTS.lock().unwrap_or_else(|e| e.into_inner());
         g.by_ord.insert(ord, cf);
+        g.publishes += 1;
+    }
+
+    /// How many publishes the facts table took since its last reset.
+    pub fn facts_publishes() -> u64 {
+        GLOBAL_FACTS.lock().unwrap_or_else(|e| e.into_inner()).publishes
     }
 
     /// The facts [`State::facts_publish`] would publish for this CGU.
@@ -1492,7 +1500,23 @@ impl State {
     /// the same adopt set serial codegen produces.
     // r[impl par.facts.prefix]
     pub fn facts_adopt(&mut self, ctx: &Context, ord: u32) {
-        self.facts_adopt_from(ctx, ord, false)
+        self.facts_adopt_from(ctx, 0, ord, false);
+    }
+
+    /// [`State::facts_adopt_since`] that also returns
+    /// [`State::adopt_digest_since`] of what it read, from the very merge
+    /// it adopted (the CGU tier compares it with the digest in key B).
+    pub fn facts_adopt_digest(&mut self, ctx: &Context, lo: u32, ord: u32) -> Vec<u8> {
+        let queries = self.adopt_queries(ctx);
+        self.facts_adopt_from(ctx, lo, ord, false).digest(&queries)
+    }
+
+    /// [`State::facts_adopt`] over ordinals `lo..ord` only. The chunked
+    /// path (`finish_module_chunk`) numbers its chunks from 1 and adopts
+    /// from 1: the allocator shim publishes ordinal 0 from a pool worker
+    /// at a time no chunk waits for.
+    pub fn facts_adopt_since(&mut self, ctx: &Context, lo: u32, ord: u32) {
+        self.facts_adopt_from(ctx, lo, ord, false);
     }
 
     /// `PLIRON_XFACTS_ALL` (two-phase facts): adopt from every other
@@ -1500,18 +1524,18 @@ impl State {
     /// every CGU has published — the caller runs it behind rustc's
     /// thin-local LTO barrier, after every module's `optimize`.
     pub fn facts_adopt_all(&mut self, ctx: &Context, ord: u32) {
-        self.facts_adopt_from(ctx, ord, true)
+        self.facts_adopt_from(ctx, 0, ord, true);
     }
 
     // r[impl par.facts.agree]
-    fn facts_adopt_from(&mut self, ctx: &Context, ord: u32, all: bool) {
+    fn facts_adopt_from(&mut self, ctx: &Context, lo: u32, ord: u32, all: bool) -> CguFacts {
         let filt = pliron_cfg::env_get("PLIRON_STATS_XCGU").unwrap_or("");
         let mut g = CguFacts::default();
         let mut solved: Option<FxHashMap<CopyKey, FxHashSet<u32>>> = None;
         {
             let mut global = GLOBAL_FACTS.lock().unwrap_or_else(|e| e.into_inner());
             for (&o, cf) in global.by_ord.iter() {
-                if o < ord || (all && o != ord) {
+                if (lo..ord).contains(&o) || (all && o != ord) {
                     g.merge(cf);
                 }
             }
@@ -1593,6 +1617,7 @@ impl State {
             tracing::info!(target: "pliron::stats",
                 "xfacts {}: imported {imported}", self.cgu);
         }
+        g
     }
 }
 
@@ -1764,11 +1789,9 @@ impl State {
         let Some(cf) = CguFacts::decode(bytes) else {
             return false;
         };
-        GLOBAL_FACTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .by_ord
-            .insert(ord, cf);
+        let mut g = GLOBAL_FACTS.lock().unwrap_or_else(|e| e.into_inner());
+        g.by_ord.insert(ord, cf);
+        g.publishes += 1;
         true
     }
 
@@ -1787,10 +1810,15 @@ impl State {
     /// to the State a function of these and of the State it starts from.
     /// Call only once the ordinals adopt waits for have published.
     pub fn adopt_digest(queries: &[(String, String)], ord: u32) -> Vec<u8> {
+        Self::adopt_digest_since(queries, 0, ord)
+    }
+
+    /// [`State::adopt_digest`] for [`State::facts_adopt_since`].
+    pub fn adopt_digest_since(queries: &[(String, String)], lo: u32, ord: u32) -> Vec<u8> {
         let mut g = CguFacts::default();
         {
             let global = GLOBAL_FACTS.lock().unwrap_or_else(|e| e.into_inner());
-            for (_, cf) in global.by_ord.range(..ord) {
+            for (_, cf) in global.by_ord.range(lo..ord.max(lo)) {
                 g.merge(cf);
             }
         }

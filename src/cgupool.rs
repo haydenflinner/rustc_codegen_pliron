@@ -1459,6 +1459,9 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
     match job.step {
         Step::A => {
             pliron_cfg::mark(&format!("stageA+ {} ord={}", job.name, job.ord));
+            if job.ord == 0 && pliron_cfg::env_is("PLIRON_TEST_SHIM_LATE", "1") {
+                shim_late();
+            }
             replicate_share(&mut job);
             let mut cc = cc_begin(&job, crate::cgucache::Mode::Staged);
             if let Some(c) = cc.as_mut()
@@ -1620,11 +1623,11 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                         crate::cgucache::note("cgucache-hitB", &job.name);
                         return RunOut::Done { key: job.key, out: f };
                     }
-                    cc_b = Some((kb, Some(f)));
+                    cc_b = Some(CcB { kb, digest: Some(digest), stored: Some(f) });
                 } else {
                     crate::cgucache::MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     crate::cgucache::note("cgucache-miss", &job.name);
-                    cc_b = Some((kb, None));
+                    cc_b = Some(CcB { kb, digest: Some(digest), stored: None });
                 }
                 if c.skipped {
                     // Entry A without entry B: stage A's work after all, its
@@ -1658,13 +1661,24 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
             let _siro = tracing::info_span!(target: "pliron::phase", "iropt").entered();
             let _pgiro = prof.generic_activity("pliron_iropt");
             let t = std::time::Instant::now();
+            // Under the CGU tier the adopt returns the digest of what it
+            // read, for `cc_finish` to hold against key B's.
+            let adopted = match &cc_b {
+                Some(_) if !job.adopt_all => Some(pt!(
+                    prof,
+                    &job.name,
+                    "xfacts-adopt",
+                    job.parts.st.facts_adopt_digest(&job.parts.ctx, 0, job.ord)
+                )),
+                _ => None,
+            };
             iropt_tail(
                 &mut job.parts.ctx,
                 &mut job.parts.st,
                 prof,
                 &job.name,
                 &job.cfg,
-                Some((job.ord, job.adopt_all)),
+                if adopted.is_some() { None } else { Some((job.ord, job.adopt_all)) },
             );
             job.iropt += t.elapsed();
             // Owned, so `PLIRON_LOWERFREE` can drop it mid-lowering.
@@ -1682,7 +1696,7 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
             );
             pliron_cfg::mark(&format!("doneB {} ord={}", job.name, job.ord));
             pliron_cfg::jearena::purge_at(1);
-            cc_finish(&job.name, cc_b, &out);
+            cc_finish(&job.name, cc_b, adopted.as_deref(), &out);
             RunOut::Done { key: job.key, out }
         }
         Step::Whole => {
@@ -1701,7 +1715,7 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                             crate::cgucache::MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             crate::cgucache::note("cgucache-miss", &job.name);
                         }
-                        cc_b = Some((kb, stored));
+                        cc_b = Some(CcB { kb, digest: None, stored });
                     }
                 }
             }
@@ -1749,11 +1763,31 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                 job.iropt,
             );
             pliron_cfg::jearena::purge_at(1);
-            cc_finish(&job.name, cc_b, &out);
+            cc_finish(&job.name, cc_b, None, &out);
             RunOut::Done { key: job.key, out }
         }
     }
 }
+
+/// `PLIRON_TEST_SHIM_LATE=1` (test hook, stanza `cgucache` leg `shimlate`):
+/// the allocator shim's stage A waits until another CGU has published its
+/// facts (at most 60 s), the schedule that made the chunked path depend on
+/// thread timing before [`CHUNK_ORD0`]. Changes no output of a correct build.
+fn shim_late() {
+    let t = std::time::Instant::now();
+    while State::facts_publishes() == 0 && t.elapsed().as_secs() < 60 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// The first chunk's ordinal on the chunked path (`finish_module_chunk`).
+/// Chunk `i` publishes under `CHUNK_ORD0 + i` and adopts from ordinals
+/// `CHUNK_ORD0..` only. The allocator shim publishes ordinal 0 from a pool
+/// worker, at a time no chunk waits for: when chunks started at 0, a late
+/// shim overwrote chunk 0's facts and chunk 1 adopted the shim's instead
+/// (a compile that depended on thread timing; the CGU tier's key B saw it
+/// as a miss, `docs/history/2026-12-25-cgu-tier-g.md` §9).
+pub(crate) const CHUNK_ORD0: u32 = 1;
 
 /// The CGU tier on the serial staged paths (`finish_module_chunk`): what
 /// [`cc_serial_begin`] decided, carried through the CGU's passes.
@@ -1765,6 +1799,8 @@ pub(crate) struct SerialCc {
     published: bool,
     /// Key B once known, and in check mode the stored output under it.
     kb: Option<[u8; 32]>,
+    /// The adopted facts' digest in `kb` (staged CGUs).
+    digest: Option<Vec<u8>>,
     stored: Option<Finished>,
 }
 
@@ -1809,7 +1845,7 @@ pub(crate) fn cc_serial_begin(
             return CcStart::Run(None);
         }
     };
-    let mut cc = SerialCc { a, hit: None, published: false, kb: None, stored: None };
+    let mut cc = SerialCc { a, hit: None, published: false, kb: None, digest: None, stored: None };
     if !staged {
         let kb = cgucache::key_b(&a, b"");
         match cgucache::get_b(&kb) {
@@ -1837,7 +1873,8 @@ pub(crate) fn cc_serial_begin(
         cgucache::HITS_A.fetch_add(1, Relaxed);
         cgucache::note("cgucache-hitA", name);
         cc.published = true;
-        let kb = cgucache::key_b(&a, &State::adopt_digest(&e.queries, ord));
+        let digest = State::adopt_digest_since(&e.queries, CHUNK_ORD0, ord);
+        let kb = cgucache::key_b(&a, &digest);
         if let Some(f) = cgucache::get_b(&kb) {
             cgucache::HITS_B.fetch_add(1, Relaxed);
             cgucache::note("cgucache-hitB", name);
@@ -1846,6 +1883,7 @@ pub(crate) fn cc_serial_begin(
         cgucache::MISSES.fetch_add(1, Relaxed);
         cgucache::note("cgucache-miss", name);
         cc.kb = Some(kb);
+        cc.digest = Some(digest);
     }
     CcStart::Run(Some(cc))
 }
@@ -1872,7 +1910,9 @@ impl SerialCc {
         if self.kb.is_some() {
             return None;
         }
-        let kb = cgucache::key_b(&self.a, &State::adopt_digest(&queries, ord));
+        let digest = State::adopt_digest_since(&queries, CHUNK_ORD0, ord);
+        let kb = cgucache::key_b(&self.a, &digest);
+        self.digest = Some(digest);
         match cgucache::get_b(&kb) {
             Some(f) if !cgucache::check() => {
                 cgucache::HITS_B.fetch_add(1, Relaxed);
@@ -1891,19 +1931,47 @@ impl SerialCc {
         None
     }
 
-    /// Store the CGU's output, or in check mode compare it.
-    pub(crate) fn finish(self, name: &str, out: &Finished) {
-        cc_finish(name, self.kb.map(|k| (k, self.stored)), out);
+    /// Store the CGU's output, or in check mode compare it. `adopted`: the
+    /// digest [`State::facts_adopt_digest`] returned.
+    pub(crate) fn finish(self, name: &str, out: &Finished, adopted: Option<&[u8]>) {
+        let cc_b = self.kb.map(|kb| CcB { kb, digest: self.digest, stored: self.stored });
+        cc_finish(name, cc_b, adopted, out);
     }
 }
 
+/// Key B of a CGU being compiled: what [`cc_finish`] stores under.
+struct CcB {
+    kb: [u8; 32],
+    /// The adopted facts' digest in `kb`; `None` for a one-stage CGU.
+    digest: Option<Vec<u8>>,
+    /// The entry under `kb` (check mode).
+    stored: Option<Finished>,
+}
+
 /// Store a CGU's output under key B, or in check mode compare it with the
-/// stored one.
-fn cc_finish(name: &str, cc_b: Option<([u8; 32], Option<Finished>)>, out: &Finished) {
-    match cc_b {
-        Some((_, Some(stored))) => crate::cgucache::check_b(name, &stored, out),
-        Some((kb, None)) => crate::cgucache::put_b(&kb, out),
-        None => {}
+/// stored one. A staged CGU's adopt must have read the facts key B's
+/// digest describes (`adopted`): otherwise the adopt saw an ordinal that
+/// published after the digest was taken, which the schedule should make
+/// impossible, and the output is not what key B names. Unconditional:
+/// such an output is never stored, and check mode panics.
+fn cc_finish(name: &str, cc_b: Option<CcB>, adopted: Option<&[u8]>, out: &Finished) {
+    let Some(b) = cc_b else { return };
+    if let Some(d) = &b.digest
+        && adopted != Some(d.as_slice())
+    {
+        crate::cgucache::RACES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::cgucache::note("cgucache-race", name);
+        if crate::cgucache::check() {
+            panic!(
+                "PLIRON_CGUCACHE_CHECK: CGU {name}: the facts its adopt read differ from the \
+                 digest in key B: an ordinal published between the two (a schedule bug)"
+            );
+        }
+        return;
+    }
+    match b.stored {
+        Some(stored) => crate::cgucache::check_b(name, &stored, out),
+        None => crate::cgucache::put_b(&b.kb, out),
     }
 }
 

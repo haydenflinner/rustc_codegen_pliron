@@ -1762,7 +1762,8 @@ fn chunk_count<'tcx>(
     Some(k)
 }
 
-/// Finish one chunk synchronously with prefix `xfacts` (`ord = chunk_idx`),
+/// Finish one chunk synchronously with prefix `xfacts`
+/// (`ord = cgupool::CHUNK_ORD0 + chunk_idx`),
 /// dropping its `Context` right after phase A (`PLIRON_LOWERFREE`).
 fn finish_module_chunk(cx: CodegenCx<'_>, name: &str, ord: u32) -> PlironModule {
     let cfg = cgupool::CrateCfg::new(cx.tcx);
@@ -1774,6 +1775,7 @@ fn finish_module_chunk(cx: CodegenCx<'_>, name: &str, ord: u32) -> PlironModule 
         cgupool::CcStart::Done(f) => return PlironModule::of(f),
         cgupool::CcStart::Run(cc) => cc,
     };
+    let mut adopted: Option<Vec<u8>> = None;
     let (ir, lto_ir) = cgupool::finish_pre(&mut ctx, &mut st, cx.module, name, &cfg);
     let iropt = if cfg.optimize {
         let _siro = tracing::info_span!(target: "pliron::phase", "iropt").entered();
@@ -1793,14 +1795,17 @@ fn finish_module_chunk(cx: CodegenCx<'_>, name: &str, ord: u32) -> PlironModule 
             if env_is("PLIRON_IRCOMPACT", "1") {
                 ctx.compact_ir_pools();
             }
-            cgupool::iropt_tail(
-                &mut ctx,
-                &mut st,
-                &cx.tcx.sess.prof,
-                name,
-                &cfg,
-                Some((ord, false)),
-            );
+            // Earlier chunks only: not the allocator shim's ordinal 0
+            // (`cgupool::CHUNK_ORD0`). Under the CGU tier the adopt returns
+            // the digest of what it read, for key B's to be held against.
+            pt!(&cx.tcx.sess.prof, name, "xfacts-adopt", {
+                if cc.is_some() {
+                    adopted = Some(st.facts_adopt_digest(&ctx, cgupool::CHUNK_ORD0, ord));
+                } else {
+                    st.facts_adopt_since(&ctx, cgupool::CHUNK_ORD0, ord);
+                }
+            });
+            cgupool::iropt_tail(&mut ctx, &mut st, &cx.tcx.sess.prof, name, &cfg, None);
         } else {
             cgupool::iropt_head(
                 &mut ctx,
@@ -1836,7 +1841,7 @@ fn finish_module_chunk(cx: CodegenCx<'_>, name: &str, ord: u32) -> PlironModule 
         iropt,
     );
     if let Some(c) = cc {
-        c.finish(name, &fin);
+        c.finish(name, &fin, adopted.as_deref());
     }
     PlironModule::of(fin)
 }
@@ -2327,7 +2332,7 @@ fn build_one_module<'tcx>(
     let tphase = thread_cpu_ms();
     let (ir_ops, ir_blocks, _) = cx.pctx.borrow().ir_stats();
     let m = if let Some((_, ci)) = chunk {
-        finish_module_chunk(cx, cgu_name, ci as u32)
+        finish_module_chunk(cx, cgu_name, cgupool::CHUNK_ORD0 + ci as u32)
     } else if cgupool::enabled(tcx) {
         // Hand the finished pliron module to the worker pool: IR-opt,
         // the facts merge and CLIF lowering all run off the main thread.
