@@ -5081,7 +5081,37 @@
 (rule (lower (a64_sha512h2 _ x y z)) (vec_crypto3 (VecCryptoOp.Sha512h2) x y z))
 (rule (lower (a64_sha512su0 _ x y)) (vec_crypto2 (VecCryptoOp.Sha512su0) x y))
 (rule (lower (a64_sha512su1 _ x y z)) (vec_crypto3 (VecCryptoOp.Sha512su1) x y z))
-(rule (lower (a64_pmull _ x y)) (vec_crypto_pure (VecCryptoOp.Pmull64) x y))
+;; PLIRON (`PLIRON_A64_PMULL_LANE=1`, opt-in): `pmull` reads lane 0 of each
+;; operand and `pmull2` lane 1, so `vmull_p64(vgetq_lane_u64::<0>(a), ..)`
+;; (`scalar_to_vector (extractlane a 0)`) is `pmull` on `a` itself, and two
+;; lane-1 extracts (`vmull_high_p64`) are `pmull2`, instead of a trip
+;; through a general register (`mov x, v.d[k]; fmov d, x`) per operand.
+(decl pure a64_pmull_lane_on () bool)
+(extern constructor a64_pmull_lane_on a64_pmull_lane_on)
+(decl pmull_lo (Value) Value)
+(extractor (pmull_lo x) (scalar_to_vector _ (extractlane _ x (u8_from_uimm8 0))))
+(rule 3 (lower (a64_pmull _ (scalar_to_vector _ (extractlane _ x (u8_from_uimm8 1)))
+                            (scalar_to_vector _ (extractlane _ y (u8_from_uimm8 1)))))
+      (if-let true (a64_pmull_lane_on))
+      (if-let true (pmull_lane_vec x y))
+      (vec_crypto_pure (VecCryptoOp.Pmull2_64) x y))
+(rule 2 (lower (a64_pmull _ (pmull_lo x) (pmull_lo y)))
+      (if-let true (a64_pmull_lane_on))
+      (if-let true (pmull_lane_vec x y))
+      (vec_crypto_pure (VecCryptoOp.Pmull64) x y))
+(rule 1 (lower (a64_pmull _ (pmull_lo x) y))
+      (if-let true (a64_pmull_lane_on))
+      (if-let true (pmull_lane_vec x x))
+      (vec_crypto_pure (VecCryptoOp.Pmull64) x y))
+(rule 0 (lower (a64_pmull _ x (pmull_lo y)))
+      (if-let true (a64_pmull_lane_on))
+      (if-let true (pmull_lane_vec y y))
+      (vec_crypto_pure (VecCryptoOp.Pmull64) x y))
+;; Both sources are 128-bit vectors with 64-bit lanes (`extractlane` of an
+;; `i64x2`): lane `k` of the register is the extracted value.
+(decl pure pmull_lane_vec (Value Value) bool)
+(extern constructor pmull_lane_vec pmull_lane_vec)
+(rule -1 (lower (a64_pmull _ x y)) (vec_crypto_pure (VecCryptoOp.Pmull64) x y))
 ;; PLIRON: C `round` (ties away from zero) is one `frinta`.
 (rule (lower (has_type $F32 (a64_frinta _ x))) (fpu_round (FpuRoundMode.TiesAway32) x))
 ;; PLIRON: `frinta` on a vector (loopvec's lanes of C `round`).

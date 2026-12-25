@@ -8377,6 +8377,19 @@ fn bitmerge(func: &mut Function) -> usize {
 /// for the `extractlane` could match (the NEON match mask in every
 /// `memchr` call).
 pub fn bitcast_pairs(func: &mut Function) -> usize {
+    bitcast_pairs_with(func, pliron_cfg::env_is("PLIRON_BITCAST_CHAIN", "1"))
+}
+
+/// `bitcast_pairs`; `chain` (`PLIRON_BITCAST_CHAIN=1`): `bitcast.T
+/// (bitcast.U x)` with `x: V != T`, both casts little-endian, is `bitcast.T
+/// x` (the bytes are only reread), so a chain of any length ends at its
+/// source and a pair whose ends agree folds. `vmull_p64` returns `p128`:
+/// `a64_pmull`'s `i64x2` went `bitcast.i8x16`, `bitcast.i128` (stdarch's
+/// transmute) and `bitcast.i64x2` (`vreinterpretq_u64_p128`), and the
+/// `i128` in the middle is a GPR pair on aarch64 (crc32fast's PMULL folds:
+/// four `mov`s and two `fmov`s a multiply).
+pub fn bitcast_pairs_with(func: &mut Function, chain: bool) -> usize {
+    let little = |f: &MemFlagsData| f.explicit_endianness() == Some(cranelift_codegen::ir::Endianness::Little);
     let mut n = 0;
     let mut pos = FuncCursor::new(func);
     while pos.next_block().is_some() {
@@ -8391,9 +8404,14 @@ pub fn bitcast_pairs(func: &mut Function) -> usize {
             };
             let x = pos.func.dfg.resolve_aliases(x);
             let res = pos.func.dfg.first_result(inst);
-            if pos.func.dfg.value_type(x) != pos.func.dfg.value_type(res)
-                || pos.func.dfg.mem_flags[f1] != pos.func.dfg.mem_flags[f2]
-            {
+            if pos.func.dfg.mem_flags[f1] != pos.func.dfg.mem_flags[f2] {
+                continue;
+            }
+            if pos.func.dfg.value_type(x) != pos.func.dfg.value_type(res) {
+                if chain && little(&pos.func.dfg.mem_flags[f1]) && pliron_cfg::bisect("bitcast2") {
+                    pos.func.dfg.inst_args_mut(inst)[0] = x;
+                    n += 1;
+                }
                 continue;
             }
             if !pliron_cfg::bisect("bitcast2") {

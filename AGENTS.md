@@ -896,6 +896,25 @@ time, memory, code size, stack frames) in ~20 min and writes
   copy kept the deleted value; regalloc2's `build_home_live` under
   `REJOIN_MULTI`). Tests `nfold0.rs`, `tzcmp.rs`, stanza `pngzip`;
   `docs/history/2026-12-25-png-filter-zip.md`.
+- `PLIRON_BITCAST_CHAIN=1`, `PLIRON_A64_PMULL_LANE=1` (vendored),
+  `PLIRON_UNROLL_SYMSEL=1`, `PLIRON_UNROLL_LOOPS=<n>` (opt-in, 2026-12-25;
+  crc32fast's `calculate_pmull`). `BITCAST_CHAIN` (`clifpeep`): a chain of
+  little-endian bitcasts reads its first operand (`vreinterpretq_u64_p128`
+  of a `vmull_p64` result: `i64x2 -> i8x16 -> i128 -> i64x2` went through a
+  general register pair). `A64_PMULL_LANE`: `vmull_p64` of lane 0 takes the
+  vector itself, of both lanes 1 is one `pmull2` (new
+  `VecCryptoOp::Pmull2_64`); the fold step is `pmull; pmull2; eor; eor` as
+  LLVM's, was 13 instructions. `UNROLL_SYMSEL`: `unroll`'s symbolic cursor
+  goes through a `select` the trip decides (a zip's `Option` join).
+  `UNROLL_LOOPS`: the early round's loop budget (8). The 16-stream loop
+  (4 KiB and up) unrolls only with those two and `PLIRON_UNROLL_GUARD` (its
+  `a[..16]` check): aarch64 spellings `PLIRON_UNROLL_GUARD_A64=1`,
+  `PLIRON_UNROLL_SYMSEL_A64=1`, `PLIRON_UNROLL_LOOPS_A64=<n>`. All five:
+  `calculate_pmull` 1,286k -> 299k (LLVM 298k), image exact 0.9801x ->
+  0.9760x; held-out within 0.004% (blind-sig -0.14%, allocator); the first
+  two change no std or clcg corpus function. Tests `bitcast_chain.rs`,
+  `unroll_symsel.rs`, stanza `pmulllane`;
+  `docs/history/2026-12-25-crc32-pmull.md`.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
   measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is
   default on for aarch64 as `_A64` since 2026-12-25, see above). `NFOLD_EARLY`

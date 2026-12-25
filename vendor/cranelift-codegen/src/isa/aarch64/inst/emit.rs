@@ -3196,7 +3196,7 @@ impl MachInstEmit for Inst {
                 sink.put4(op.base_word() | machreg_to_vec(rn) << 5 | machreg_to_vec(rd.to_reg()));
             }
             &Inst::VecCryptoPure { op, rd, rn, rm } => {
-                let m = if op == VecCryptoOp::Pmull64 { machreg_to_vec(rm) << 16 } else { 0 };
+                let m = if op.is_pmull() { machreg_to_vec(rm) << 16 } else { 0 };
                 sink.put4(op.base_word() | m | machreg_to_vec(rn) << 5 | machreg_to_vec(rd.to_reg()));
             }
             &Inst::VecTblExt { rd, ri, rn, rm } => {

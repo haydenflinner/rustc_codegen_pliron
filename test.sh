@@ -597,6 +597,47 @@ t_pngzip() {
   [ "$n" = 0 ] || { echo "pngzip: $n chunk tests still compare against 32" >&2; return 1; }
 }
 
+t_pmulllane() {
+  # `vmull_p64` of vector lanes (crc32fast's PMULL folds). PLIRON_BITCAST_CHAIN
+  # folds the `i64x2 -> i8x16 -> i128 -> i64x2` casts around each multiply
+  # (`p128`, a GPR pair), PLIRON_A64_PMULL_LANE takes `pmull`/`pmull2` on the
+  # vectors the lanes came from. Output equals stock rustc's and a carry-less
+  # model (lo/lo, hi/hi, mixed lanes, one scalar operand) under the verifier
+  # with the knobs off and on; on, `fold` is `pmull; pmull2` with no `fmov`.
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  rustc --edition 2021 -O tests/pmulllane/main.rs -o $out/pmulllane-stock$exe || return 1
+  local e o
+  local on="PLIRON_BITCAST_CHAIN=1 PLIRON_A64_PMULL_LANE=1"
+  for e in "X=0" "$on" "PLIRON_BITCAST_CHAIN=0 PLIRON_A64_PMULL_LANE=0"; do
+    for o in "-O" "-Copt-level=0"; do
+      env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/pmulllane/main.rs -o $out/pmulllane$exe || return 1
+      diff <($out/pmulllane-stock$exe) <($out/pmulllane$exe) || { echo "pmulllane: [$e] $o differs from stock" >&2; return 1; }
+      $out/pmulllane$exe | grep -q "^mismatches 0$" || { echo "pmulllane: [$e] $o differs from the model" >&2; return 1; }
+    done
+  done
+  env $on rustc $BE --edition 2021 -O --emit=obj tests/pmulllane/main.rs -o $out/pmulllane.o || return 1
+  local body
+  body=$(objdump -d --no-show-raw-insn $out/pmulllane.o | awk '$2 ~ /4fold.*>:/ {f=1; next} /^[0-9a-f]+ </{f=0} f')
+  echo "$body" | grep -q pmull2 || { echo "pmulllane: fold has no pmull2" >&2; return 1; }
+  if echo "$body" | grep -q fmov; then echo "pmulllane: fold still moves lanes through a general register" >&2; return 1; fi
+  # crc32fast's `calculate_pmull` (fold.rs): with the unroll knobs as well
+  # the 16-stream loop is unrolled and its `v[16]` stays in registers.
+  local all="$on PLIRON_UNROLL_SYMSEL_A64=1 PLIRON_UNROLL_GUARD_A64=1 PLIRON_UNROLL_LOOPS_A64=32"
+  rustc --edition 2021 -O tests/pmulllane/fold.rs -o $out/crcfold-stock$exe || return 1
+  for e in "X=0" "$all"; do
+    for o in "-O" "-Copt-level=0"; do
+      env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/pmulllane/fold.rs -o $out/crcfold$exe || return 1
+      diff <($out/crcfold-stock$exe) <($out/crcfold$exe) || { echo "pmulllane: fold.rs [$e] $o differs from stock" >&2; return 1; }
+    done
+  done
+  env $all rustc $BE --edition 2021 -O --emit=obj tests/pmulllane/fold.rs -o $out/crcfold.o || return 1
+  local cp nsp
+  cp=$(objdump -d --no-show-raw-insn $out/crcfold.o | awk '/^[0-9a-f]+ </{fn=$2} fn ~ /calculate_pmull/')
+  echo "$cp" | grep -q pmull2 || { echo "pmulllane: calculate_pmull has no pmull2" >&2; return 1; }
+  nsp=$(echo "$cp" | grep -cE "(ldr|str|ldur|stur|ldp|stp)[[:space:]]+q.*\[sp" || true)
+  [ "$nsp" -le 12 ] || { echo "pmulllane: calculate_pmull keeps its streams on the stack ($nsp q accesses)" >&2; return 1; }
+}
+
 t_uabd() {
   # PLIRON_A64_UABD (vendored aarch64 lowering): `max(a, b) - min(a, b)` on
   # vector lanes and loopvec's select form of it are one `uabd`/`sabd` (png's
@@ -3568,6 +3609,7 @@ want slpacc && t_slpacc
 want slpbytes && t_slpbytes
 want pngchunk && t_pngchunk
 want pngzip && t_pngzip
+want pmulllane && t_pmulllane
 want ldn && t_ldn
 want addlp && t_addlp
 want veclast && t_veclast

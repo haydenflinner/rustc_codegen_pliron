@@ -2131,6 +2131,8 @@
     (Sha512su0)
     (Sha512su1)
     (Pmull64)
+    ;; PLIRON: `pmull2 Vd.1Q, Vn.2D, Vm.2D` (high lanes; `PLIRON_A64_PMULL_LANE`).
+    (Pmull2_64)
 ))
 
 (type VecALUModOp

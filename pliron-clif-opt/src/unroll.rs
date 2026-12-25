@@ -163,7 +163,15 @@ pub fn run_opts_probe(
             .and_then(|v| v.parse().ok())
             .unwrap_or(LATE_LOOPS)
     } else {
-        MAX_LOOPS
+        // `PLIRON_UNROLL_LOOPS=<n>`: the early round's loop budget
+        // (`PLIRON_UNROLL_LOOPS_A64` for an aarch64 function when that is
+        // unset: crc32fast's 256-byte path is its 17th to 24th loop).
+        crate::env_get("PLIRON_UNROLL_LOOPS")
+            .or_else(|| {
+                TARGET_A64.with(|c| c.get()).then(|| crate::env_get("PLIRON_UNROLL_LOOPS_A64")).flatten()
+            })
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MAX_LOOPS)
     };
     ROUND_CAP.with(|c| c.set(cap));
     let n = run_round(func, an, loads, derived, prof, symon, pure_only, max_loops, probe);
@@ -791,17 +799,41 @@ fn trip(
 /// - 1] .. }` under `chunks_exact(15)` checks the chunk's length, which
 /// the trip does not know (the iterator's `None` join hides that it is
 /// 15), and stayed a loop that kept its `[__m256d; 16]` in memory.
+///
+/// `PLIRON_UNROLL_GUARD_A64=1` is the same for an aarch64 function
+/// (crc32fast's `calculate_pmull`: `a[..16]` under `chunks_exact(256)`).
 fn guard_on() -> bool {
     static ON: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_GUARD", "1"));
     static X64: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_GUARD_X64", "1"));
-    *ON || (*X64 && TARGET_X64.with(|c| c.get()))
+    static A64: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_GUARD_A64", "1"));
+    *ON || (*X64 && TARGET_X64.with(|c| c.get())) || (*A64 && TARGET_A64.with(|c| c.get()))
+}
+
+/// `PLIRON_UNROLL_SYMSEL=1` (any target) or `PLIRON_UNROLL_SYMSEL_A64=1`
+/// (aarch64): a `select` whose condition the trip knows is the symbolic
+/// cursor of the arm it picks (`sym_step`).
+fn symsel_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_SYMSEL", "1"));
+    static A64: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_SYMSEL_A64", "1"));
+    *ON || (*A64 && TARGET_A64.with(|c| c.get()))
 }
 
 thread_local! {
     /// The function being optimized is for x86-64 (`set_target_x64`).
     static TARGET_X64: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The function being optimized is for aarch64 (`set_target_a64`).
+    static TARGET_A64: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// As `set_target_x64`, for the `_A64` spellings of `PLIRON_UNROLL_GUARD`,
+/// `PLIRON_UNROLL_SYMSEL` and `PLIRON_UNROLL_LOOPS`.
+pub fn set_target_a64(on: bool) {
+    TARGET_A64.with(|c| c.set(on));
 }
 
 /// The pipeline says whether the function is for x86-64 before each
@@ -1465,10 +1497,18 @@ fn sym_step(
     env: &FxHashMap<Value, u64>,
     i: Inst,
 ) -> Option<(Value, i64)> {
+    let k = |x: Value| known(func, env, x).map(|c| c as i64);
+    // `PLIRON_UNROLL_SYMSEL=1`: a `select` the trip decides is the cursor
+    // it picks (zip's `Option` join passes `select(p == end, p, p + 16)`).
+    if let InstructionData::Ternary { opcode: Opcode::Select, args } = func.dfg.insts[i]
+        && symsel_on()
+        && let Some(c) = k(args[0])
+    {
+        return symof(func, body, sym, args[if c != 0 { 1 } else { 2 }], 6);
+    }
     let InstructionData::Binary { opcode, args } = func.dfg.insts[i] else {
         return None;
     };
-    let k = |x: Value| known(func, env, x).map(|c| c as i64);
     let (x, c) = match (opcode, k(args[0]), k(args[1])) {
         (Opcode::Iadd, _, Some(c)) => (args[0], c),
         (Opcode::Iadd, Some(c), _) => (args[1], c),

@@ -5698,3 +5698,16 @@ the thread is between `begin` and `end`). pliron-clif-opt's
 `codecache` stores a compile's written set next to its code and replays
 it on a hit, so the FASTCC phase sees the same sets whether a callee was
 compiled or replayed. No change to what a compile does.
+
+## aarch64 `pmull`/`pmull2` on vector lanes (2026-12-25, `PLIRON_A64_PMULL_LANE`, opt-in)
+
+`isa/aarch64/lower.isle`, `inst.isle`, `inst/{mod,emit}.rs`,
+`lower/isle.rs`: `VecCryptoOp::Pmull2_64` (`pmull2 vd.1q, vn.2d, vm.2d`,
+base word `0x4ee0_e000`). Under the knob an `a64_pmull` whose operands are
+`scalar_to_vector(extractlane(x, 0))` of 128-bit, 64-bit-lane vectors takes
+`x` itself (`pmull` reads lane 0), and one whose operands are both lane-1
+extracts is one `pmull2`. Without it `vmull_p64(vgetq_lane_u64(a, 1), ..)`
+moved each lane to a general register and back (`fmov x, d; mov x, v.d[1];
+fmov d, x`): crc32fast's fold step `pmull; pmull2; eor; eor` was 13
+instructions. Test stanza `pmulllane` (clmul model, both lanes, mixed lanes,
+scalar operands).

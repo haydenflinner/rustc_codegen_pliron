@@ -2801,6 +2801,7 @@ fn unroll_round(p: &mut Pipe, an: &mut Analysis, pure_only: bool) -> usize {
         None
     };
     unroll::set_target_x64(p.target.is_x64());
+    unroll::set_target_a64(p.target.is_aarch64());
     let k = unroll::run_opts_probe(
         &mut p.clctx.func,
         an,
@@ -2877,6 +2878,7 @@ fn s_unroll3(p: &mut Pipe, an: &mut Analysis) -> usize {
         None
     };
     unroll::set_target_x64(p.target.is_x64());
+    unroll::set_target_a64(p.target.is_aarch64());
     let k = unroll::run_late_probe(&mut p.clctx.func, an, p.nonnull, p.derived, p.prof, probe.as_ref());
     if k > 0 {
         if config().enabled("PLIRON_UNROLL_CLEANUP") {

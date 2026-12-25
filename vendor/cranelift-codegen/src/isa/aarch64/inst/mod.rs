@@ -805,7 +805,7 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
         }
         Inst::VecCryptoPure { op, rd, rn, rm } => {
             collector.reg_use(rn);
-            if *op == VecCryptoOp::Pmull64 {
+            if op.is_pmull() {
                 collector.reg_use(rm);
             }
             collector.reg_def(rd);
@@ -3487,9 +3487,9 @@ impl Inst {
             &Inst::VecCryptoPure { op, rd, rn, rm } => {
                 let rd = pretty_print_vreg_vector(rd.to_reg(), VectorSize::Size32x4);
                 let rn = pretty_print_vreg_vector(rn, VectorSize::Size32x4);
-                if op == VecCryptoOp::Pmull64 {
+                if op.is_pmull() {
                     let rm = pretty_print_vreg_vector(rm, VectorSize::Size64x2);
-                    format!("pmull {rd}, {rn}, {rm}")
+                    format!("{} {rd}, {rn}, {rm}", op.mnemonic())
                 } else {
                     format!("{} {rd}, {rn}", op.mnemonic())
                 }
@@ -4355,7 +4355,13 @@ impl VecCryptoOp {
             VecCryptoOp::Sha512su0 => "sha512su0",
             VecCryptoOp::Sha512su1 => "sha512su1",
             VecCryptoOp::Pmull64 => "pmull",
+            VecCryptoOp::Pmull2_64 => "pmull2",
         }
+    }
+
+    /// PLIRON: `pmull`/`pmull2`, the two crypto ops with an `Rm`.
+    pub fn is_pmull(self) -> bool {
+        matches!(self, VecCryptoOp::Pmull64 | VecCryptoOp::Pmull2_64)
     }
 
     /// PLIRON: the instruction word with all register fields zero; the
@@ -4382,6 +4388,8 @@ impl VecCryptoOp {
             VecCryptoOp::Sha512su1 => 0xce60_8800,
             // PMULL Vd.1Q, Vn.1D, Vm.1D (FEAT_PMULL).
             VecCryptoOp::Pmull64 => 0x0ee0_e000,
+            // PMULL2 Vd.1Q, Vn.2D, Vm.2D: the same with Q set.
+            VecCryptoOp::Pmull2_64 => 0x4ee0_e000,
         }
     }
 }
