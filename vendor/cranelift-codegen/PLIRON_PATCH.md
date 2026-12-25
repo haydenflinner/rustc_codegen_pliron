@@ -5819,10 +5819,12 @@ authentication (the entry signs lr), and no stack arguments (no callee pop
 on the bare return). Unwind information is exact at every call, all under
 the save block; as for the callee saves, a block laid out after the save
 block that it does not dominate is described with the frame pushed (only
-an asynchronous unwind there would read it). Functions that need only the
-frame record (calls, no callee saves) still do not reach shrink-wrapping
-(`clobber_size == 0` bail). Test `pliron-clif-opt/tests/aarch64_swframe.rs`,
-stanza `shrinkwrap` (`unwind.rs`: a panic below the save block).
+an asynchronous unwind there would read it). `=2` also takes functions
+whose frame is the record alone (calls, no callee saves), which
+`pliron_shrink_wrap` skipped as having nothing to move (`clobber_size == 0`
+bail). Tests `pliron-clif-opt/tests/aarch64_swframe.rs` (`=1`),
+`aarch64_swframe2.rs` (`=2`), stanza `shrinkwrap` (`unwind.rs`: a panic
+below the save block).
 
 ## Shuffles without SSSE3 (2026-12-25, `PLIRON_X64_SSE2SHUF`, default on since then, `=0` off)
 

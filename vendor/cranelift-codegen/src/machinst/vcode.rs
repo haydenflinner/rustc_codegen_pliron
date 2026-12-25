@@ -762,8 +762,16 @@ impl<I: VCodeInst> VCode<I> {
         {
             return None;
         }
+        static FRAME: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let frame_mode = *FRAME.get_or_init(|| match std::env::var("PLIRON_SHRINKWRAP_FRAME").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        });
         let fl = self.abi.frame_layout();
-        if fl.clobber_size == 0 && fl.fixed_frame_storage_size + fl.outgoing_args_size == 0 {
+        // Nothing but the frame record to place: only `=2` moves it.
+        let record_only = fl.clobber_size == 0 && fl.fixed_frame_storage_size + fl.outgoing_args_size == 0;
+        if record_only && (frame_mode < 2 || fl.setup_area_size == 0) {
             return None;
         }
         if fl.tail_args_size != fl.incoming_args_size || !self.abi.pliron_no_stack_checks() {
@@ -963,8 +971,9 @@ impl<I: VCodeInst> VCode<I> {
         // written there either (`PLIRON_X30` allocates lr), and a return
         // there is a bare `ret`. Unwind information is exact at every call
         // (all calls are under S), as for the callee saves.
-        static FRAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let frame = if *FRAME.get_or_init(|| std::env::var("PLIRON_SHRINKWRAP_FRAME").as_deref() == Ok("1")) {
+        // `=2`: also functions whose frame is the record alone (calls and no
+        // callee saves: shrink-wrapping had nothing to move there).
+        let frame = if frame_mode >= 1 {
             self.abi.pliron_frame_setup_split().and_then(|(entry, rec, regs)| {
                 let fr: smallvec::SmallVec<[regalloc2::PReg; 2]> =
                     regs.iter().map(|&r| regalloc2::PReg::from(r)).collect();
@@ -997,6 +1006,9 @@ impl<I: VCodeInst> VCode<I> {
         } else {
             None
         };
+        if record_only && frame.is_none() {
+            return None;
+        }
         Some((BlockIndex::new(sb), full, frame))
     }
 

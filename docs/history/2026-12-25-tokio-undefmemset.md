@@ -230,3 +230,28 @@ Still open on that path:
 - A function that needs only the frame record (it calls but has no callee
   saves) does not reach shrink-wrapping at all: `pliron_shrink_wrap` bails
   on `clobber_size == 0`.
+
+## 11. `=2`: a frame that is the record alone
+
+A function that calls but saves no callee-saved register has a frame
+record and nothing else. `pliron_shrink_wrap` bailed on it at once
+(`clobber_size == 0` and no frame storage: nothing to move), so the
+record stayed at its entry. `PLIRON_SHRINKWRAP_FRAME=2` lets such a
+function through and moves the record. When the split is refused (fp/lr
+allocated before the save block), the function stays out.
+
+Results, against `=1` (§10):
+- popular: zstd 329.74M -> 328.01M (1.1304x -> **1.1245x**; ruzstd's
+  `encode_offset` -0.85M, its callee `encode_literal_length` left the
+  table's top), the other seven equal to 0.01M, checksums equal;
+- held-out exact: html -84.0k, protobuf -56.0k, pulldown -40.5k, blind-sig
+  -21.3k, regex -2.4k, compression -87, json +390, blake3 -4.
+
+Against today's default (TLSOUT, §9), `=2` is:
+- tokio -3.28M (1.1860x -> **1.1741x**) and zstd -1.73M;
+- held-out: pulldown -0.115%, html -0.091%, protobuf -0.092%, blind-sig
+  -0.066%, regex -0.007%, json +29, compression -182, blake3 -2.
+
+Test `aarch64_swframe2.rs` (a call with no value live across it). It fails
+under `=1`. The `shrinkwrap` stanza has `=2` legs and `unwind.rs` at 0, 1
+and 2.

@@ -1444,8 +1444,11 @@ time, memory, code size, stack frames) in ~20 min and writes
   440k of 560k calls through `stp x29, x30; mov x29, sp; .. ldp; ret`
   (LLVM `ldrb; cbz; ret`): tokio exact 1.1860x -> 1.1741x (-3.28M), the
   other seven popular crates equal, held-out within 13k (pulldown
-  -12.8k). Test `aarch64_swframe.rs`, stanza `shrinkwrap` (`unwind.rs`);
-  `docs/history/2026-12-25-tokio-undefmemset.md` §10.
+  -12.8k). `=2` also takes functions whose frame is the record alone
+  (calls, no callee saves): zstd 1.1304x -> 1.1245x, held-out html -84k,
+  protobuf -56k, pulldown -40k, blind-sig -21k, none worse. Tests
+  `aarch64_swframe.rs`, `aarch64_swframe2.rs`, stanza `shrinkwrap`
+  (`unwind.rs`); `docs/history/2026-12-25-tokio-undefmemset.md` §10-11.
 - `PLIRON_UNDEFPHI=1` (opt-in, not ready; PARITY item 10) — a block
   parameter whose inputs are one dominating value or the lowering's
   undefined zeros becomes that value (`pliron_clif_opt::undefphi`, run
