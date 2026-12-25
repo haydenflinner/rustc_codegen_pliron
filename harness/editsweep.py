@@ -231,7 +231,8 @@ def main():
     kv.setdefault("PLIRON_CGUCACHE", "1")
     kv["PLIRON_TRACE"] = "pliron::cgucache"
     # The reference: the same settings but the cache's own.
-    refkv = {k: v for k, v in kv.items() if k not in ("PLIRON_CGUCACHE", "PLIRON_CODECACHE", "PLIRON_TRACE")}
+    refkv = {k: v for k, v in kv.items() if k not in ("PLIRON_CGUCACHE", "PLIRON_CODECACHE", "PLIRON_PIPECACHE",
+                                                       "PLIRON_PIPECACHE_SLRANK", "PLIRON_TRACE")}
     refkv["PLIRON_CGUCACHE"] = "0"
     c = cap.load(crate)
     # Two sweeps (or any other editor) on one source tree corrupt each other:

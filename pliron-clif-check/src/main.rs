@@ -275,6 +275,7 @@ fn main() -> ExitCode {
         }
         ["report", dir, out] => report_corpus(&isa, Path::new(dir), Path::new(out), &opts),
         ["dupscan", dir] => dupscan(&isa, Path::new(dir), &opts),
+        ["slrank", dir] => slrank(&isa, Path::new(dir), &opts),
         ["codegen", dir, out] => codegen_corpus(Path::new(dir), Path::new(out), &opts),
         ["xcorpus", a, b, out] => xcorpus::xcorpus(&isa, Path::new(a), Path::new(b), Path::new(out), &opts),
         ["xpair", a, b] => xcorpus::xpair(&*isa, Path::new(a), Path::new(b), &opts),
@@ -989,6 +990,106 @@ fn report_one(isa: &dyn TargetIsa, root: &Path, file: &Path, o: &Opts, steps: &s
 /// loop depth. Exact pairs (same == total) are sound merge candidates
 /// webmerge missed; near pairs are diagnostic for congruence-shaped
 /// duplication. One JSON row per file on stdout.
+/// `slrank DIR`: the soundness check of `PLIRON_PIPECACHE_SLRANK`. Each
+/// corpus function gets synthetic source locations on base 0 (repeats,
+/// out of order, some instructions without), runs the pipeline as `a` and
+/// once more with every location `x` relabelled `3x + 7` as `b`. The
+/// order-preserving relabelling of `a`'s output must be `b`'s output, the
+/// map of every instruction's location included: what the rank-keyed
+/// whole-pipeline cache assumes when it replays an output stored for
+/// another function's location ids. Run with `PLIRON_STEPCACHE=0
+/// PLIRON_MEMCACHE=0` (a cache hit would answer for both).
+fn slrank(isa: &std::sync::Arc<dyn TargetIsa>, dir: &Path, o: &Opts) -> bool {
+    use cranelift_codegen::ir::{RelSourceLoc, SourceLoc};
+    let mut files = Vec::new();
+    collect(dir, &mut files);
+    if files.is_empty() {
+        collect_clif(dir, &mut files);
+    }
+    files.sort();
+    if let Some(only) = &o.only {
+        files.retain(|f| f.to_string_lossy().contains(only.as_str()));
+    }
+    if o.every > 1 {
+        files = files.into_iter().skip(o.offset).step_by(o.every).collect();
+    }
+    files.truncate(o.limit);
+    let relabel = |f: &mut Function, g: &dyn Fn(u32) -> u32| {
+        for r in f.stencil.srclocs.values_mut() {
+            if !r.is_default() {
+                *r = RelSourceLoc::new(g(r.expand(SourceLoc::new(0)).bits()));
+            }
+        }
+    };
+    std::panic::set_hook(Box::new(|_| {}));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (ok, diff, panics, skipped) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let bad = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..o.jobs {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = files.get(i) else { break };
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let (mut f, facts) = load(path);
+                    if f.params.base_srcloc().bits() != 0 && !f.params.base_srcloc().is_default() {
+                        return None;
+                    }
+                    f.params.ensure_base_srcloc(SourceLoc::new(0));
+                    let insts: Vec<Inst> =
+                        f.layout.blocks().flat_map(|b| f.layout.block_insts(b).collect::<Vec<_>>()).collect();
+                    for (k, &inst) in insts.iter().enumerate() {
+                        if k % 5 != 4 {
+                            let x = 1 + ((k as u32).wrapping_mul(2654435761) >> 7) % 23;
+                            f.set_srcloc(inst, SourceLoc::new(x));
+                        }
+                    }
+                    let mut fb = f.clone();
+                    relabel(&mut fb, &|x| 3 * x + 7);
+                    let run = |f: Function| {
+                        with_pipe(&**isa, f, &facts, |p| {
+                            pipeline::run_pipeline(p);
+                            p.clctx.func.clone()
+                        })
+                    };
+                    let mut a = run(f);
+                    let b = run(fb);
+                    relabel(&mut a, &|x| 3 * x + 7);
+                    let same = a.display().to_string() == b.display().to_string()
+                        && a.stencil.srclocs.values().eq(b.stencil.srclocs.values());
+                    Some(same)
+                }));
+                match r {
+                    Ok(None) => {
+                        skipped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(Some(true)) => {
+                        ok.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(Some(false)) => {
+                        diff.fetch_add(1, Ordering::Relaxed);
+                        bad.lock().unwrap().push(path.clone());
+                    }
+                    Err(_) => {
+                        panics.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    for p in bad.lock().unwrap().iter().take(20) {
+        println!("differs: {}", p.display());
+    }
+    let d = diff.load(Ordering::Relaxed);
+    println!(
+        "slrank: {} same, {d} differ, {} panicked, {} skipped (another base)",
+        ok.load(Ordering::Relaxed),
+        panics.load(Ordering::Relaxed),
+        skipped.load(Ordering::Relaxed)
+    );
+    d == 0
+}
+
 fn dupscan(isa: &std::sync::Arc<dyn TargetIsa>, dir: &Path, o: &Opts) -> bool {
     use cranelift_codegen::flowgraph::ControlFlowGraph;
     use cranelift_codegen::ir::BlockArg;

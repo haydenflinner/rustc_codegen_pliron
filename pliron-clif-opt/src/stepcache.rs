@@ -202,6 +202,96 @@ pub fn enabled() -> bool {
     *ON
 }
 
+/// `PLIRON_PIPECACHE`: whether a function's pipeline goes through the
+/// pipeline tiers (disk `pipe/` and the in-process `PLIRON_MEMCACHE`). `1`
+/// (default) every function, `0` none, `opt` only functions that get the
+/// optimizing pipeline (`Pipe::unopt` false). At opt-level 0 the pipeline
+/// is the `Gate::Always` steps and costs less than keying, storing and
+/// replaying it: rg's dev build (cargo's defaults, cold step cache) 175.7G
+/// instructions with no step cache, 248.7G with this tier, 205.7G with it
+/// warm (`docs/history/2026-12-25-cgu-tier-g.md`). The CGU and compile
+/// tiers do not depend on it. Cache configuration: not recorded, not keyed.
+pub fn pipe_tier(unopt: bool) -> bool {
+    static MODE: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+        match config().get("PLIRON_PIPECACHE") {
+            Some("0") => 0,
+            Some("opt") => 2,
+            _ => 1,
+        }
+    });
+    match *MODE {
+        0 => false,
+        2 => !unopt,
+        _ => true,
+    }
+}
+
+/// `PLIRON_PIPECACHE_SLRANK=1` (opt-in, 2026-12-25): the whole-pipeline
+/// key reads a `-g` function's source locations by rank, not by id. A
+/// function's CLIF srclocs are its CGU's location ids (lowering puts them
+/// on base 0), which `dbg::compact` numbers in table order: an edit
+/// anywhere earlier in the CGU shifts every later function's ids, and its
+/// key missed though nothing in it changed. Under the knob the key hashes
+/// each srcloc as its index in the sorted list of the function's distinct
+/// srclocs (`sl_table`), the stored output carries the same indices
+/// (`sl_encode`; an output srcloc that no input carries is not stored),
+/// and a hit maps them back through this function's own list
+/// (`sl_decode`). Sound because no pipeline step computes with a srcloc:
+/// they copy one to a new instruction or group by equality (panicstub's
+/// tails, in first-seen order), so a run on relabelled input is the
+/// relabelled run. Cache configuration: not recorded, not keyed.
+fn slrank_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| config().is("PLIRON_PIPECACHE_SLRANK", "1"));
+    *ON
+}
+
+/// The raw bits of a stored srcloc (`RelSourceLoc` keeps them private).
+fn sl_bits(r: cranelift_codegen::ir::RelSourceLoc) -> Option<u32> {
+    (!r.is_default()).then(|| r.expand(cranelift_codegen::ir::SourceLoc::new(0)).bits())
+}
+
+/// The sorted distinct srclocs of a function on base 0, or `None` (no
+/// srcloc, another base, or the knob off): then the key is absolute.
+fn sl_table(f: &Function) -> Option<std::sync::Arc<Vec<u32>>> {
+    if !slrank_on() || f.params.base_srcloc().bits() != 0 {
+        return None;
+    }
+    let mut t: Vec<u32> = f.stencil.srclocs.values().filter_map(|&r| sl_bits(r)).collect();
+    if t.is_empty() {
+        return None;
+    }
+    t.sort_unstable();
+    t.dedup();
+    Some(std::sync::Arc::new(t))
+}
+
+/// `srclocs` with each id replaced by its index in `tab`; `None` when an
+/// id is not in it.
+fn sl_encode(
+    srclocs: &cranelift_codegen::entity::SecondaryMap<cranelift_codegen::ir::Inst, cranelift_codegen::ir::RelSourceLoc>,
+    tab: &[u32],
+) -> Option<cranelift_codegen::entity::SecondaryMap<cranelift_codegen::ir::Inst, cranelift_codegen::ir::RelSourceLoc>> {
+    let mut out = srclocs.clone();
+    for r in out.values_mut() {
+        if let Some(b) = sl_bits(*r) {
+            let i = tab.binary_search(&b).ok()?;
+            *r = cranelift_codegen::ir::RelSourceLoc::new(i as u32);
+        }
+    }
+    Some(out)
+}
+
+/// The inverse of `sl_encode`; `None` when an index is out of range.
+fn sl_decode(srclocs: &mut cranelift_codegen::entity::SecondaryMap<cranelift_codegen::ir::Inst, cranelift_codegen::ir::RelSourceLoc>, tab: &[u32]) -> Option<()> {
+    for r in srclocs.values_mut() {
+        if let Some(i) = sl_bits(*r) {
+            *r = cranelift_codegen::ir::RelSourceLoc::new(*tab.get(i as usize)?);
+        }
+    }
+    Some(())
+}
+
 /// In-process whole-pipeline tier (`PLIRON_MEMCACHE`, default off; `=1` on):
 /// identical functions recur across CGUs in one compile — xcgu copies
 /// and rustc's own shared-generic duplicates — and each otherwise
@@ -286,6 +376,8 @@ pub struct Claim {
     key: [u8; 32],
     pend: Option<std::sync::Arc<Pending>>,
     filled: bool,
+    /// The input's srcloc table when the key is by rank (`sl_table`).
+    sl: Option<std::sync::Arc<Vec<u32>>>,
 }
 
 impl Claim {
@@ -296,6 +388,7 @@ impl Claim {
             key,
             pend: None,
             filled: false,
+            sl: None,
         }
     }
 
@@ -304,6 +397,7 @@ impl Claim {
             key,
             pend: Some(pend),
             filled: false,
+            sl: None,
         }
     }
 }
@@ -1285,14 +1379,25 @@ fn apply_func(
 /// list (`PLIRON_PIPELINE`) — everything else is captured by variants.
 /// Also addresses the function's step file.
 // r[impl par.cache.key]
-fn pipe_key(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
+fn pipe_key(p: &mut Pipe, an: &mut Analysis, sl: Option<&[u32]>) -> [u8; 32] {
     let mut h = Sha::new();
     env!("PLIRON_BUILD_ID").hash(&mut h);
     let t0 = crate::pipeline::hk_t0();
     let fnh = fn_inputs(p, an);
     crate::pipeline::hk_add(&crate::pipeline::HK_FNH, t0);
     let t1 = crate::pipeline::hk_t0();
-    let cur = cur_hash(p, an);
+    let cur = match sl.and_then(|t| sl_encode(&p.clctx.func.stencil.srclocs, t)) {
+        // The state hash with srclocs by rank. Not `an.clif_hash`: the
+        // step chain (`PLIRON_STEPENTRIES`) stays on absolute ids.
+        Some(mut ranked) => {
+            std::mem::swap(&mut p.clctx.func.stencil.srclocs, &mut ranked);
+            let c = state_hash(p);
+            std::mem::swap(&mut p.clctx.func.stencil.srclocs, &mut ranked);
+            "slrank".hash(&mut h);
+            c
+        }
+        None => cur_hash(p, an),
+    };
     crate::pipeline::hk_add(&crate::pipeline::HK_CUR, t1);
     fnh.hash(&mut h);
     cur.hash(&mut h);
@@ -1339,7 +1444,12 @@ fn apply_named(
 
 /// Replay the variant matching this run's step list and env reads.
 /// Shared by the mem and disk tiers (the disk tier decodes first).
-fn pipe_apply(p: &mut Pipe, variants: &[PipeVariant], ran: &[&str]) -> bool {
+fn pipe_apply(
+    p: &mut Pipe,
+    variants: &[PipeVariant],
+    ran: &[&str],
+    sl: Option<&[u32]>,
+) -> bool {
     let Some(v) = variants
         .iter()
         .find(|v| v.ran.iter().map(String::as_str).eq(ran.iter().copied()) && read_set_ok(&v.rs))
@@ -1374,7 +1484,14 @@ fn pipe_apply(p: &mut Pipe, variants: &[PipeVariant], ran: &[&str]) -> bool {
         return false;
     };
     dbgfn_hash("decoded", p.fname, &v.func);
-    if !apply_named(p, v.func.clone(), &v.derived, &v.names) {
+    let mut func = v.func.clone();
+    if let Some(t) = sl
+        && sl_decode(&mut func.0.srclocs, t).is_none()
+    {
+        log("pipe-apply-fail-srcloc");
+        return false;
+    }
+    if !apply_named(p, func, &v.derived, &v.names) {
         log("pipe-apply-fail-uen");
         log_fn("pipe-apply-fail-uen", p);
         return false;
@@ -1399,6 +1516,17 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
     if !enabled() && !mem_on() {
         return PipeLookup::Off;
     }
+    let sl = sl_table(&p.clctx.func);
+    match lookup_inner(p, an, sl.as_deref().map(Vec::as_slice)) {
+        PipeLookup::Miss(mut c) => {
+            c.sl = sl;
+            PipeLookup::Miss(c)
+        }
+        r => r,
+    }
+}
+
+fn lookup_inner(p: &mut Pipe, an: &mut Analysis, sl: Option<&[u32]>) -> PipeLookup {
     struct G(Option<std::time::Instant>, &'static std::sync::atomic::AtomicU64);
     impl Drop for G {
         fn drop(&mut self) {
@@ -1414,7 +1542,7 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
         crate::config::env_is("PLIRON_MCPROF", "1").then(std::time::Instant::now),
         &crate::pipeline::MC_LOOKUP_T,
     );
-    let k = pipe_key(p, an);
+    let k = pipe_key(p, an, sl);
     an.pk = Some(k);
     if crate::env_get("PLIRON_CACHE_DBGFN").is_some() {
         CUR_KEY.with(|c| {
@@ -1432,11 +1560,7 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
         std::sync::LazyLock::new(|| crate::config::env_is("PLIRON_CACHE_NOHIT", "1"));
     if *NOHIT {
         log("pipe-nohit-skip");
-        return PipeLookup::Miss(Claim {
-            key: k,
-            pend: None,
-            filled: false,
-        });
+        return PipeLookup::Miss(Claim::bare(k));
     }
     if mem_on() {
         enum Got {
@@ -1459,7 +1583,7 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
         match got {
             Got::Ready(v) => {
                 let ta = crate::pipeline::hk_t0();
-                let ok = pipe_apply(p, &v, &ran);
+                let ok = pipe_apply(p, &v, &ran, sl);
                 crate::pipeline::hk_add(&crate::pipeline::HK_APPLY, ta);
                 if ok {
                     log("mem-pipe-hit");
@@ -1487,7 +1611,7 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
                 };
                 match done {
                     Some(v) => {
-                        if pipe_apply(p, &v, &ran) {
+                        if pipe_apply(p, &v, &ran, sl) {
                             log("mem-pipe-hit");
                             log_fn("mem-pipe-hit-wait", p);
                             return PipeLookup::Hit;
@@ -1523,7 +1647,7 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
                     let vs = postcard::from_bytes::<Vec<PipeVariant>>(&bytes).ok()?;
                     crate::pipeline::hk_add(&crate::pipeline::HK_DECODE, td);
                     let ta = crate::pipeline::hk_t0();
-                    let ok = pipe_apply(p, &vs, &ran);
+                    let ok = pipe_apply(p, &vs, &ran, sl);
                     crate::pipeline::hk_add(&crate::pipeline::HK_APPLY, ta);
                     ok.then_some((vs, path))
                 })();
@@ -1554,7 +1678,7 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
         let vs = postcard::from_bytes::<Vec<PipeVariant>>(&bytes).ok()?;
         crate::pipeline::hk_add(&crate::pipeline::HK_DECODE, td);
         let ta = crate::pipeline::hk_t0();
-        let ok = pipe_apply(p, &vs, &ran);
+        let ok = pipe_apply(p, &vs, &ran, sl);
         crate::pipeline::hk_add(&crate::pipeline::HK_APPLY, ta);
         ok.then_some(path)
     })();
@@ -1614,6 +1738,15 @@ pub fn pipeline_store(
         return;
     };
     variant.names = names;
+    if let Some(t) = &claim.sl {
+        match sl_encode(&variant.func.0.srclocs, t) {
+            Some(e) => variant.func.0.srclocs = e,
+            None => {
+                log("pipe-store-srcloc");
+                return;
+            }
+        }
+    }
     dbgfn_hash("store", p.fname, &variant.func);
     if mem_on() {
         let mut variants: Vec<PipeVariant> =

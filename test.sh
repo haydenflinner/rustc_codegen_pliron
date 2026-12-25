@@ -1649,7 +1649,7 @@ t_cgucache() {
     local n=$1 c=$2; shift 2
     rm -rf $d/$n && mkdir -p $d/$n/o
     env CCG_KEEP=$d/$n/o PLIRON_CACHE_DIR=$d/$c PLIRON_TRACE=pliron::cgucache "$@" \
-      rustc $BE --edition 2024 -O -g -C codegen-units=16 -C linker=$d/wrap-cc -o $d/$n/m $d/m.rs 2> $d/$n.log
+      rustc $BE --edition 2024 -O ${CCG_G:--g} -C codegen-units=16 -C linker=$d/wrap-cc -o $d/$n/m $d/m.rs 2> $d/$n.log
   }
   ccg_objs() { (cd $d/$1/o && for f in m.m.*-cgu.*.rcgu.o; do echo "$f $(cksum < $f)"; done); }
   ccg_stat() { grep -o "cgucache hitsA=.*" $d/$1.log | tail -1; }
@@ -1679,6 +1679,28 @@ t_cgucache() {
   if ccg nbchk ucache-nb PLIRON_CGUCACHE=1 PLIRON_UNSAFE_CGUCACHE_NODBG=1 PLIRON_CGUCACHE_CHECK=1; then
     echo "cgucache-g: the oracle did not panic on stale debug info" >&2; return 1
   fi
+  # Leg `slrank`: the whole-pipeline cache keyed on source locations by
+  # rank (PLIRON_PIPECACHE_SLRANK=1), CGU tier off. A statement added to
+  # `a::f` gives it new locations and renumbers those of the functions
+  # after it; the warm build must equal a cold one and replay more
+  # functions than the same build keyed on absolute ids. Line tables only:
+  # with variables (-g) a function carries value labels and skips the
+  # whole-pipeline cache.
+  local CCG_G="-C debuginfo=1"
+  cp tests/cgucache/main.rs $d/m.rs
+  ccg sloff0 slocache PLIRON_CGUCACHE=0 PLIRON_STEPCACHE=0 || return 1
+  ccg sla0 slacache PLIRON_CGUCACHE=0 PLIRON_PIPECACHE_SLRANK=0 || return 1
+  ccg slr0 slrcache PLIRON_CGUCACHE=0 PLIRON_PIPECACHE_SLRANK=1 || return 1
+  perl -0pi -e 's|// EDIT_WRITE|// EDIT_WRITE\n        let x = std::hint::black_box(x);|' $d/m.rs
+  ccg sloff slocache PLIRON_CGUCACHE=0 PLIRON_STEPCACHE=0 || return 1
+  ccg sla1 slacache PLIRON_CGUCACHE=0 PLIRON_PIPECACHE_SLRANK=0 PLIRON_TRACE=pliron::stepcache || return 1
+  ccg slr1 slrcache PLIRON_CGUCACHE=0 PLIRON_PIPECACHE_SLRANK=1 PLIRON_TRACE=pliron::stepcache || return 1
+  [ "$(ccg_objs sloff0)" != "$(ccg_objs sloff)" ] || { echo "cgucache-slrank: the edit changed no object" >&2; return 1; }
+  for n in sla1 slr1; do [ "$(ccg_objs sloff)" = "$(ccg_objs $n)" ] || { echo "cgucache-slrank: the $n objects differ from the uncached build" >&2; return 1; }; done
+  local ha hr
+  ha=$(grep -c "stepcache .*pipe-hit" $d/sla1.log); hr=$(grep -c "stepcache .*pipe-hit" $d/slr1.log)
+  echo "cgucache-slrank: pipe hits after the edit: absolute $ha, by rank $hr"
+  [ "$hr" -gt "$ha" ] || { echo "cgucache-slrank: keys by rank replayed no more than absolute keys ($hr vs $ha)" >&2; return 1; }
 }
 
 t_incrxfacts() {

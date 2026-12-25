@@ -1816,7 +1816,7 @@ fn run_steps(p: &mut Pipe, check_each: bool) -> bool {
     // `-g` value labels name this CGU's variable pieces, and cache keys
     // don't see them: a hit would replay another function's labels.
     let labelled = p.clctx.func.dfg.values_labels.is_some();
-    let pk = if check_each || labelled {
+    let pk = if check_each || labelled || !crate::stepcache::pipe_tier(p.unopt) {
         None
     } else {
         match crate::stepcache::pipeline_lookup(p, &mut an) {

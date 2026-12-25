@@ -28,6 +28,9 @@ Runs, after one `cargo build`:
             CORPUS_SAMPLE_OVER functions (`harness/corpus.sh clcg`:
             cranelift-codegen, ~38k) is sampled, every Nth function, to
             about that many; `--full` replays all of it (~1 min more).
+  slrank    `clif-check slrank` over every 4th std corpus function (`--full`:
+            all): the pipeline commutes with relabelling source locations,
+            which the rank-keyed pipe cache (PLIRON_PIPECACHE_SLRANK) needs
   rafuzz    harness/rafuzz.py quick (~15 s): fixed regalloc2 fuzz seeds under
             four knob combinations and the smoke corpus with regalloc2's
             checker; only when vendor/regalloc2, cranelift's machinst or the
@@ -295,6 +298,15 @@ def main():
         jobs.append(("rafuzz", lambda: run("rafuzz", [sys.executable, "-I", "harness/rafuzz.py", "quick",
                                                       "--if-changed", "--clif-check", CLIF_CHECK])))
     cdir = os.path.join(ROOT, "target/corpus")
+    # The rank-keyed whole-pipeline cache (`PLIRON_PIPECACHE_SLRANK`)
+    # assumes no step computes with a source location: the pipeline run on
+    # relabelled locations must be the relabelled run. `clif-check slrank`
+    # checks it on the std corpus (every 4th function, ~2 s release); a
+    # step that groups or orders by a location's value fails it.
+    if want("slrank") and os.path.isdir(os.path.join(cdir, "std")):
+        jobs.append(("slrank", lambda: run("slrank", [CLIF_CHECK, "slrank", os.path.join(cdir, "std"),
+                                                      "--every", "1" if a.full else "4"],
+                                           {"PLIRON_STEPCACHE": "0", "PLIRON_MEMCACHE": "0"})))
     for d in sorted(os.listdir(cdir)) if os.path.isdir(cdir) else []:
         if want(f"corpus:{d}"):
             jobs.append((f"corpus:{d}", lambda d=d: corpus_job(d, a.full)))

@@ -1455,9 +1455,31 @@ time, memory, code size, stack frames) in ~20 min and writes
   +1.7% (Linux), peak RSS +0..1.4%. Flipped on the tier-2 crate matrix
   (tier on, then under CHECK) and edit sweeps of seven kinds on rg and syn,
   macOS and Linux, every object equal to a tier-off build. Stanza
-  `cgucache` (legs `pool`, `poolx`, `chunk`, `chunks` and `g` (16 CGUs at `-g`, two edits); the
-  three probes must fail it);
+  `cgucache` (legs `pool`, `poolx`, `chunk`, `chunks`, `g` (16 CGUs at `-g`, two edits) and
+  `slrank`; the three probes must fail it);
   `docs/history/2026-12-25-cgu-tier.md` §7.
+- `PLIRON_PIPECACHE=0|opt` (cache configuration, not keyed; default all)
+  — the step cache's whole-pipeline tier (`pipe/`, one entry per function's
+  CLIF pipeline): `=0` off, `=opt` only in optimized builds. At `-O0` it is
+  a pure loss: ripgrep's dev build (cargo's profile, CGU tier on) cold
+  263.3G with it, 191.1G with `=opt` (stock 143.2G), warm 117.4G / 117.9G,
+  cache 215 / 60 MB. `PLIRON_PIPECACHE_SLRANK=1` (opt-in, not keyed): the
+  pipe key reads a `-g` function's source locations by rank instead of id
+  (lowering puts a function's srclocs on base 0: they are its CGU's location
+  ids, and `dbg::compact` numbers them in table order, so an edit early in a
+  CGU renumbers every later function's), the entry stores ranks and a hit
+  maps them back through the function's own sorted list. Sound because no
+  step computes with a srcloc (they are copied or grouped by equality):
+  `clif-check slrank DIR` runs each corpus function with synthetic
+  locations and again relabelled `3x + 7` and wants the relabelled output
+  (std 4,129 and clcg 12,337 functions equal; a panicstub keyed on
+  `loc / 2` fails 10), and the gate runs it (job `slrank`). rg at
+  `-Cdebuginfo=1`, CGU tier off: an edit 204.1G -> 138.7G (`-Cdebuginfo=0`
+  about 131G), cold 242.6G -> 230.7G; the 14-edit sweep with the CGU tier
+  on 1,079G -> 762G, every object equal to a cold build. Functions with
+  value labels (variables, `-Cdebuginfo=2`) skip the pipe tier whatever the
+  knob (`pipeline.rs`, `labelled`): rg at `-Cdebuginfo=2` an edit is a cold
+  build (227.9G).
 - `harness/editsweep.py [--crate rg|syn] [--n N] [--kinds K,..] [--check]
   [--revert] [--same-line] [K=V..] [-- RUSTC ARGS]` — seeded one-line edits
   to a `capture.py` crate, `--n` per kind, each in its own function:
