@@ -96,6 +96,8 @@ def build(args, env, d, backend, cgus):
     ]
     full = dict(os.environ)
     full.update(env)
+    # Two builds of one configuration must both compile, not replay.
+    full.setdefault("PLIRON_CGUCACHE", "0")
     r = subprocess.run(cmd, env=full, capture_output=True, text=True)
     if r.returncode != 0:
         return None, r.stderr[-400:]

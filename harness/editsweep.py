@@ -4,6 +4,7 @@ how fast? The proof of the CGU tier (`PLIRON_CGUCACHE`, src/cgucache.rs)
 and of any other rebuild cache.
 
   harness/editsweep.py [--crate rg] [--n 6] [--seed 1] [--backend SO]
+                       [--kinds body,inline,..] [--revert]
                        [--no-ref] [--check] [--stock] [--same-line] [--out DIR]
                        [K=V ...]
                        [-- RUSTC ARGS]
@@ -32,7 +33,30 @@ for each:
      must equal,
   4. with `--check`, builds it warm again under `PLIRON_CGUCACHE_CHECK=1`
      (every hit recomputed and compared; a difference panics),
-  5. restores the file.
+  5. restores the file; with `--revert`, builds the restored crate warm
+     again, which must replay to the unedited build's objects.
+
+`--kinds` (default `body`) names the edits, `--n` of each, every one on a
+different function, so different invalidation shapes are covered:
+
+  body      the `black_box` statement above (an IR change in one body),
+  inline    `#[inline] ` before the signature (the body becomes available
+            to other CGUs: cross-CGU copies and inlining change),
+  noinline  `#[inline(never)] ` (the reverse),
+  caller    `#[track_caller] ` (a signature change: every caller passes a
+            hidden `&Location` argument from then on),
+  newfn     a new nested function, called from the body (a new mono item:
+            the partitioner sees a new root),
+  delstmt   the body's first single-line statement commented out (a
+            deletion; the line count stays),
+  literal   an `x` put at the start of a string literal in the body (a
+            constant changes).
+
+The attribute, `newfn` and `literal` edits keep every line where it was;
+`body` moves later lines unless `--same-line`. An edit that does not
+compile (`#[track_caller]` on `main`, a deleted statement a later one
+needs) shows as `skipped` when the tier-off reference fails too, and as a
+failure when only the warm build does.
 
 It prints one row per edit (instructions retired by the warm build, CGU
 hits and misses, whether the objects equal the reference) and a summary;
@@ -90,6 +114,70 @@ def candidates(root_dir, seed, n):
     return [c for _, c in ranked[:n]]
 
 
+def body_end(lines, i):
+    """Index of the line that closes the body opened on line `i` (braces
+    counted outside string and char literals, crudely), or None."""
+    depth = 0
+    for j in range(i, min(len(lines), i + 400)):
+        t = re.sub(r'"(\\.|[^"\\])*"', '""', lines[j])
+        t = re.sub(r"'(\\.|[^'\\])'", "''", t).split("//")[0]
+        depth += t.count("{") - t.count("}")
+        if depth <= 0 and j > i:
+            return j
+        if depth <= 0 and j == i and "{" in t:
+            return None
+    return None
+
+
+def apply_edit(kind, lines, i, indent, tag, same_line):
+    """The edited lines for edit `kind` of the function opened on line `i`,
+    or None when the function offers no place for it."""
+    out = list(lines)
+    prev = "\n".join(lines[max(0, i - 3):i])
+    if kind == "body":
+        if same_line:
+            out[i] += f" ::std::hint::black_box({tag}u32);"
+        else:
+            out.insert(i + 1, f"{indent}    ::std::hint::black_box({tag}u32);")
+        return out
+    if kind in ("inline", "noinline", "caller"):
+        if "#[inline" in prev or "#[track_caller" in prev or "#[no_mangle" in prev or "extern" in lines[i]:
+            return None
+        if kind == "caller" and (re.search(r"\bfn\s+main\b", lines[i]) or "async" in lines[i]):
+            return None
+        attr = {"inline": "#[inline]", "noinline": "#[inline(never)]", "caller": "#[track_caller]"}[kind]
+        out[i] = indent + attr + " " + lines[i][len(indent):]
+        return out
+    if kind == "newfn":
+        out[i] += (f" #[inline(never)] fn __editsweep_new(x: u32) -> u32 {{ x.rotate_left(5) ^ {tag} }}"
+                   f" ::std::hint::black_box(__editsweep_new(::std::hint::black_box({tag}u32)));")
+        return out
+    end = body_end(lines, i)
+    if end is None:
+        return None
+    if kind == "delstmt":
+        depth = 0
+        for j in range(i + 1, end):
+            t = lines[j].strip()
+            if (t.endswith(";") and not t.startswith(("let ", "return", "//", "break", "continue"))
+                    and "{" not in t and "}" not in t and lines[j - 1].rstrip().endswith((";", "{", "}"))
+                    and not t.startswith((")", "."))):
+                out[j] = lines[j].replace(t, "// " + t, 1)
+                return out
+        return None
+    if kind == "literal":
+        for j in range(i + 1, end):
+            t = lines[j]
+            if t.strip().startswith(("//", "#")) or "cfg" in t or "'\"'" in t or 'r"' in t or "r#" in t:
+                continue
+            m = re.search(r'(?<![\w\\])"(?=[A-Za-z])', t)
+            if m:
+                out[j] = t[:m.end()] + "x" + t[m.end():]
+                return out
+        return None
+    raise ValueError(f"unknown edit kind {kind}")
+
+
 def stats(log):
     try:
         for line in open(log, errors="replace"):
@@ -103,7 +191,7 @@ def stats(log):
 def main():
     args = sys.argv[1:]
     crate, n, seed, backend, ref, check, stock, out = "rg", 6, 1, cap.default_backend(), True, False, False, None
-    same_line = False
+    same_line, revert, kinds = False, False, ["body"]
     kv, extra = {}, ["-Cdebuginfo=0"]
     if "--" in args:
         i = args.index("--")
@@ -126,6 +214,10 @@ def main():
             stock = True
         elif a == "--same-line":
             same_line = True
+        elif a == "--revert":
+            revert = True
+        elif a == "--kinds":
+            kinds = next(it).split(",")
         elif a == "--out":
             out = os.path.abspath(next(it))
         elif "=" in a and not a.startswith("-"):
@@ -139,6 +231,7 @@ def main():
     kv["PLIRON_TRACE"] = "pliron::cgucache"
     # The reference: the same settings but the cache's own.
     refkv = {k: v for k, v in kv.items() if k not in ("PLIRON_CGUCACHE", "PLIRON_CODECACHE", "PLIRON_TRACE")}
+    refkv["PLIRON_CGUCACHE"] = "0"
     c = cap.load(crate)
     # Two sweeps (or any other editor) on one source tree corrupt each other:
     # a restore can write the other's edit back. One sweep per crate.
@@ -166,8 +259,23 @@ def main():
         src = next(a for a in c["argv"] if a.endswith(".rs"))
         root_dir = os.path.dirname(src)
         cap.load = lambda name, c=c: c
-    picks = candidates(root_dir, seed, n)
-    print(f"editsweep {crate}: {len(picks)} edits from {root_dir}, seed {seed}, "
+    # `n` edits of each kind, each on a function no other edit takes.
+    pool = candidates(root_dir, seed, 1 << 30)
+    picks, used = [], set()
+    for kind in kinds:
+        got = 0
+        for path, i, indent in pool:
+            if got == n:
+                break
+            if (path, i) in used:
+                continue
+            lines = open(path, encoding="utf-8").read().split("\n")
+            if apply_edit(kind, lines, i, indent, 1000, same_line) is None:
+                continue
+            used.add((path, i))
+            picks.append((kind, path, i, indent))
+            got += 1
+    print(f"editsweep {crate}: {len(picks)} edits ({','.join(kinds)}) from {root_dir}, seed {seed}, "
           f"{' '.join(f'{k}={v}' for k, v in kv.items())}", flush=True)
     if stock:
         r = cap.measure(crate, "stock", {}, extra=extra)
@@ -182,24 +290,28 @@ def main():
           + ("" if r["hash"] == base_hash else "  MISMATCH vs cold"), flush=True)
     bad = r["hash"] != base_hash
     rows = []
-    for k, (path, i, indent) in enumerate(picks, 1):
+    skipped = 0
+    for k, (kind, path, i, indent) in enumerate(picks, 1):
         text = open(path, encoding="utf-8").read()
         lines = text.split("\n")
         name = re.search(r"fn\s+(\w+)", lines[i]).group(1)
         rel = os.path.relpath(path, c["cwd"])
-        if same_line:
-            lines[i] += f" ::std::hint::black_box({1000 + k}u32);"
-        else:
-            lines.insert(i + 1, f"{indent}    ::std::hint::black_box({1000 + k}u32);")
+        lines = apply_edit(kind, lines, i, indent, 1000 + k, same_line)
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines))
             wlog = os.path.join(out, f"e{k}.warm.log")
             w = cap.measure(crate, backend, kv, extra=extra, keep_cache=cache, keep_log=wlog)
-            row = {"edit": f"{rel}:{i + 1} {name}", "warm_G": round(insn(w), 2), "rc": w["rc"],
+            row = {"edit": f"{kind} {rel}:{i + 1} {name}", "warm_G": round(insn(w), 2), "rc": w["rc"],
                    "tier": stats(wlog), "hash": w["hash"]}
-            if ref:
+            if ref or w["rc"] != 0:
                 rr = cap.measure(crate, backend, refkv, extra=extra)
+                if w["rc"] != 0 and rr["rc"] != 0:
+                    # The edit does not compile: not the tier's doing.
+                    row = {"edit": row["edit"], "skipped": "does not compile"}
+                    skipped += 1
+                    print(json.dumps(row), flush=True)
+                    continue
                 row["ref"] = rr["hash"]
                 row["same"] = rr["hash"] == w["hash"]
             if check:
@@ -210,14 +322,20 @@ def main():
         finally:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
-        ok = w["rc"] == 0 and row.get("same", True) and row.get("check", "ok") == "ok"
+        if revert:
+            rv = cap.measure(crate, backend, kv, extra=extra, keep_cache=cache,
+                             keep_log=os.path.join(out, f"e{k}.revert.log"))
+            row["revert_G"] = round(insn(rv), 2)
+            row["revert_same"] = rv["hash"] == base_hash
+        ok = (w["rc"] == 0 and row.get("same", True) and row.get("check", "ok") == "ok"
+              and row.get("revert_same", True))
         bad |= not ok
         rows.append(row)
         print(json.dumps(row), flush=True)
     warm = [r["warm_G"] for r in rows if r["rc"] == 0]
     if warm:
         warm.sort()
-        print(f"summary: {len(rows)} edits, warm median {warm[len(warm) // 2]:.2f}G "
+        print(f"summary: {len(rows)} edits ({skipped} more skipped), warm median {warm[len(warm) // 2]:.2f}G "
               f"(min {warm[0]:.2f}, max {warm[-1]:.2f}), "
               f"{'all objects equal the cold reference' if not bad else 'MISMATCH'}", flush=True)
     sys.exit(1 if bad else 0)

@@ -1457,15 +1457,16 @@ t_codecache() {
   # -g pair must be byte-identical to the tier-off build's; the warm build
   # must replay (no compile); and PLIRON_CODECACHE_CHECK=1 compiles on each
   # hit and panics if a stored entry differs from the fresh compile. Leg
-  # twins: below.
+  # twins: below. Every build sets PLIRON_CGUCACHE=0: a CGU replay would
+  # leave the compile tier nothing to do.
   local f d
   for g in "" "-g"; do
     d=$out/codecache$g
     rm -rf $d && mkdir -p $d
-    PLIRON_CACHE_DIR=$d/off-cache rustc $BE --edition 2024 -O $g -C codegen-units=8 --emit obj --out-dir $d/off tests/std/main.rs || return 1
-    PLIRON_CODECACHE=1 PLIRON_CACHE_DIR=$d/cache rustc $BE --edition 2024 -O $g -C codegen-units=8 --emit obj --out-dir $d/cold tests/std/main.rs || return 1
-    PLIRON_CODECACHE=1 PLIRON_CACHE_DIR=$d/cache PLIRON_TRACE_FILE=$d/warm.trace rustc $BE --edition 2024 -O $g -C codegen-units=8 --emit obj --out-dir $d/warm tests/std/main.rs || return 1
-    PLIRON_CODECACHE=1 PLIRON_CODECACHE_CHECK=1 PLIRON_CACHE_DIR=$d/cache rustc $BE --edition 2024 -O $g -C codegen-units=8 --emit obj --out-dir $d/check tests/std/main.rs 2> $d/check.log || { grep -E "error|panicked|codecache" $d/check.log | head -5 >&2; return 1; }
+    PLIRON_CGUCACHE=0 PLIRON_CACHE_DIR=$d/off-cache rustc $BE --edition 2024 -O $g -C codegen-units=8 --emit obj --out-dir $d/off tests/std/main.rs || return 1
+    PLIRON_CGUCACHE=0 PLIRON_CODECACHE=1 PLIRON_CACHE_DIR=$d/cache rustc $BE --edition 2024 -O $g -C codegen-units=8 --emit obj --out-dir $d/cold tests/std/main.rs || return 1
+    PLIRON_CGUCACHE=0 PLIRON_CODECACHE=1 PLIRON_CACHE_DIR=$d/cache PLIRON_TRACE_FILE=$d/warm.trace rustc $BE --edition 2024 -O $g -C codegen-units=8 --emit obj --out-dir $d/warm tests/std/main.rs || return 1
+    PLIRON_CGUCACHE=0 PLIRON_CODECACHE=1 PLIRON_CODECACHE_CHECK=1 PLIRON_CACHE_DIR=$d/cache rustc $BE --edition 2024 -O $g -C codegen-units=8 --emit obj --out-dir $d/check tests/std/main.rs 2> $d/check.log || { grep -E "error|panicked|codecache" $d/check.log | head -5 >&2; return 1; }
     grep -q " codecache-hit " $d/warm.trace || { echo "codecache$g: the warm build replayed nothing" >&2; return 1; }
     ! grep -q " codecache-miss " $d/warm.trace || { echo "codecache$g: the warm build compiled $(grep -c ' codecache-miss ' $d/warm.trace) functions" >&2; return 1; }
     for f in $d/off/*.o; do
@@ -1482,8 +1483,8 @@ t_codecache() {
   # won the race).
   d=$out/codecache-twins
   rm -rf $d && mkdir -p $d
-  PLIRON_PAR=1 PLIRON_CACHE_DIR=$d/off-cache rustc $BE --edition 2024 -O -C codegen-units=1 --emit obj --out-dir $d/off tests/codecache/main.rs || return 1
-  PLIRON_PAR=1 PLIRON_CODECACHE=1 PLIRON_CACHE_DIR=$d/cache PLIRON_TRACE_FILE=$d/cold.trace rustc $BE --edition 2024 -O -C codegen-units=1 --emit obj --out-dir $d/cold tests/codecache/main.rs || return 1
+  PLIRON_PAR=1 PLIRON_CGUCACHE=0 PLIRON_CACHE_DIR=$d/off-cache rustc $BE --edition 2024 -O -C codegen-units=1 --emit obj --out-dir $d/off tests/codecache/main.rs || return 1
+  PLIRON_PAR=1 PLIRON_CGUCACHE=0 PLIRON_CODECACHE=1 PLIRON_CACHE_DIR=$d/cache PLIRON_TRACE_FILE=$d/cold.trace rustc $BE --edition 2024 -O -C codegen-units=1 --emit obj --out-dir $d/cold tests/codecache/main.rs || return 1
   grep -q " codecache-hit .*mix" $d/cold.trace || { echo "codecache-twins: no twin replayed within the cold build" >&2; return 1; }
   cmp $d/off/main.o $d/cold/main.o || { echo "codecache-twins: a replayed twin changed the object (MERGEFN)" >&2; return 1; }
 }
@@ -1525,14 +1526,14 @@ t_cgucache() {
     }
     cc_stat() { grep -o "cgucache hitsA=.*" $d/$1.log | tail -1; }
     for n in off0 cold0 warm0 off1 warm1 check1 nr0 nr1 nrchk nd0 nd1 ndchk; do mkdir -p $d/$n; done
-    cc_build off0 offcache || return 1
+    cc_build off0 offcache PLIRON_CGUCACHE=0 || return 1
     cc_build cold0 cache PLIRON_CGUCACHE=1 || return 1
     cc_build warm0 cache PLIRON_CGUCACHE=1 || return 1
     want0=$($d/off0/m 2>/dev/null | tr '\n' ' ')
     cc_stat warm0 | grep -q "misses=0 bypassed=0" && ! cc_stat warm0 | grep -q "hitsB=0 " \
       || { echo "cgucache-$leg: the warm build did not replay every CGU: $(cc_stat warm0)" >&2; return 1; }
     sed -i.bak "$ed" $d/m.rs
-    cc_build off1 offcache || return 1
+    cc_build off1 offcache PLIRON_CGUCACHE=0 || return 1
     cc_build warm1 cache PLIRON_CGUCACHE=1 || return 1
     cc_build check1 cache PLIRON_CGUCACHE=1 PLIRON_CGUCACHE_CHECK=1 || { grep -E "panicked|CGUCACHE" $d/check1.log | head -3 >&2; return 1; }
     want1=$($d/off1/m 2>/dev/null | tr '\n' ' ')
@@ -1747,15 +1748,15 @@ t_cacheident() {
   printf 's }\n' >> $gen
   local cguflags="-Ccodegen-units=8"
   mkdir -p $out/cid-ref $out/cid-t1 $out/cid-t2
-  PLIRON_STEPCACHE=0 PLIRON_MEMCACHE=0 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-ref/out.rlib 2>/dev/null || return 1
+  PLIRON_CGUCACHE=0 PLIRON_STEPCACHE=0 PLIRON_MEMCACHE=0 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-ref/out.rlib 2>/dev/null || return 1
   # Prime the shared cache first: in a fresh-cache build every CGU compiles
   # concurrently, so stores rarely land before the matching lookups and hits
   # almost never fire — an unprimed oracle is vacuous. t1/t2 then replay
   # cross-process hit variants, which is the shape this oracle guards.
   mkdir -p $out/cid-prime
-  PLIRON_STEPCACHE=1 PLIRON_MEMCACHE=0 PLIRON_CACHE_DIR=$out/cid-cache1 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-prime/out.rlib 2>/dev/null || return 1
-  PLIRON_STEPCACHE=1 PLIRON_MEMCACHE=0 PLIRON_CACHE_DIR=$out/cid-cache1 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-t1/out.rlib 2>/dev/null || return 1
-  PLIRON_STEPCACHE=1 PLIRON_MEMCACHE=0 PLIRON_CACHE_DIR=$out/cid-cache1 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-t2/out.rlib 2>/dev/null || return 1
+  PLIRON_CGUCACHE=0 PLIRON_STEPCACHE=1 PLIRON_MEMCACHE=0 PLIRON_CACHE_DIR=$out/cid-cache1 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-prime/out.rlib 2>/dev/null || return 1
+  PLIRON_CGUCACHE=0 PLIRON_STEPCACHE=1 PLIRON_MEMCACHE=0 PLIRON_CACHE_DIR=$out/cid-cache1 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-t1/out.rlib 2>/dev/null || return 1
+  PLIRON_CGUCACHE=0 PLIRON_STEPCACHE=1 PLIRON_MEMCACHE=0 PLIRON_CACHE_DIR=$out/cid-cache1 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-t2/out.rlib 2>/dev/null || return 1
   [[ -x "$llvmar" ]] || { echo "cacheident: no llvm-ar" >&2; return 1; }
   local d ndiff=0 ncmp=0 b outabs
   outabs=$(cd $out && pwd)
@@ -1780,6 +1781,7 @@ t_pardet() {
   # enough functions for the pool to actually interleave. Guards the
   # finish_jobs declaration-order re-sort (2026-12: emission followed
   # produce order and regex-syntax diverged 15/16 members par-vs-ser).
+  # PLIRON_CGUCACHE=0: the second parallel build must not replay the first.
   local cc t
   for cc in xcguhome sroa; do
     for t in par ser par2; do
@@ -1787,9 +1789,9 @@ t_pardet() {
       [[ $t == ser ]] && penv=0
       mkdir -p $out/pd-$cc-$t
       if [[ -n "$penv" ]]; then
-        PLIRON_PAR=0 rustc $BE --edition 2021 -O -Ccodegen-units=4 --emit obj --out-dir $out/pd-$cc-$t tests/$cc/main.rs 2>/dev/null || return 1
+        PLIRON_CGUCACHE=0 PLIRON_PAR=0 rustc $BE --edition 2021 -O -Ccodegen-units=4 --emit obj --out-dir $out/pd-$cc-$t tests/$cc/main.rs 2>/dev/null || return 1
       else
-        rustc $BE --edition 2021 -O -Ccodegen-units=4 --emit obj --out-dir $out/pd-$cc-$t tests/$cc/main.rs 2>/dev/null || return 1
+        PLIRON_CGUCACHE=0 rustc $BE --edition 2021 -O -Ccodegen-units=4 --emit obj --out-dir $out/pd-$cc-$t tests/$cc/main.rs 2>/dev/null || return 1
       fi
     done
     local f b ndiff=0 ncmp=0
@@ -1901,9 +1903,10 @@ t_chunk() {
       echo "chunk: expected localized bridge symbols" >&2; cat "$d/unwindstd.log" >&2; return 1
     }
   fi
-  PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=4 \
+  # PLIRON_CGUCACHE=0: the second build must compile, not replay the first.
+  PLIRON_CGUCACHE=0 PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=4 \
     rustc $BE --edition 2021 -O -C codegen-units=1 --emit obj tests/unwindstd/main.rs -o "$d/uw1.o" || return 1
-  PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=4 \
+  PLIRON_CGUCACHE=0 PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=4 \
     rustc $BE --edition 2021 -O -C codegen-units=1 --emit obj tests/unwindstd/main.rs -o "$d/uw2.o" || return 1
   cmp "$d/uw1.o" "$d/uw2.o" || { echo "chunk: non-deterministic object output" >&2; return 1; }
   if grep -q 'allroots=true' "$d/unwindstd.log"; then

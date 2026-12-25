@@ -228,6 +228,8 @@ def determinism_one(case):
 
 
 def suite_determinism(args):
+    # The second build must compile, not replay the first (`PLIRON_CGUCACHE`).
+    os.environ.setdefault("PLIRON_CGUCACHE", "0")
     for i in (1, 2):
         os.makedirs(os.path.join(OUT, f"determinism/{i}"), exist_ok=True)
     cases = [c for c in smoke_cases() if args.filter in c[0]]

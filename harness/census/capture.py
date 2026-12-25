@@ -179,6 +179,8 @@ def measure(name, backend, kv, record=None, extra=(), keep_cache=None, keep_log=
     env.update(c["env"])
     env.update(RUSTUP_TOOLCHAIN=TOOLCHAIN, PLIRON_CACHE_DIR=cache,
                RUSTC_ICE=os.path.join(ROOT, "target", "ices"))
+    # A census measures the compiler: the CGU tier only when asked for.
+    env["PLIRON_CGUCACHE"] = "0"
     env.update(kv)
     argv = replay_argv(c, od, backend, extra)
     res = {}

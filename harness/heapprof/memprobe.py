@@ -27,6 +27,7 @@ def run_one(args, backend, tmp, xenv):
     if backend:
         cmd.append(f"-Zcodegen-backend={backend}")
     env = dict(os.environ, RUSTUP_TOOLCHAIN=ctime.TOOLCHAIN, RUSTC_ICE=os.path.join(ROOT, "target/ices"), **(xenv or {}))
+    env.setdefault("PLIRON_CGUCACHE", "0")  # as ctime.time_one
     t = time.time()
     p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     err = p.stderr.read()
