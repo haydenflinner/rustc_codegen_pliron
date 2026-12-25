@@ -900,10 +900,40 @@ fn slot_bytes(wb: u32) -> i64 {
 /// bit width) -> value, kept per alloca. Every store and copy retires the
 /// entries of one slot; with one flat map each of them scanned every
 /// tracked entry of every slot, quadratic in a callee's stores.
-#[derive(Default)]
+thread_local! {
+    static TEST_SLOTFLOW: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with `PLIRON_INLINE_SLOTFLOW` forced on or off on this thread
+/// (tests: the environment is read once per process).
+pub fn with_slotflow_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SLOTFLOW.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_SLOTFLOW.with(|c| c.replace(Some(on))));
+    f()
+}
+
+#[derive(Default, Clone)]
 struct SlotMem(FxHashMap<Value, FxHashMap<(i64, u32), u128>>);
 
 impl SlotMem {
+    /// The entries every state of `ins` holds with the same value: what a
+    /// join knows whichever edge it came in on.
+    fn meet(mut ins: Vec<SlotMem>) -> SlotMem {
+        let Some(mut acc) = ins.pop() else { return SlotMem::default() };
+        for o in &ins {
+            acc.0.retain(|b, m| {
+                let Some(om) = o.0.get(b) else { return false };
+                m.retain(|key, v| om.get(key) == Some(v));
+                !m.is_empty()
+            });
+        }
+        acc
+    }
     fn get(&self, b: Value, o: i64, w: u32) -> Option<u128> {
         self.0.get(&b)?.get(&(o, w)).copied()
     }
@@ -991,6 +1021,20 @@ fn cost_of_ref_cap(
     // branches it controls really do fold — std `hash_one`'s SipHash tail
     // machinery is ~2/3 of the raw op count and all of it dies.
     let mut mem = SlotMem::default();
+    // `PLIRON_INLINE_SLOTFLOW=1` (opt-in): `mem` follows the edges. A block
+    // starts from the meet of the states its incoming edges carried (a
+    // folded edge carries nothing to meet), or from nothing while one of
+    // its edges is still unvisited (a back edge). Without it `mem` is one
+    // state in layout order, and a join reads whatever the arm laid out
+    // last stored: the two arms of `match (&*a, &*b)` in num-bigint's
+    // `Mul::mul` store 1 and 0 to one flag, the join loaded 0 and folded
+    // the dispatch, and a 1,000-op body with 21 warm calls scored 45 ops.
+    let slotflow2 = crate::env_is("PLIRON_INLINE_SLOTFLOW", "2");
+    let slotflow = specmem
+        && TEST_SLOTFLOW
+            .with(|c| c.get())
+            .unwrap_or_else(|| crate::env_is("PLIRON_INLINE_SLOTFLOW", "1") || slotflow2);
+    let mut edge_mem: FxHashMap<Ptr<BasicBlock>, Vec<Option<SlotMem>>> = FxHashMap::default();
     // PLIRON_INLINE_COSTTRACE=<substr>: per-callee walk counters.
     static COSTTRACE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let trace = COSTTRACE.get_or_init(|| crate::env_get("PLIRON_INLINE_COSTTRACE").unwrap_or_default().to_string());
@@ -1029,10 +1073,24 @@ fn cost_of_ref_cap(
             }
             done.insert(b);
             progressed = true;
+            if slotflow && b != entry {
+                let ins = edge_mem.remove(&b).unwrap_or_default();
+                mem = if !slotflow2 && ins.len() < npred.get(&b).copied().unwrap_or(0) {
+                    SlotMem::default()
+                } else {
+                    SlotMem::meet(ins.into_iter().flatten().collect())
+                };
+            }
+            if tracing {
+                tracing::debug!(target: "pliron::inline_cost", "costtrace-block {} npred={:?}", format!("{:?}", b), npred.get(&b));
+            }
             let binv = st.invokes.may_be_in(ctx, b);
             for op in b.deref(ctx).iter(ctx) {
                 if binv && let Some(&(l, _)) = st.invokes.get(op) {
                     live.insert(l);
+                    if slotflow {
+                        edge_mem.entry(l).or_default().push(Some(mem.clone()));
+                    }
                 }
                 let is_term = op.deref(ctx).get_num_successors() > 0
                     || Operation::is_op::<ReturnOp>(op, ctx)
@@ -1040,8 +1098,28 @@ fn cost_of_ref_cap(
                 if is_term {
                     let edges = live_edges(ctx, &k, op);
                     let folded = edges.len() < op.deref(ctx).get_num_successors();
+                    if tracing && folded {
+                        let c = (op.deref(ctx).get_num_operands() > 0).then(|| op.deref(ctx).get_operand(ctx, 0));
+                        let cdef = c.map(|c| c.defining_op().map_or("arg".to_string(), |d| {
+                            let dd = d.deref(ctx);
+                            let srcs: Vec<String> = (0..dd.get_num_operands()).map(|i| {
+                                let o = dd.get_operand(ctx, i);
+                                o.defining_op().map_or("arg".to_string(), |e| Operation::get_opid(e, ctx).to_string())
+                            }).collect();
+                            format!("{} <- {:?}", Operation::get_opid(d, ctx), srcs)
+                        }));
+                        tracing::debug!(target: "pliron::inline_cost", "costtrace-fold {fname}: {} cond={:?} k={:?}", Operation::get_opid(op, ctx), cdef, c.and_then(|c| k.get(c)));
+                    }
                     if !free_op(ctx, st, op) && !folded {
                         cost.n += 1;
+                    }
+                    if slotflow {
+                        let taken: FxHashSet<Ptr<BasicBlock>> = edges.iter().map(|(s, _)| *s).collect();
+                        let succs: Vec<Ptr<BasicBlock>> = op.deref(ctx).successors(ctx).collect();
+                        for s in succs {
+                            let c = taken.contains(&s).then(|| mem.clone());
+                            edge_mem.entry(s).or_default().push(c);
+                        }
                     }
                     for (s, opds) in edges {
                         live.insert(s);
@@ -1146,6 +1224,9 @@ fn cost_of_ref_cap(
                         {
                             k.map.insert(r, v);
                             n_fwd += 1;
+                            if tracing {
+                                tracing::debug!(target: "pliron::inline_cost", "costtrace-fwd {}@{:?} off={off} w={wb} v={v}", Operation::get_opid(op, ctx), op.deref(ctx).get_parent_block().map(|b| format!("{:?}", b)));
+                            }
                             continue;
                         }
                         // Bytes copied out of by-reference constants.
@@ -1191,6 +1272,9 @@ fn cost_of_ref_cap(
                             {
                                 mem.insert(base, off, wb, v & mask(wb));
                                 n_stored += 1;
+                                if tracing {
+                                    tracing::debug!(target: "pliron::inline_cost", "costtrace-store {}@{:?} off={off} w={wb} v={v}", Operation::get_opid(op, ctx), op.deref(ctx).get_parent_block().map(|b| format!("{:?}", b)));
+                                }
                             }
                         }
                     } else if let Some(base) = reaches_alloca(ctx, st, addr, &alias) {
