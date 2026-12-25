@@ -1538,7 +1538,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   on, 14 edits: median 82.67G -> 61.66G, sum 1,253G -> 1,054G, every
   object equal; cold +5.1% (history 2026-12-25-cgu-tier-g §10).
 - `harness/editsweep.py [--crate rg|syn] [--n N] [--kinds K,..] [--check]
-  [--revert] [--same-line] [K=V..] [-- RUSTC ARGS]` — seeded one-line edits
+  [--revert] [--same-line] [--backend SO|stock] [K=V..] [-- RUSTC ARGS]` —
+  seeded one-line edits
   to a `capture.py` crate, `--n` per kind, each in its own function:
   `body` (`black_box` as the first statement, the default), `inline`
   (`#[inline]`), `noinline` (`#[inline(never)]`), `caller`
@@ -1552,7 +1553,11 @@ time, memory, code size, stack frames) in ~20 min and writes
   CGU: the chunked path); a registry crate is edited in a private
   copy; one sweep per crate at a time (a lock: two sweeps write each
   other's edits back). `--same-line` keeps later lines (panic `Location`s)
-  where they were. On macOS a `-g` build is compared by its CGU objects
+  where they were. `--backend stock --no-ref -- -Cincremental=DIR` times
+  stock's own incremental loop (capture gives an incremental build one
+  out-dir, `DIR.out`: with a fresh one stock reuses no `-g` CGU). Closing
+  numbers, rg release and dev on both hosts:
+  `docs/history/2026-12-25-compile-time-close.md`. On macOS a `-g` build is compared by its CGU objects
   (`capture.py` keeps them with a linker wrapper): the linked binary holds
   the objects' paths and mtimes.
 - `PLIRON_REPART_STABLE=1` (opt-in, 2026-12-25; `PLIRON_CHUNK` only) — a

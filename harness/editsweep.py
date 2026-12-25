@@ -206,7 +206,10 @@ def main():
         elif a == "--seed":
             seed = int(next(it))
         elif a == "--backend":
-            backend = os.path.abspath(next(it))
+            b = next(it)
+            # `stock`: stock rustc itself, e.g. its own incremental edit loop
+            # (`--backend stock --no-ref -- -Cincremental=DIR`).
+            backend = b if b == "stock" else os.path.abspath(b)
         elif a == "--no-ref":
             ref = False
         elif a == "--check":

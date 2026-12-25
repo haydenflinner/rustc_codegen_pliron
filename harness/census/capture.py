@@ -205,7 +205,17 @@ def out_hash(outdir, keepobj=False):
 
 def measure(name, backend, kv, record=None, extra=(), keep_cache=None, keep_log=None, keep_out=None):
     c = load(name)
-    od = tempfile.mkdtemp(prefix=f"census-{name}-")
+    inc = next((x.split("incremental=", 1)[1] for x in extra if "incremental=" in x), None)
+    if inc:
+        # An incremental build gets one out-dir for every build, as under
+        # cargo: stock rustc reuses no CGU of a debuginfo build whose
+        # out-dir moved since the last session (rg at -O0 -Cdebuginfo=2:
+        # warm 14.4G with a fresh dir, about 2G with this one).
+        od = inc.rstrip("/") + ".out"
+        shutil.rmtree(od, ignore_errors=True)
+        os.makedirs(od)
+    else:
+        od = tempfile.mkdtemp(prefix=f"census-{name}-")
     cache = keep_cache or tempfile.mkdtemp(prefix="census-cache-")
     env = dict(os.environ)
     for k in list(env):
