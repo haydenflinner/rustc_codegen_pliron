@@ -2712,13 +2712,31 @@ fn merge_plan(jobs: &[FnJob], emit: &[usize], m: &dyn Module) -> FxHashMap<FuncI
             (j, relocs)
         })
         .collect();
+    // A key starts with the alignment, the code length and the code bytes,
+    // so two keys can be equal only when those are: a function whose
+    // bytes no other candidate shares never merges and is never merged
+    // into, and its key (relocations, unwind and call sites formatted)
+    // need not be built in any round.
+    let aligns: Vec<u64> = cands
+        .iter()
+        .map(|(j, _)| u64::from(j.code.as_ref().unwrap().buffer.min_alignment).max(j.align))
+        .collect();
+    let mut groups: FxHashMap<(u64, &[u8]), u32> = FxHashMap::default();
+    for ((j, _), &a) in cands.iter().zip(&aligns) {
+        *groups.entry((a, j.code.as_ref().unwrap().buffer.data())).or_insert(0) += 1;
+    }
+    let shared: Vec<bool> = cands
+        .iter()
+        .zip(&aligns)
+        .map(|((j, _), &a)| groups[&(a, j.code.as_ref().unwrap().buffer.data())] > 1)
+        .collect();
+    drop(groups);
     let mut canon: FxHashMap<FuncId, FuncId> = FxHashMap::default();
     for _ in 0..MAX_ROUNDS {
         let mut seen: FxHashMap<Vec<u8>, FuncId> = FxHashMap::default();
         let mut next: FxHashMap<FuncId, FuncId> = FxHashMap::default();
-        for (j, relocs) in &cands {
+        for (((j, relocs), &align), _) in cands.iter().zip(&aligns).zip(&shared).filter(|(_, s)| **s) {
             let code = j.code.as_ref().unwrap();
-            let align = u64::from(code.buffer.min_alignment).max(j.align);
             match seen.entry(merge_key(code, relocs, align, j.id, &canon)) {
                 std::collections::hash_map::Entry::Occupied(e) => {
                     next.insert(j.id, *e.get());
