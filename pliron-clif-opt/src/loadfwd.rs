@@ -657,6 +657,95 @@ pub enum Root {
 pub type Loc = (Root, i64, Type);
 type Avail = FxHashMap<Loc, Value>;
 
+/// A root set (`iso`, `ncc`) with a dense membership table beside it:
+/// the dataflow's kill and call rules probe these for every available
+/// location at every store and call, and an index into a table is
+/// cheaper than a hash probe. The table covers values and slots up to
+/// the largest member; anything past it is not a member.
+#[derive(Debug, Default)]
+pub struct RootSet {
+    set: FxHashSet<Root>,
+    v: Vec<bool>,
+    s: Vec<bool>,
+}
+
+impl RootSet {
+    pub fn new(set: FxHashSet<Root>) -> Self {
+        use cranelift_codegen::entity::EntityRef as _;
+        let (mut v, mut s) = (Vec::new(), Vec::new());
+        for r in &set {
+            let (t, i) = match *r {
+                Root::V(x) => (&mut v, x.index()),
+                Root::S(x) => (&mut s, x.index()),
+            };
+            if i >= t.len() {
+                t.resize(i + 1, false);
+            }
+            t[i] = true;
+        }
+        RootSet { set, v, s }
+    }
+    #[inline]
+    pub fn contains(&self, r: &Root) -> bool {
+        use cranelift_codegen::entity::EntityRef as _;
+        match *r {
+            Root::V(x) => self.v.get(x.index()).copied().unwrap_or(false),
+            Root::S(x) => self.s.get(x.index()).copied().unwrap_or(false),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+    pub fn set(&self) -> &FxHashSet<Root> {
+        &self.set
+    }
+}
+
+/// Membership for [`may_write_iso`], which takes either kind of set.
+pub trait RootMember {
+    fn has(&self, r: &Root) -> bool;
+}
+
+impl RootMember for FxHashSet<Root> {
+    fn has(&self, r: &Root) -> bool {
+        self.contains(r)
+    }
+}
+
+impl RootMember for RootSet {
+    fn has(&self, r: &Root) -> bool {
+        self.contains(r)
+    }
+}
+
+/// Per-block dataflow state, dense by block number: the `get`/`insert`
+/// of the `FxHashMap<Block, _>` it replaces, without hashing a block or
+/// moving the tables on a rehash. A block made after the map was sized
+/// (`pre`'s edge splits) reads as absent, as a hash miss did.
+struct BlockOut<T> {
+    v: Vec<Option<T>>,
+}
+
+impl<T> Default for BlockOut<T> {
+    fn default() -> Self {
+        BlockOut { v: Vec::new() }
+    }
+}
+
+impl<T> BlockOut<T> {
+    #[inline]
+    fn get(&self, b: &Block) -> Option<&T> {
+        self.v.get(cranelift_codegen::entity::EntityRef::index(*b))?.as_ref()
+    }
+    fn insert(&mut self, b: Block, x: T) {
+        let i = cranelift_codegen::entity::EntityRef::index(b);
+        if i >= self.v.len() {
+            self.v.resize_with(i + 1, || None);
+        }
+        self.v[i] = Some(x);
+    }
+}
+
 /// A total order on locations that does not depend on the hash table:
 /// value roots before slot roots, then entity number, offset, type.
 fn loc_key(&(r, o, t): &Loc) -> (u8, u32, i64, usize) {
@@ -1501,8 +1590,8 @@ pub fn kill(
     ty: Type,
     ms: Option<(Root, i64)>,
     own_roots: &[Root],
-    iso: &FxHashSet<Root>,
-    ncc: &FxHashSet<Root>,
+    iso: &RootSet,
+    ncc: &RootSet,
     invs: &FxHashSet<Loc>,
     cur: Option<Region>,
     invreg: &FxHashMap<Loc, Vec<Region>>,
@@ -1519,8 +1608,8 @@ fn kill_inner(
     ty: Type,
     ms: Option<(Root, i64)>,
     own_roots: &[Root],
-    iso: &FxHashSet<Root>,
-    ncc: &FxHashSet<Root>,
+    iso: &RootSet,
+    ncc: &RootSet,
     invs: &FxHashSet<Loc>,
     cur: Option<Region>,
     invreg: &FxHashMap<Loc, Vec<Region>>,
@@ -1626,8 +1715,8 @@ fn kill_stops<T>(
     av: &mut FxHashMap<Loc, T>,
     w: Loc,
     stop0: &dyn Fn(Value) -> Option<(Root, i64)>,
-    iso: &FxHashSet<Root>,
-    ncc: &FxHashSet<Root>,
+    iso: &RootSet,
+    ncc: &RootSet,
     imm: &dyn Fn(&Loc) -> bool,
     sp: Option<(&Function, &crate::slotprov::SlotProv)>,
 ) {
@@ -2640,8 +2729,8 @@ fn transfer(
     b: Block,
     av: &mut Avail,
     rw: Option<&mut Vec<(Inst, Fwd)>>,
-    iso: &FxHashSet<Root>,
-    ncc: &FxHashSet<Root>,
+    iso: &RootSet,
+    ncc: &RootSet,
     inv_insts: &FxHashSet<Inst>,
     invs: &mut FxHashSet<Loc>,
     cur: Option<Region>,
@@ -3412,6 +3501,7 @@ pub fn run_deref(
     let (iso, _escapes, ncc) = pliron_cfg::asite!("lf::iso", || {
         isolated_escapes_x(func, noalias, ps, cfrozen, nocap, scoped_na, trap_benign)
     });
+    let (iso, ncc) = (RootSet::new(iso), RootSet::new(ncc));
     // `PLIRON_LOADFWD_SLOTPROV=1`: consult `slotprov` for stack slots
     // whose only non-benign uses are dynamic-offset `load`/`store`s
     // (e.g. a vector scratch slot shared with a dynamic-index tail loop).
@@ -3491,8 +3581,8 @@ pub fn run_deref(
     let eh = crate::pass_enabled("PLIRON_NOWRITE_EH");
     let mut invs: FxHashSet<Loc> = FxHashSet::default();
     let mut invreg: FxHashMap<Loc, Vec<Region>> = FxHashMap::default();
-    let mut out: FxHashMap<Block, Avail> = FxHashMap::default();
-    let input = |out: &FxHashMap<Block, Avail>, b: Block| -> Option<Avail> {
+    let mut out: BlockOut<Avail> = BlockOut::default();
+    let input = |out: &BlockOut<Avail>, b: Block| -> Option<Avail> {
         if b == entry {
             return Some(Avail::default());
         }
@@ -3818,7 +3908,7 @@ enum St {
 
 struct Pre<'a> {
     cfg: &'a ControlFlowGraph,
-    end: FxHashMap<Block, FxHashMap<Loc, St>>,
+    end: BlockOut<FxHashMap<Loc, St>>,
     start: FxHashMap<(Block, Loc), Value>,
     pending: Vec<(Block, Loc)>,
     /// Compensating loads inserted at the end of a predecessor that lacked
@@ -3913,8 +4003,8 @@ fn kill_st(
     o: i64,
     ty: Type,
     ms: Option<(Root, i64)>,
-    iso: &FxHashSet<Root>,
-    ncc: &FxHashSet<Root>,
+    iso: &RootSet,
+    ncc: &RootSet,
 ) {
     let n = i64::from(ty.bytes());
     // Same retain rule as `kill` (minus the invariant sets `pre` doesn't
@@ -3956,10 +4046,10 @@ pub(crate) fn may_write_iso(
     w: Loc,
     ms: Option<(Root, i64)>,
     l: Loc,
-    iso: &FxHashSet<Root>,
-    ncc: &FxHashSet<Root>,
+    iso: &impl RootMember,
+    ncc: &impl RootMember,
 ) -> bool {
-    let shel = |x: &Root| iso.contains(x) || ncc.contains(x);
+    let shel = |x: &Root| iso.has(x) || ncc.has(x);
     if w.0 != l.0 && (shel(&w.0) || shel(&l.0)) {
         return false;
     }
@@ -4201,7 +4291,7 @@ fn edge_pre(
     func: &mut Function,
     cfg: &ControlFlowGraph,
     dom: &mut Option<DominatorTree>,
-    out: &FxHashMap<Block, Avail>,
+    out: &BlockOut<Avail>,
     reach: &cranelift_codegen::entity::SecondaryMap<Block, bool>,
     pre: &mut Pre,
     b: Block,
@@ -4229,7 +4319,7 @@ fn edge_pre_inner(
     func: &mut Function,
     cfg: &ControlFlowGraph,
     dom: &mut Option<DominatorTree>,
-    out: &FxHashMap<Block, Avail>,
+    out: &BlockOut<Avail>,
     reach: &cranelift_codegen::entity::SecondaryMap<Block, bool>,
     pre: &mut Pre,
     b: Block,
@@ -4643,8 +4733,8 @@ fn pre(
     cfg: &ControlFlowGraph,
     rpo: &[Block],
     entry: Block,
-    iso: &FxHashSet<Root>,
-    ncc: &FxHashSet<Root>,
+    iso: &RootSet,
+    ncc: &RootSet,
     bnd: &VMap<u64>,
     pm: &VMap<(Root, i64)>,
     deref: &FxHashMap<Value, (u64, bool)>,
@@ -4659,8 +4749,8 @@ fn pre(
     for &b in rpo {
         reach[b] = true;
     }
-    let mut out: FxHashMap<Block, Avail> = FxHashMap::default();
-    let input = |out: &FxHashMap<Block, Avail>, b: Block| -> Option<Avail> {
+    let mut out: BlockOut<Avail> = BlockOut::default();
+    let input = |out: &BlockOut<Avail>, b: Block| -> Option<Avail> {
         if b == entry || cfg.pred_iter(b).any(|p| !reach[p.block]) {
             return Some(Avail::default());
         }
@@ -4773,7 +4863,7 @@ fn pre(
     }
     let mut pre = Pre {
         cfg,
-        end: FxHashMap::default(),
+        end: BlockOut::default(),
         start: FxHashMap::default(),
         pending: Vec::new(),
         inserted: FxHashMap::default(),
@@ -4869,6 +4959,7 @@ fn pre(
     };
     // `nm` covers the apply scan too — `func` mutates only through
     // `edge_pre`'s add-only inserts and the `fwd` rewrites below.
+    let mut insts_buf: Vec<Inst> = Vec::new();
     for &b in rpo {
         // The block-entry key set, met here rather than up front: `out`,
         // `cfg` and `reach` are fixed for the scan (edge_pre only inserts
@@ -4884,8 +4975,10 @@ fn pre(
         // then feed it the stale end-of-pred value).
         let mut writes: Vec<(Loc, Option<(Root, i64)>)> = Vec::new();
         let mut clobbered = false;
-        let insts: Vec<Inst> = func.layout.block_insts(b).collect();
-        for i in insts {
+        // Snapshot: `edge_pre` may insert instructions while this walks.
+        insts_buf.clear();
+        insts_buf.extend(func.layout.block_insts(b));
+        for &i in &insts_buf {
             let op = func.dfg.insts[i].opcode();
             match func.dfg.insts[i] {
                 InstructionData::Load {

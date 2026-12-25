@@ -2700,7 +2700,7 @@ fn stores_spare(
         let ty = func.dfg.value_type(func.dfg.resolve_aliases(args[0]));
         let (sr, so) = crate::loadfwd::norm_root(func, ps, &na, args[1]);
         let w = (sr, so.wrapping_add(i64::from(i32::from(offset))), ty);
-        if crate::loadfwd::may_write_iso(w, None, loc, &iso, &ncc) {
+        if crate::loadfwd::may_write_iso(w, None, loc, iso, &ncc) {
             return false;
         }
     }
