@@ -92,7 +92,10 @@ def classify(frames):
                 if 'LLVM' in d and not re.search(r'(PassManager|PassModel|LLVMRust|legacy::|runPasses|Optimize|LLVMRun|std::)', p):
                     pas = 'llvm:' + re.sub(r'\(.*$', '', p)[:40]; break
         return ph, pas
-    if not any('pliron' in d for d in dsos):
+    # Our backend by its DSO name or, for a copy named otherwise
+    # (`target/backends/<key>/`, a renamed .so), by its symbols.
+    if not any('pliron' in d for d in dsos) and not any(
+            p.startswith(('pliron', 'rustc_codegen_pliron', 'cranelift', 'regalloc2')) for p in paths):
         if any('rustc_codegen_llvm' in p for p in paths):
             return 'llvm-glue', 'rustc_codegen_llvm'
         if any('rustc_codegen_ssa' in p for p in paths):
