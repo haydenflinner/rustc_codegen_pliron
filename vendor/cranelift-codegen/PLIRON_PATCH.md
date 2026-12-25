@@ -5800,6 +5800,30 @@ register but x0 and `tmp`; x0 stays the descriptor call's result (the
 linker's TLSDESC relaxation only rewrites the first four instructions).
 Test `pliron-clif-opt/tests/aarch64_tlsout.rs`.
 
+## Shrink-wrapping the frame record (2026-12-25, `PLIRON_SHRINKWRAP_FRAME=1`, opt-in)
+
+`machinst/vcode.rs` (`pliron_shrink_wrap` returns the split, emission at the
+entry, the save block and the returns outside it), `machinst/abi.rs`
+(`ABIMachineSpec::pliron_frame_setup_split`, `Callee::gen_return_bare`),
+`isa/aarch64/abi.rs` (the split: everything ahead of `stp fp, lr, [sp,
+#-16]!` stays at the entry). Shrink-wrapping (item 84) moved the callee
+saves and the frame allocation to the save block but kept the frame record
+at the entry, so an early return still ran `stp x29, x30; mov x29, sp ..
+ldp x29, x30` (tokio's `<RestoreOnPending as Drop>::drop`, 560k calls,
+440k of them return at once: LLVM's path is `ldrb; cbz; ret`). Under the
+knob the frame record moves too, and a return outside the save block is a
+bare `ret`. Every block the save block does not dominate is frame-free
+already (it dominates each block that needs the frame); the split adds
+that none of them may have fp or lr allocated (`PLIRON_X30`), no pointer
+authentication (the entry signs lr), and no stack arguments (no callee pop
+on the bare return). Unwind information is exact at every call, all under
+the save block; as for the callee saves, a block laid out after the save
+block that it does not dominate is described with the frame pushed (only
+an asynchronous unwind there would read it). Functions that need only the
+frame record (calls, no callee saves) still do not reach shrink-wrapping
+(`clobber_size == 0` bail). Test `pliron-clif-opt/tests/aarch64_swframe.rs`,
+stanza `shrinkwrap` (`unwind.rs`: a panic below the save block).
+
 ## Shuffles without SSSE3 (2026-12-25, `PLIRON_X64_SSE2SHUF`, default on since then, `=0` off)
 
 `isa/x64/lower.isle` (rules ahead of the generic `shuffle` lowering),

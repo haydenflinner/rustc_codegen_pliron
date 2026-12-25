@@ -572,6 +572,22 @@ pub trait ABIMachineSpec {
         guard_size: u32,
     );
 
+    /// PLIRON: the frame setup split for shrink-wrapping the frame record
+    /// (`PLIRON_SHRINKWRAP_FRAME`): the part that must stay at the entry
+    /// (landing pads, unwind markers) and the frame record itself, which
+    /// moves to the save block; `None` where it cannot move (pointer
+    /// authentication signs the return address at the entry, or there is
+    /// no frame record). With it, the physical registers the frame record
+    /// saves: no block before the save point may write them.
+    fn pliron_frame_setup_split(
+        _call_conv: isa::CallConv,
+        _flags: &settings::Flags,
+        _isa_flags: &Self::F,
+        _frame_layout: &FrameLayout,
+    ) -> Option<(SmallInstVec<Self::I>, SmallInstVec<Self::I>, SmallVec<[RealReg; 2]>)> {
+        None
+    }
+
     /// Generate target-specific state cleanup before the epilogue. This runs
     /// before callee-saved register restores; x64 uses it for `vzeroupper`
     /// so the SSE restore sequence itself does not incur AVX-SSE transition
@@ -2795,6 +2811,26 @@ impl<M: ABIMachineSpec> Callee<M> {
             &self.isa_flags,
             frame_layout,
         ));
+        insts.extend(M::gen_return(self.call_conv, &self.isa_flags, frame_layout));
+        insts
+    }
+
+    /// PLIRON: `ABIMachineSpec::pliron_frame_setup_split` for this function.
+    pub fn pliron_frame_setup_split(
+        &self,
+    ) -> Option<(SmallInstVec<M::I>, SmallInstVec<M::I>, SmallVec<[RealReg; 2]>)> {
+        let fl = self.frame_layout();
+        if fl.incoming_args_size != 0 || fl.tail_args_size != 0 {
+            return None;
+        }
+        M::pliron_frame_setup_split(self.call_conv, &self.flags, &self.isa_flags, fl)
+    }
+
+    /// PLIRON: a return before a shrink-wrapped frame record: no frame to
+    /// tear down (`pliron_frame_setup_split` refuses callee-popped args).
+    pub fn gen_return_bare(&self) -> SmallInstVec<M::I> {
+        let frame_layout = self.frame_layout();
+        let mut insts: SmallInstVec<M::I> = M::gen_pre_epilogue(self.call_conv, &self.isa_flags);
         insts.extend(M::gen_return(self.call_conv, &self.isa_flags, frame_layout));
         insts
     }

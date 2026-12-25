@@ -747,7 +747,12 @@ impl<I: VCodeInst> VCode<I> {
     /// is cumulative by address), and no return outside `S`'s dominance may
     /// be reachable from `S`. Returns `S` and, per block, whether a return
     /// there gets the full epilogue.
-    fn pliron_shrink_wrap(&self, ra: &regalloc2::Output, order: &[BlockIndex]) -> Option<(BlockIndex, Vec<bool>)> {
+    #[allow(clippy::type_complexity)]
+    fn pliron_shrink_wrap(
+        &self,
+        ra: &regalloc2::Output,
+        order: &[BlockIndex],
+    ) -> Option<(BlockIndex, Vec<bool>, Option<(SmallInstVec<I>, SmallInstVec<I>)>)> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var("PLIRON_SHRINKWRAP").as_deref() != Ok("0")) {
             return None;
@@ -951,7 +956,48 @@ impl<I: VCodeInst> VCode<I> {
                 return None;
             }
         }
-        Some((BlockIndex::new(sb), full))
+        // PLIRON_SHRINKWRAP_FRAME: the frame record moves to S too (LLVM's
+        // ShrinkWrap places it with the saves). Every block S does not
+        // dominate is frame-free already (S dominates each block that needs
+        // the frame); the frame record's registers (fp, lr) must not be
+        // written there either (`PLIRON_X30` allocates lr), and a return
+        // there is a bare `ret`. Unwind information is exact at every call
+        // (all calls are under S), as for the callee saves.
+        static FRAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let frame = if *FRAME.get_or_init(|| std::env::var("PLIRON_SHRINKWRAP_FRAME").as_deref() == Ok("1")) {
+            self.abi.pliron_frame_setup_split().and_then(|(entry, rec, regs)| {
+                let fr: smallvec::SmallVec<[regalloc2::PReg; 2]> =
+                    regs.iter().map(|&r| regalloc2::PReg::from(r)).collect();
+                let hit = |a: regalloc2::Allocation| a.as_reg().is_some_and(|r| fr.contains(&r));
+                let mut outside = vec![false; nb];
+                for b in 0..nb {
+                    outside[b] = seen[b] && !dominated(b);
+                }
+                for b in 0..nb {
+                    if !outside[b] {
+                        continue;
+                    }
+                    let r = self.block_ranges.get(b);
+                    for i in r.start..r.end {
+                        if ra.inst_allocs(InsnIndex::new(i)).iter().any(|&a| hit(a)) {
+                            return None;
+                        }
+                    }
+                }
+                for (pp, Edit::Move { from, to }) in &ra.edits {
+                    if outside[insn_block[pp.inst().index()]] && (hit(*from) || hit(*to)) {
+                        return None;
+                    }
+                }
+                if dbg {
+                    eprintln!("shrink_wrap: frame record moves to {sb}");
+                }
+                Some((entry, rec))
+            })
+        } else {
+            None
+        };
+        Some((BlockIndex::new(sb), full, frame))
     }
 
     /// PLIRON: the post-allocation rewrites applied at emission: reload PRE
@@ -3267,9 +3313,13 @@ impl<I: VCodeInst> VCode<I> {
         // bare forwarder after regalloc lost its saves while the
         // epilogue still restored x19-x24 (`PLIRON_SHRINKWRAP=1` crashed
         // regex in `IntervalSet::canonicalize`).
-        let shrink = self
+        let shrink3 = self
             .pliron_shrink_wrap(regalloc, &final_order)
-            .filter(|(sb, _)| !noret_dead.as_ref().is_some_and(|d| d[sb.index()]));
+            .filter(|(sb, _, _)| !noret_dead.as_ref().is_some_and(|d| d[sb.index()]));
+        let (shrink, sw_frame) = match shrink3 {
+            Some((sb, full, fr)) => (Some((sb, full)), fr),
+            None => (None, None),
+        };
         let sw_block = shrink.as_ref().map(|(sb, _)| *sb);
         static EDGEMERGE_INST: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let edgemerge_inst = *EDGEMERGE_INST
@@ -4166,7 +4216,13 @@ impl<I: VCodeInst> VCode<I> {
             if block == self.entry {
                 trace!(" -> entry block");
                 buffer.start_srcloc(Default::default());
-                let pro = if shrink.is_some() { self.abi.gen_prologue_setup() } else { self.abi.gen_prologue() };
+                let pro = if let Some((entry, _)) = &sw_frame {
+                    entry.clone()
+                } else if shrink.is_some() {
+                    self.abi.gen_prologue_setup()
+                } else {
+                    self.abi.gen_prologue()
+                };
                 for inst in &pro {
                     do_emit(&inst, &mut disasm, &mut buffer, &mut state);
                 }
@@ -4299,6 +4355,11 @@ impl<I: VCodeInst> VCode<I> {
             // frame allocation, before this block's regalloc moves.
             if shrink.as_ref().is_some_and(|(sb, _)| *sb == block) {
                 buffer.start_srcloc(Default::default());
+                if let Some((_, rec)) = &sw_frame {
+                    for inst in rec {
+                        do_emit(inst, &mut disasm, &mut buffer, &mut state);
+                    }
+                }
                 for inst in &self.abi.gen_prologue_body() {
                     do_emit(&inst, &mut disasm, &mut buffer, &mut state);
                 }
@@ -6379,7 +6440,12 @@ impl<I: VCodeInst> VCode<I> {
                             // PLIRON: a return before shrink-wrapping's
                             // save point: frame record only, never the
                             // shared (full) epilogue.
-                            for inst in &self.abi.gen_epilogue_frame_only() {
+                            let epi = if sw_frame.is_some() {
+                                self.abi.gen_return_bare()
+                            } else {
+                                self.abi.gen_epilogue_frame_only()
+                            };
+                            for inst in &epi {
                                 do_emit(inst, &mut disasm, &mut buffer, &mut state);
                             }
                         } else if self.insts[iix.index()].is_term() == MachTerminator::Ret {

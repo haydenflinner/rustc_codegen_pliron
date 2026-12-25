@@ -1426,7 +1426,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   -0.8%, regex -0.18%, the rest equal
   (`docs/history/2026-11-17-demanded-bits.md`). `clif-check codegen`
   also reports `ext` (standalone narrow extensions).
-- `PLIRON_SHRINKWRAP=1` (opt-in, aarch64; vendored Cranelift) — callee
+- `PLIRON_SHRINKWRAP` (aarch64, vendored Cranelift; default on since
+  2026-11-17, `=0` off) — callee
   saves and frame allocation move to the nearest closed dominator of the
   blocks that need them (`VCode::pliron_shrink_wrap`), after a CLIF
   live-range split at that block (`Context::shrink_split`) that runs only
@@ -1435,7 +1436,16 @@ time, memory, code size, stack frames) in ~20 min and writes
   (`PLIRON_SHRINKWRAP_LEAF=1` / `_COLD=1` drop the first two rules).
   `PLIRON_SHRINKWRAP_FNS=lo..hi` limits it to functions whose content
   hash is in range (bisecting; `PLIRON_SHRINKWRAP_DEBUG` prints hashes).
-  Stanza `shrinkwrap`; PARITY item 10.
+  Stanza `shrinkwrap`; PARITY item 10. The frame record stayed at the
+  entry: `PLIRON_SHRINKWRAP_FRAME=1` (opt-in, 2026-12-25) moves it to the
+  save block too, and a return before it is a bare `ret` (not with pointer
+  authentication, stack arguments, or fp/lr allocated before the save
+  block). tokio's `<RestoreOnPending as Drop>::drop` returns at once on
+  440k of 560k calls through `stp x29, x30; mov x29, sp; .. ldp; ret`
+  (LLVM `ldrb; cbz; ret`): tokio exact 1.1860x -> 1.1741x (-3.28M), the
+  other seven popular crates equal, held-out within 13k (pulldown
+  -12.8k). Test `aarch64_swframe.rs`, stanza `shrinkwrap` (`unwind.rs`);
+  `docs/history/2026-12-25-tokio-undefmemset.md` §10.
 - `PLIRON_UNDEFPHI=1` (opt-in, not ready; PARITY item 10) — a block
   parameter whose inputs are one dominating value or the lowering's
   undefined zeros becomes that value (`pliron_clif_opt::undefphi`, run

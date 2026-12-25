@@ -173,3 +173,60 @@ and both accesses use the result register. It fails without the knob.
 
 `PLIRON_A64_TLSOUT` default on (`!= "0"`; listed in the `DEFAULT_ON` doc
 comment), `=0` off. The numbers are §8's.
+
+## 10. The frame record on `RestoreOnPending::drop`'s early return
+
+`<RestoreOnPending as Drop>::drop` ran 5.72M against LLVM's 3.72M. It
+returns at once on 440k of its 560k calls (the budget is unconstrained),
+and on that path ours was:
+
+    stp x29, x30, [sp, #-16]!; mov x29, sp
+    ldrb w13, [x0]; ldrb w14, [x0, #1]; tbz w13, #0, ret
+    ...
+    ret: ldp x29, x30, [sp], #16; ret
+
+LLVM's path is `ldrb; cbz; ret`. Shrink-wrapping is already on (since
+2026-11-17; AGENTS called it opt-in, corrected now), and it had moved
+the `x19`/`x20` saves past the `tbz`. But it keeps the frame record at
+the entry: `gen_prologue_setup` there, `gen_epilogue_frame_only` at a
+return before the save block.
+
+`PLIRON_SHRINKWRAP_FRAME=1` (vendored, opt-in) moves the frame record
+to the save block too, and a return outside it becomes a bare `ret`. No
+new analysis is needed: the save block dominates every block that needs
+the frame (calls, stack, fp/lr), so the blocks outside it are already
+frame-free.
+
+Added conditions:
+- no fp or lr allocated in those blocks (`PLIRON_X30` hands lr to
+  regalloc);
+- no pointer authentication (the entry signs lr);
+- no stack arguments (a bare return pops nothing).
+
+The unwind information stays exact at every call, all of which are under
+the save block. As with the callee saves, a block laid out after the save
+block but not dominated by it is described with the frame pushed. Only an
+asynchronous unwind in that block would read the description. The stanza's
+new `unwind.rs` panics below the save block and catches the panic above
+the function; the drop of a local that lives there runs.
+
+Results:
+- tokio exact 1.1860x -> **1.1741x** (-3.28M): `drop` and its drop glue
+  fell from 5.72M + 1.58M to below the table's 1.45M floor;
+- the other seven popular crates are equal to 0.01M, and checksums are
+  equal;
+- held-out: pulldown -12.8k, protobuf +1.3k, blind-sig +1.1k, regex -0.6k,
+  the rest within 400.
+
+Test `aarch64_swframe.rs`: the entry does not push, the early return is a
+bare `ret`, and the unwind information builds. It fails without the knob.
+
+Still open on that path:
+- one `ldrb w14, [x0, #1]` ahead of the branch. Lowering reads the whole
+  `Copy` `Budget` (`self.0.get().0.is_some()`), and loadfwd answers the
+  closure's later load of byte 1 from that dead load, so the load comes back
+  to life ahead of the branch. Deleting dead loads before forwarding
+  (`PLIRON_LF_DEADSRC`, being measured) leaves it in the slow arm.
+- A function that needs only the frame record (it calls but has no callee
+  saves) does not reach shrink-wrapping at all: `pliron_shrink_wrap` bails
+  on `clobber_size == 0`.

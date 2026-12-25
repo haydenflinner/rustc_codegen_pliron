@@ -803,6 +803,28 @@ impl ABIMachineSpec for AArch64MachineDeps {
         insts
     }
 
+    fn pliron_frame_setup_split(
+        call_conv: isa::CallConv,
+        flags: &settings::Flags,
+        isa_flags: &aarch64_settings::Flags,
+        frame_layout: &FrameLayout,
+    ) -> Option<(SmallInstVec<Inst>, SmallInstVec<Inst>, SmallVec<[RealReg; 2]>)> {
+        let setup_frame = frame_layout.setup_area_size > 0;
+        if !setup_frame || Self::select_api_key(isa_flags, call_conv, setup_frame).is_some() {
+            return None;
+        }
+        let all = Self::gen_prologue_frame_setup(call_conv, flags, isa_flags, frame_layout);
+        // The frame record is the tail from `stp fp, lr, [sp, #-16]!` on.
+        let k = all.iter().position(|i| {
+            matches!(i, Inst::StoreP64 { rt, rt2, mem: PairAMode::SPPreIndexed { .. }, .. }
+                if *rt == fp_reg() && *rt2 == link_reg())
+        })?;
+        let entry: SmallInstVec<Inst> = all[..k].iter().cloned().collect();
+        let rec: SmallInstVec<Inst> = all[k..].iter().cloned().collect();
+        let regs = smallvec![fp_reg().to_real_reg().unwrap(), link_reg().to_real_reg().unwrap()];
+        Some((entry, rec, regs))
+    }
+
     fn gen_epilogue_frame_restore(
         call_conv: isa::CallConv,
         _flags: &settings::Flags,

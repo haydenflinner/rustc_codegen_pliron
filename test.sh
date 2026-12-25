@@ -2834,7 +2834,17 @@ t_shrinkwrap() {
   local want=9046835003109166056
   rustc $BE --edition 2021 -O tests/shrinkwrap/main.rs -o $out/shrinkwrap$exe && [[ "$($out/shrinkwrap$exe)" == $want ]] && \
   PLIRON_SHRINKWRAP=1 rustc $BE --edition 2021 -O tests/shrinkwrap/main.rs -o $out/shrinkwrap$exe && [[ "$($out/shrinkwrap$exe)" == $want ]] && \
-  PLIRON_SHRINKWRAP=1 PLIRON_SHRINKWRAP_LEAF=1 rustc $BE --edition 2021 -O tests/shrinkwrap/main.rs -o $out/shrinkwrap$exe && [[ "$($out/shrinkwrap$exe)" == $want ]]
+  PLIRON_SHRINKWRAP=1 PLIRON_SHRINKWRAP_LEAF=1 rustc $BE --edition 2021 -O tests/shrinkwrap/main.rs -o $out/shrinkwrap$exe && [[ "$($out/shrinkwrap$exe)" == $want ]] || return 1
+  # PLIRON_SHRINKWRAP_FRAME=1: the frame record moves to the save block
+  # too. Same checksum, and a panic below the save block unwinds through
+  # it and runs the drop that lives there.
+  PLIRON_SHRINKWRAP_FRAME=1 rustc $BE --edition 2021 -O tests/shrinkwrap/main.rs -o $out/shrinkwrap$exe && [[ "$($out/shrinkwrap$exe)" == $want ]] && \
+  PLIRON_SHRINKWRAP_FRAME=1 PLIRON_SHRINKWRAP_LEAF=1 rustc $BE --edition 2021 -O tests/shrinkwrap/main.rs -o $out/shrinkwrap$exe && [[ "$($out/shrinkwrap$exe)" == $want ]] || return 1
+  local uw=$'7\ndrop 5\n30\ndrop 3\ntrue' k
+  for k in 0 1; do
+    PLIRON_SHRINKWRAP_FRAME=$k rustc $BE --edition 2021 -O tests/shrinkwrap/unwind.rs -o $out/swunwind$k$exe || return 1
+    [[ "$($out/swunwind$k$exe)" == "$uw" ]] || { echo "shrinkwrap: unwind.rs output differs (PLIRON_SHRINKWRAP_FRAME=$k)" >&2; return 1; }
+  done
 }
 
 t_regionsplit() {
