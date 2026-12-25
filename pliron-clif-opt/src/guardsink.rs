@@ -48,6 +48,39 @@ pub fn run(func: &mut Function) -> usize {
     run_with(func, false)
 }
 
+/// Loads of `b` that have a pair partner in `b`: same base value, same
+/// access width of 4, 8 or 16 bytes, offsets exactly one width apart.
+fn pair_loads(func: &Function, b: Block) -> FxHashSet<Inst> {
+    let mut by_key: FxHashMap<(Value, u32), Vec<(i64, Inst)>> = FxHashMap::default();
+    for i in func.layout.block_insts(b) {
+        let InstructionData::Load { opcode, arg, offset, .. } = func.dfg.insts[i] else { continue };
+        let bytes = match opcode {
+            Opcode::Load => func.dfg.value_type(func.dfg.first_result(i)).bytes(),
+            Opcode::Uload32 | Opcode::Sload32 => 4,
+            _ => continue,
+        };
+        if !matches!(bytes, 4 | 8 | 16) {
+            continue;
+        }
+        let base = func.dfg.resolve_aliases(arg);
+        by_key.entry((base, bytes)).or_default().push((i64::from(i32::from(offset)), i));
+    }
+    let mut out = FxHashSet::default();
+    for ((_, bytes), mut v) in by_key {
+        if v.len() < 2 {
+            continue;
+        }
+        v.sort_unstable_by_key(|&(o, _)| o);
+        for w in v.windows(2) {
+            if w[1].0 - w[0].0 == i64::from(bytes) {
+                out.insert(w[0].1);
+                out.insert(w[1].1);
+            }
+        }
+    }
+    out
+}
+
 /// `PLIRON_LOADSINK=1` (step `loadsink`): the same walk for `notrap` loads
 /// alone, pure values staying where they are. tokio's
 /// `<RestoreOnPending as Drop>::drop` reads its `Cell<Budget>` (two bytes)
@@ -87,6 +120,17 @@ fn run_with(func: &mut Function, loads_only: bool) -> usize {
         if !target_ok.iter().any(|&x| x) {
             continue;
         }
+        // Loads only: a load that could pair with another load of `b`
+        // (`ldp`: same base, same 4/8/16-byte width, offsets one width
+        // apart) stays: sinking one of a pair split zstd's
+        // `BitReaderReversed::refill` `ldp` into two `ldr`s on the path that
+        // reads both.
+        let paired: FxHashSet<Inst> = if loads_only { pair_loads(func, b) } else { FxHashSet::default() };
+        // Loads only: outside loops. Inside them, sunk loads cost zstd's
+        // `encode_sequences` spill traffic (+2.6M with the pair rule).
+        if loads_only && la.innermost_loop(b).is_some() {
+            continue;
+        }
         // Bottom-up: users later in `b` are decided before their defs.
         let mut dest: FxHashMap<Inst, usize> = FxHashMap::default();
         let mut mem_below = false;
@@ -100,7 +144,7 @@ fn run_with(func: &mut Function, loads_only: bool) -> usize {
                 }
                 continue;
             };
-            if is_load && mem_below {
+            if is_load && (mem_below || paired.contains(&i)) {
                 continue;
             }
             let r = func.dfg.first_result(i);

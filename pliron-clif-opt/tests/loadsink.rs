@@ -80,3 +80,54 @@ fn a_successor_with_another_predecessor_takes_nothing() {
     let f = run(&src);
     assert_eq!(block_of_load(&f, "v0+1"), "block0", "{}", f.display());
 }
+
+#[test]
+fn a_load_with_a_pair_partner_stays() {
+    // `ldp`: two 8-byte loads of one base, 8 apart. The branch block reads
+    // the first; the second, read only on one arm, stays with it.
+    let src = r#"
+function %g(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = load.i64 notrap v0
+    v3 = load.i64 notrap v0+8
+    brif v2, block1, block2
+
+block1:
+    v4 = iadd v3, v1
+    return v4
+
+block2:
+    return v0
+}
+"#;
+    let f = run(src);
+    assert_eq!(block_of_load(&f, "v0+8"), "block0", "{}", f.display());
+    // An 8-byte load 16 away is no partner: it moves.
+    let f = run(&src.replace("v0+8", "v0+16"));
+    assert_eq!(block_of_load(&f, "v0+16"), "block1", "{}", f.display());
+}
+
+#[test]
+fn a_branch_inside_a_loop_keeps_its_loads() {
+    let src = r#"
+function %h(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    jump block3(v1)
+
+block3(v9: i64):
+    v2 = load.i8 notrap v0
+    v3 = load.i8 notrap v0+1
+    brif v2, block1, block2
+
+block1:
+    v6 = uextend.i64 v3
+    v7 = iadd v6, v9
+    brif v7, block3(v7), block2
+
+block2:
+    return v0
+}
+"#;
+    let f = run(src);
+    assert_eq!(block_of_load(&f, "v0+1"), "block3", "{}", f.display());
+}

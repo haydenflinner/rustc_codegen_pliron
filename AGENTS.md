@@ -3171,11 +3171,13 @@ time, memory, code size, stack frames) in ~20 min and writes
   reads them. Exact counts: html -0.046%, but compression +1.62% and
   pulldown +0.55% (loads +294k / +262k in their hottest functions: not
   yet understood). Tests `pliron-clif-opt/tests/guardsink.rs`.
-  `PLIRON_LOADSINK=1` (opt-in, 2026-12-25; step `loadsink` after it) is
-  the same walk for `notrap` loads alone (tokio's `RestoreOnPending::drop`
-  loaded its payload byte on entry for the slow arm's store). Test
-  `pliron-clif-opt/tests/loadsink.rs`; history
-  `2026-12-25-tokio-undefmemset.md` §13.
+  `PLIRON_LOADSINK=1` (opt-in, 2026-12-25, measured mixed; step
+  `loadsink` after it) is the same walk for `notrap` loads alone, outside
+  loops, a load with an `ldp` partner staying (tokio's
+  `RestoreOnPending::drop` loaded its payload byte on entry for the slow
+  arm's store): tokio -0.79M, but zstd +0.57M (`encode_sequences` saves
+  one more callee-saved pair). Test `pliron-clif-opt/tests/loadsink.rs`;
+  history `2026-12-25-tokio-undefmemset.md` §13.
 - `PLIRON_TAILARGCOPY` (default on since 2026-11-22, `=0` off; vendored
   Cranelift) — `arg_detach` for `return_call` too: a tail call's
   multi-use arguments are copied into fresh vregs so the long-lived value

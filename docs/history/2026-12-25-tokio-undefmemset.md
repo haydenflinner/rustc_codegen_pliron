@@ -280,3 +280,19 @@ the branch writes memory. `guardsink` (opt-in, measured as a loss in
 as well. Step `loadsink` (`PLIRON_LOADSINK=1`) runs its walk for loads
 alone. On the repro, `drop` becomes `ldrsb; tbz; ret`, with the payload
 load in the arm.
+
+Measured on the popular crates, against the §12 default:
+- As first written, loads inside loops included: tokio -0.39M, but zstd
+  +3.24M and csv +2.23M. Most of it was split `ldp` pairs. zstd's
+  `BitReaderReversed::refill` read `ldp x1, x2, [x0]`; with one load sunk
+  that became two `ldr`s on the path that reads both.
+- A load with a pair partner in its block now stays: same base, same
+  4/8/16-byte width, offsets one width apart. zstd was still +2.61M:
+  spill traffic in `encode_sequences`' loops (`ldur` +4.4M).
+- Branch blocks inside loops are now skipped as well: tokio -0.79M
+  (1.1741x -> **1.1712x**). csv, arrow, rayon, sha2, httparse and blake3
+  are equal. But zstd is +0.57M: `encode_sequences` saves and restores one
+  more callee-saved pair per call (`ldp` +563k, `stp` +445k).
+
+That is a trade (no trading gains), so `PLIRON_LOADSINK` stays opt-in,
+measured mixed. Tests in `loadsink.rs`: the pair rule and the loop rule.
