@@ -36,7 +36,8 @@ This note closes the compile-cost campaign that began with the census
   - **Deferred structural items: about 100-150G of exact ceilings.** These
     need rewrites that change output or the pass structure:
     - jumpthread's round structure (its support phases, about 55G);
-    - the inliner's cascade-death ceiling (17-42G);
+    - the inliner's cascade-death ceiling (17-42G; measured on 2026-12-25 at
+      about 1k ops, so effectively zero: see below);
     - per-region incremental facts in the CFG family (about 14G);
     - per-candidate rederivation in the loops and memory families.
 - **Tiering is out of scope.** We did not pursue selective or tiered
@@ -291,7 +292,12 @@ structure, which the coordinator kept out of this byte-identical campaign.
   - The ceiling, about 55G, needs dominator-tree and facts updates per
     edit instead of per round, which is a rewrite of the step
     (`2026-12-24-cfg-family-attrib.md`).
-- **The inliner's cascade-death ceiling, 17-42G.**
+- **The inliner's cascade-death ceiling, 17-42G.** *Correction
+  (2026-12-25): measured directly, it is empty. On polars_core 1,110 of
+  31.5M inlined ops are a last clone whose callee dies later, all of them
+  xcgu copies that go home. The 17-42G was slack in an upper bound
+  (`2026-12-25-cascade-death-frozenskip.md`). The rest of this bullet
+  stands as written on 2026-12-24.*
   - The move took 38G of the "last copy" volume. The rest is bodies whose
     last caller dies later, by cascade or in the final `free_dead` sweep.
     A byte-identical inliner cannot know that at inline time.
