@@ -105,3 +105,58 @@ On macOS cycles `horizontal_sample`'s per-pixel tail still branches on
 255.0/256.0 vectors, buffer pointers): register pressure in the big
 function; a standalone copy of it beats LLVM. Paeth unfilter samples
 2181 against LLVM's 1678 with fewer exact instructions.
+
+## Next: fdeflate `write_bits` and the two-pass score's small slots
+
+`write_bits` (`Compressor<Cursor<Vec<u8>>>`, instantiated in the driver
+crate) has five sites in `write_data` (all end up inlined) and five in
+`write_run`; `write_run`'s three tail sites were `reject (score)`, cost
+222 against t = 170 (the two-pass threshold, `170/320` of a base limit
+of 320). LLVM inlines all of them (`write_run` 1,172 bytes with five
+copies, about 50 instructions each; ours out of line is 100).
+
+Two probes first:
+
+- `PLIRON_INLINE_PROBE` did nothing whenever the two-pass score applied:
+  it zeroed `cost` and the two-pass/lean rules then set `cost` again.
+  `probed` now also exempts the score test (measurement probe; default
+  output unchanged). With it, `PLIRON_INLINE_PROBE=write_bits`: image
+  exact 1.0259x -> 1.0150x (`write_bits` -3.03M, `write_run` +0.41M).
+- `PLIRON_INLINE_COSTTRACE=<symbol>` now lists every op the walk counts
+  (`costtrace-op`, `pliron::inline_cost=debug`) and says which walk it
+  was (`lean=`, `skip_slotmem=`). `write_bits`' 229 counted ops
+  (202 after the dead-op pass): 55 `gep`, 53 `load`, 50 `store`, 26
+  `icmp`. The two-pass walk keeps slot memory counted
+  (`PLIRON_INLINE_TWOPASS_SLOTMEM`, for SHA and bigint state buffers),
+  so the `io::Result<usize>` temporaries the `?` chain threads through
+  8- and 16-byte slots count in full, and the constant `gep`s that only
+  address a skipped slot access stayed counted in every lean walk (the
+  dead-op pass did not know their users were free).
+
+`PLIRON_INLINE_SMALLSLOT=<bytes>` (opt-in): in a lean walk, loads and
+stores of a non-escaping slot of at most that many bytes are free even
+where slot memory is kept, and ops whose users are all skipped accesses
+are dead. `write_bits` lean 202 -> 95 (cost 115), all three sites taken.
+`PLIRON_INLINE_SMALLSLOT_LEAF=1` limits it to the two-pass walk of a
+callee with no warm call.
+
+| | `=16` | `=16` + `_LEAF` |
+|---|---:|---:|
+| image exact | 1.0259x -> **0.9918x** | 1.0259x -> 1.0148x |
+| held-out exact | html -0.80%, json -0.87%, blind-sig -0.42%, pulldown -0.13%, compression -0.13%, regex -0.03%, **protobuf +0.27%** | **protobuf -0.68%**, json +0.085%, blind-sig -0.05%, rest within 0.02% |
+| ripgrep | Linux exact -1.9% (PikeVM `search_imp` -11.3M); **macOS instructions +0.65%** | not measured |
+| popular (macOS instr) | image 1.034x -> 1.000x, tokio -0.3%, arrow -0.2%, rest flat | not measured |
+| ctime SIZ (14 inputs) | 1.063x -> **1.095x** (regex-syntax 1.11 -> 1.24, syn 0.65 -> 0.75) | 1.063x -> **1.078x** (miniz 1.17 -> 1.23, regex-syntax 1.11 -> 1.14) |
+| held-out `.text` | +0.7% .. +4.7% (json), ripgrep +4.9% | json +0.5%, protobuf +0.6% |
+
+The image gain beyond `write_bits` under `=16` is `ImageBuffer::new`
+(807 raw ops, 16 warm calls: cost 262 -> 155) inlined into
+`horizontal_sample`, `vertical_sample` and `resize`: the output buffer's
+fields become SSA values in the pixel loops (`horizontal_sample`
+-4.45M; `vertical_sample` grows and stays out of `resize`, -1.1M).
+`resize` + both samplers 134.7M against LLVM's 140.9M.
+
+Both forms buy speed with code size on an axis PARITY records as closed
+(SIZ 1.068x, score 95), so both stay opt-in pending that call. CMP was
+not measured cleanly (single runs on a loaded machine, one of them
+during a dylib rebuild).

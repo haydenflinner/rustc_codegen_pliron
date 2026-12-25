@@ -3166,6 +3166,9 @@ pub fn run(
     // `(64 - 41) * 170 / 320 = 12`.
     let capsave = crate::env_is("PLIRON_INLINE_CAPSAVE", "1");
     let twopass_keep_slotmem = crate::env_is("PLIRON_INLINE_TWOPASS_SLOTMEM", "1");
+    let smallslot_leaf = crate::env_is("PLIRON_INLINE_SMALLSLOT_LEAF", "1");
+    // Off outside the two-pass walk in that mode (set back on per callee).
+    crate::inline_cost::SMALLSLOT_GATE.with(|g| g.set(!smallslot_leaf));
     let twopass_fanin_raw = crate::env_is("PLIRON_INLINE_TWOPASS_FANIN", "1");
     let twopass_nonoret = crate::env_is("PLIRON_INLINE_TWOPASS_NONORET", "1");
     let twopass_zero_warm = crate::env_is("PLIRON_INLINE_TWOPASS_ZERO_WARM", "1");
@@ -4313,6 +4316,11 @@ pub fn run(
                         && ci.n <= limit.saturating_mul(twopass_cap)
                         && (twopass_mode == 2 || cost > t)
                     {
+                        // `PLIRON_INLINE_SMALLSLOT_LEAF=1`: the small-slot
+                        // discount only for a callee with no warm call.
+                        if smallslot_leaf {
+                            crate::inline_cost::SMALLSLOT_GATE.with(|g| g.set(ci.nwarm == 0));
+                        }
                         let lc = if twopass_spec && args.iter().any(|a| const_arg(st, a) || st.allocas.contains(*a)) {
                             let key: Vec<Option<u128>> = args
                                 .iter()
@@ -4381,6 +4389,9 @@ pub fn run(
                             lean_memo.insert(cs.clone(), v);
                             v
                         };
+                        if smallslot_leaf {
+                            crate::inline_cost::SMALLSLOT_GATE.with(|g| g.set(false));
+                        }
                         let eff_calls = if twopass_nonoret {
                             lc.ncalls.saturating_sub(lc.noret_calls)
                         } else {
@@ -4502,7 +4513,9 @@ pub fn run(
                                     && !Operation::is_op::<SwitchOp>(t, ctx)
                             })
                         });
-                    let why = if cost > t && !(always_all && f.always_inline) {
+                    // `probed` again here: the two-pass and lean rules above
+                    // re-derive `cost`, which undid the probe's zero.
+                    let why = if cost > t && !probed && !(always_all && f.always_inline) {
                         "reject (score)"
                     } else if loopy {
                         "reject (loopy)"

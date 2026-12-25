@@ -885,6 +885,13 @@ pub fn ref_setup(
     RefSetup { bs, npred, alias, escaped, specmem }
 }
 
+thread_local! {
+    /// `PLIRON_INLINE_SMALLSLOT_LEAF=1`: the inliner clears this around the
+    /// cost walks of a callee with a warm call, so the small-slot discount
+    /// applies to leaves on their warm paths only.
+    pub static SMALLSLOT_GATE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 fn slot_bytes(wb: u32) -> i64 {
     (i64::from(wb) + 7) / 8
 }
@@ -995,6 +1002,18 @@ fn cost_of_ref_cap(
         String::new()
     };
     let (mut n_memcpy, mut n_dissolved, mut n_fwd, mut n_stored) = (0usize, 0usize, 0usize, 0usize);
+    // `PLIRON_INLINE_SMALLSLOT=<bytes>` (opt-in): in a walk that keeps slot
+    // memory (`!skip_slotmem`: the two-pass score, for state buffers),
+    // loads and stores of a non-escaping slot of at most this many bytes
+    // are free anyway: CLIF's slot promotion takes such a temporary (an
+    // `io::Result<usize>`, an `Option<ptr>`) whole. With it, the address
+    // ops that feed only skipped accesses are dead in the pass below.
+    let smallslot: u64 = if lean.is_some() && SMALLSLOT_GATE.with(|g| g.get()) {
+        crate::env_get("PLIRON_INLINE_SMALLSLOT").and_then(|s| s.parse().ok()).unwrap_or(0)
+    } else {
+        0
+    };
+    let mut skipped: Vec<Ptr<Operation>> = Vec::new();
     let mut live: FxHashSet<Ptr<BasicBlock>> = [entry].into_iter().collect();
     let mut cost = SpecCost::default();
     // `lean`: the counted pure ops, in visit order, for the dead-op pass.
@@ -1217,6 +1236,25 @@ fn cost_of_ref_cap(
                                 && !st.volatile.contains(op)
                                 && slot_addr(ctx, st, op.deref(ctx).get_operand(ctx, 1)));
                         if slot_mem {
+                            if smallslot > 0 {
+                                skipped.push(op);
+                            }
+                            continue;
+                        }
+                    } else if smallslot > 0 && !st.volatile.contains(op) {
+                        let addr = if Operation::is_op::<LoadOp>(op, ctx) {
+                            Some(op.deref(ctx).get_operand(ctx, 0))
+                        } else if Operation::is_op::<StoreOp>(op, ctx) {
+                            Some(op.deref(ctx).get_operand(ctx, 1))
+                        } else {
+                            None
+                        };
+                        if let Some(a) = addr
+                            && let Some((base, _)) = slot_base(ctx, st, a, &alias)
+                            && !escaped.contains(&base)
+                            && st.allocas.get(base).is_some_and(|&(sz, _)| sz <= smallslot)
+                        {
+                            skipped.push(op);
                             continue;
                         }
                     }
@@ -1225,6 +1263,9 @@ fn cost_of_ref_cap(
                     }
                 }
                 cost.n += 1;
+                if tracing {
+                    tracing::debug!(target: "pliron::inline_cost", "costtrace-op {}", Operation::get_opid(op, ctx));
+                }
                 if Operation::is_op::<CallOp>(op, ctx) {
                     cost.ncalls += 1;
                     if st.calls.get(op).is_some_and(|i| i.noret) {
@@ -1245,13 +1286,13 @@ fn cost_of_ref_cap(
     if tracing {
         tracing::info!(
             target: "pliron::inline_cost",
-            "costtrace {fname}: n={} ncalls={} memcpy={n_memcpy}/{n_dissolved} fwd={n_fwd} stored={n_stored} escaped={} live={}/{} specmem={specmem}",
-            cost.n, cost.ncalls, escaped.len(), live.len(), bs.len()
+            "costtrace {fname}: n={} ncalls={} memcpy={n_memcpy}/{n_dissolved} fwd={n_fwd} stored={n_stored} escaped={} live={}/{} specmem={specmem} lean={} skip_slotmem={skip_slotmem}",
+            cost.n, cost.ncalls, escaped.len(), live.len(), bs.len(), lean.is_some()
         );
     }
     // Dead pure ops, users before definitions (visit order is close to
     // dominance order; a use around a loop is missed and stays counted).
-    let mut dead: FxHashSet<Ptr<Operation>> = FxHashSet::default();
+    let mut dead: FxHashSet<Ptr<Operation>> = skipped.into_iter().collect();
     for &op in counted.iter().rev() {
         let r = op.deref(ctx).get_result(ctx, 0);
         if r.uses_iter(ctx).all(|u| dead.contains(&u.user_op())) {

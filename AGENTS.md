@@ -854,6 +854,18 @@ time, memory, code size, stack frames) in ~20 min and writes
   -0.157%, regex -0.035%, compression +0.042% (accepted), the rest flat.
   Tests `ivptr_param.rs`, `bcheck_nestone.rs`;
   `docs/history/2026-12-25-image-nfold.md`.
+- `PLIRON_INLINE_SMALLSLOT=<bytes>`, `PLIRON_INLINE_SMALLSLOT_LEAF=1`
+  (opt-in, 2026-12-25, measured: speed for size) — a lean cost walk
+  counts no load or store of a non-escaping slot of at most `<bytes>`
+  even where the two-pass score keeps slot memory, and no op whose users
+  are all such skipped accesses (the `gep`s addressing them). `_LEAF`:
+  only in the two-pass walk of a callee with no warm call. fdeflate's
+  `write_bits` (its `io::Result` temporaries) lean 202 -> 95. `=16`:
+  image exact 1.0259x -> 0.9918x, held-out html -0.80%, json -0.87%,
+  blind-sig -0.42%, protobuf +0.27%, ctime SIZ 1.063x -> 1.095x; with
+  `_LEAF`: image 1.0148x, protobuf -0.68%, json +0.085%, SIZ 1.078x.
+  `PLIRON_INLINE_COSTTRACE=<symbol>` with `pliron::inline_cost=debug`
+  lists the ops a walk counts. `docs/history/2026-12-25-image-nfold.md`.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
   measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is
   default on for aarch64 as `_A64` since 2026-12-25, see above). `NFOLD_EARLY`
