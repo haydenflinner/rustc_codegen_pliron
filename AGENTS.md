@@ -2696,6 +2696,19 @@ time, memory, code size, stack frames) in ~20 min and writes
   fallback maps the caller's frozen params to entry args once per
   `frozen_args` call, not once per clone load. polars_core insn:u -0.70%
   and -0.08%. `docs/history/2026-12-24-inline-movekind.md`.
+- `PLIRON_INLINE_FROZENSKIP` (opt-in, 2026-12-25; compile time only,
+  objects identical) — after each inline `frozen_args` walks every load
+  of the clone to its pointer base (`ptr_base_memo`, 13.4G on polars_core)
+  to tag the ones that read inside a frozen pointee; about 2.4% get a tag.
+  A tag needs a record whose region is on the clone entry's region chain
+  or a frozen param of the containing function, so the walk is skipped
+  when no region of the chain is in `State::frozen_regions` (every region
+  a `region_frozen`/`_op` record names, kept by each writer of those
+  tables) and the function has no frozen param. Skips 58-73% of the
+  walks; polars_core insn:u -0.48%, syn -1.4%. `_CHECK=1` walks anyway
+  and asserts no tag was made. Measured with it: the inliner's
+  "cascade-death ceiling" is about 1k ops on polars_core, not 17-42G
+  (`docs/history/2026-12-25-cascade-death-frozenskip.md`).
 - `PLIRON_RA2_REGION_WALK`, `PLIRON_RA2_POTTS_OIDX` (vendored regalloc2,
   default on since 2026-12-24, `=0` off each; compile time only, objects
   identical). `REGION_WALK`: region split's candidate scan walks one

@@ -1626,14 +1626,16 @@ fn copy_value_tables(
         st.consts.insert(nv, cv);
     }
     if let Some(rf) = st.region_frozen.get(v) {
-        let nrf = rf.iter().map(|&(s, b, r)| (s, b, remap(r))).collect();
+        let nrf: Vec<_> = rf.iter().map(|&(s, b, r)| (s, b, remap(r))).collect();
+        st.frozen_regions.extend(nrf.iter().map(|x| x.2));
         st.region_frozen.insert(nv, nrf);
     }
     if let Some(rna) = st.region_noalias.get(v).cloned() {
         st.region_noalias.insert(nv, rna);
     }
     if let Some(rfo) = st.region_frozen_op.get(v) {
-        let nrfo = rfo.iter().map(|&(b, r)| (b, remap(r))).collect();
+        let nrfo: Vec<_> = rfo.iter().map(|&(b, r)| (b, remap(r))).collect();
+        st.frozen_regions.extend(nrfo.iter().map(|x| x.1));
         st.region_frozen_op.insert(nv, nrfo);
     }
     if let Some(&m) = st.nnargs.get(v) {

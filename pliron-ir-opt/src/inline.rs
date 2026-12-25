@@ -6261,6 +6261,7 @@ fn frozen_args(
                 )
             };
         }
+        st.frozen_regions.insert(region);
         st.region_frozen.or_default(a)
             .push((sub as u32, bytes, region));
         // `*operand` is frozen for the call's duration — exactly this
@@ -6272,6 +6273,7 @@ fn frozen_args(
         // block param — tag this clone's region, which reaches an
         // enclosing loop's preheader where the load's own entry can't.
         if let Some(lv) = lv {
+            st.frozen_regions.insert(entry);
             st.region_frozen_op.or_default(lv)
                 .push((bytes, entry));
         }
@@ -6284,7 +6286,34 @@ fn frozen_args(
         || !caller_frz.is_empty()
         || !st.region_frozen.is_empty()
         || !st.region_frozen_op.is_empty();
-    if any_frozen {
+    // `PLIRON_INLINE_FROZENSKIP`: a load is recorded only when `frozen_of`
+    // finds a record whose region `anc_or_self` puts on `entry`'s chain
+    // (or a frozen param of the containing function, `caller_frz`). With
+    // no region of the chain in `frozen_regions` (the same 64 steps), and
+    // no record made by this call (`callee_frozen`), every walk below
+    // comes back with nothing. `_CHECK=1` walks anyway and asserts that.
+    let fskip = any_frozen
+        && caller_frz.is_empty()
+        && !callee_frozen
+        && crate::env_is("PLIRON_INLINE_FROZENSKIP", "1")
+        && {
+            let mut b = entry;
+            let mut on_chain = false;
+            for _ in 0..64 {
+                if st.frozen_regions.contains(&b) {
+                    on_chain = true;
+                    break;
+                }
+                match st.region_parent.get(b) {
+                    Some(&p) if p != b => b = p,
+                    _ => break,
+                }
+            }
+            !on_chain
+        };
+    let fskip_check = fskip && crate::env_is("PLIRON_INLINE_FROZENSKIP_CHECK", "1");
+    let mut nrec = 0usize;
+    if any_frozen && (!fskip || fskip_check) {
         let mut pb_memo = PtrBaseMemo::default();
         let mut pb_mem: FxHashSet<Ptr<Operation>> = FxHashSet::default();
         let load_tid = <LoadOp as Op>::get_concrete_op_info().1;
@@ -6326,6 +6355,7 @@ fn frozen_args(
                     continue;
                 }
                 st.frozen_loads.insert(op, region);
+                nrec += 1;
                 if dbg {
                     if pliron_cfg::tracing_on() {
                         tracing::debug!(target: "pliron::frozen", "frozen_args: load {op:?} base {base:?} off {off} region {region:?}")
@@ -6333,6 +6363,10 @@ fn frozen_args(
                 }
             }
         }
+        assert!(
+            !fskip_check || nrec == 0,
+            "PLIRON_INLINE_FROZENSKIP_CHECK: {callee} into {caller} recorded {nrec} frozen loads"
+        );
     }
     for &(leaf, _, _) in &f.noalias {
         let Some((a, sub)) = leaf_arg(ctx, entry, leaf) else {
@@ -7029,20 +7063,22 @@ fn inline_call_impl(
             continue;
         }
         if m & V_RFROZEN != 0 {
-            let f = st.region_frozen[v]
+            let f: Vec<_> = st.region_frozen[v]
                 .iter()
                 .map(|&(s, b, r)| (s, b, remap(r)))
                 .collect();
+            st.frozen_regions.extend(f.iter().map(|x| x.2));
             st.region_frozen.insert(nv, f);
         }
         if m & V_RNOALIAS != 0 {
             st.region_noalias.insert(nv, st.region_noalias[v].clone());
         }
         if m & V_RFROZEN_OP != 0 {
-            let f = st.region_frozen_op[v]
+            let f: Vec<_> = st.region_frozen_op[v]
                 .iter()
                 .map(|&(b, r)| (b, remap(r)))
                 .collect();
+            st.frozen_regions.extend(f.iter().map(|x| x.1));
             st.region_frozen_op.insert(nv, f);
         }
     }

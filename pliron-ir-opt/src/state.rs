@@ -756,6 +756,12 @@ pub struct State {
     /// on clone args, while operands are ordinary caller values that
     /// outlive the clone and must not claim function-wide `noalias`.
     pub region_frozen_op: ColMap<Value, Vec<(u64, Ptr<BasicBlock>)>>,
+    /// Every region id a `region_frozen` or `region_frozen_op` record
+    /// names (an over-approximation: kept by every writer of those tables,
+    /// never shrunk when a record dies). `inline::frozen_args` skips its
+    /// clone-load walk when no region on the clone's chain is here
+    /// (`PLIRON_INLINE_FROZENSKIP`).
+    pub frozen_regions: FxHashSet<Ptr<BasicBlock>>,
     /// Caller-side operands bound to an inlined callee's `nonnull` params:
     /// (leaf mask, clone entry = region). Non-null only inside that region
     /// (`PLIRON_INLINENN`; lowered into `Pipe::region_nn`).
@@ -1112,6 +1118,7 @@ impl State {
         self.fnheat = Default::default();
         self.region_frozen = Default::default();
         self.region_frozen_op = Default::default();
+        self.frozen_regions = Default::default();
         self.region_nn_op = Default::default();
         self.frozen_loads = Default::default();
         self.invariant = Default::default();
