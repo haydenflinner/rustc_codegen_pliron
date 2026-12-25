@@ -5958,7 +5958,8 @@ impl<I: VCodeInst> VCode<I> {
                 }
             }
 
-            // PLIRON (`PLIRON_EDITPAIR_SORT=1`, opt-in): `EDITPAIR` fuses
+            // PLIRON (`PLIRON_EDITPAIR_SORT`, default on since 2026-12-25, `=0`
+            // off; aarch64): `EDITPAIR` fuses
             // only neighbouring edits, and regalloc2 orders a group of
             // spills around a call by its own bookkeeping: `stur [sp,
             // #0x50]; stur [sp, #0x30]; stur [sp, #0x58]` pairs nothing.
@@ -5974,7 +5975,7 @@ impl<I: VCodeInst> VCode<I> {
             let epsort = editpair
                 && I::PLIRON_PAIRS_EDITS
                 && *EPSORT
-                    .get_or_init(|| std::env::var("PLIRON_EDITPAIR_SORT").as_deref() == Ok("1"));
+                    .get_or_init(|| std::env::var("PLIRON_EDITPAIR_SORT").as_deref() != Ok("0"));
             if epsort {
                 pliron_epsort_runs(&mut items, td_copy_start);
             }

@@ -5725,7 +5725,7 @@ byte vectors, `ushll; ushll; sub; abs` each; with pliron-clif-opt's
 `recassoc` the loop-carried chain goes from 8 dependent vector ops to 6.
 `a64_uabdl_on` reads `PLIRON_A64_UABDL != "0"`. Test stanza `slprec`.
 
-## aarch64 narrow add/sub reads an `ireduce`'s wide source (2026-12-25, `PLIRON_A64_NARROWADD=1`, opt-in)
+## aarch64 narrow add/sub reads an `ireduce`'s wide source (2026-12-25, `PLIRON_A64_NARROWADD`, default on since then, `=0` off)
 
 `isa/aarch64/lower.isle` (`iadd_narrow_src`, `isub_narrow_src`, priority
 25; `narrow_src`), `lower/isle.rs` (`a64_narrowadd_ok`): an `i8`/`i16`
@@ -5742,7 +5742,7 @@ own rules, and an `i8`/`i16` source is not read (png's `Avg`, `ireduce.i8
 (ushr.i16 s, 1)`, is one `ubfx`; computing the `i16` shift alone costs
 `uxth; lsr`). Test `pliron-clif-opt/tests/aarch64_narrowadd.rs`.
 
-## Spill/reload runs sorted by slot (2026-12-25, `PLIRON_EDITPAIR_SORT=1`, opt-in)
+## Spill/reload runs sorted by slot (2026-12-25, `PLIRON_EDITPAIR_SORT`, default on since then, `=0` off)
 
 `machinst/vcode.rs` (`pliron_epsort_runs`, called in emission ahead of
 EMITCSE): `EDITPAIR` fuses only neighbouring spill or reload edits into

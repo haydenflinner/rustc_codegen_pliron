@@ -792,7 +792,7 @@ column; instructions take the minimum over rounds.
 | rayon (1 worker) | 1.102x | 1.043x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
 | ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x |
-| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡) |
+| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§) |
 | arrow (polars slot) | 1.355x | 1.010x | 1.311x |
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
@@ -867,6 +867,20 @@ add last (`uaddw`) and `|a - c|` is one `uabdl`, so 6. image exact 0.9735x
 **0.9764x**, wall 1.0352x -> 0.9922x (against the default in the same
 run): the first image row under LLVM in cycles. Held-out exact, the
 other popular crates and the std/clcg corpora unchanged.
+
+§ 2026-12-25 (`docs/history/2026-12-25-fdeflate-narrowadd.md`): the
+vendored `PLIRON_A64_NARROWADD` and `PLIRON_EDITPAIR_SORT` (default on,
+aarch64): fdeflate's literal decode chains three table lookups through
+`bits >> (n + entry as u8)`, and the narrow add no longer zero-extends its
+operands first (`ldr; add; lsr; and; ldr`, as LLVM); spill and reload runs
+are sorted by slot so adjacent slots pair. image exact 0.9716x ->
+**0.9684x** (`read_compressed` 20.29M -> 19.54M, LLVM 19.24M), macOS
+instructions 0.9768x -> 0.9736x; cycles 0.9975x -> 0.9916x and wall
+0.9930x -> 0.9793x against the default in the same run, at load average
+13-28 (the default read 0.990-0.998x there, 0.976x in the quiet ‡ run).
+fdeflate repro cycles 977M -> 884M (LLVM 890M). zstd -0.17%, held-out
+within 0.012% (blind-sig +0.06%, allocator noise), std corpus -72 and clcg
+-707 static instructions.
 
 The table at `81ff714a` (2026-12-23, the interleave flip):
 

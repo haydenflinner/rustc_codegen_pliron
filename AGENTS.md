@@ -953,6 +953,25 @@ time, memory, code size, stack frames) in ~20 min and writes
   Held-out exact and the other popular crates unchanged; no std or clcg
   corpus function changes. Tests: `recassoc.rs`, stanza `slprec`;
   `docs/history/2026-12-25-paeth-chain.md`.
+- `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT` (vendored, aarch64,
+  default on since 2026-12-25, `=0` off each; fdeflate's literal decode, a
+  pair) — `NARROWADD` (lowering, `iadd_narrow_src`/`isub_narrow_src`): an
+  `i8`/`i16` add or sub with an `ireduce` operand of an `i32`/`i64` adds the
+  wide registers instead of the `uxtb`s the `ireduce` rule makes (low bits
+  depend only on low bits; no add counts as clean). fdeflate's three
+  dependent table lookups `t[(bits >> (n + e as u8)) & 4095]` were `ldr;
+  uxtb; uxtb; add; lsr; and; ldr` each, LLVM's `ldr; add; lsr; and; ldr`.
+  `EDITPAIR_SORT` (emission, `pliron_epsort_runs`, ahead of EMITCSE, whose
+  `mirror_dead` holds item positions): a run of consecutive spills to
+  distinct slots or reloads into distinct registers is sorted by slot, so
+  `EDITPAIR` pairs adjacent slots (a call's spill group: 11 stores 8 -> 6
+  instructions). Alone `NARROWADD` cost zstd +0.09% (a spill group's order
+  moved). Both: fdeflate repro cycles 977M -> 884M (LLVM 890M), image exact
+  0.9716x -> 0.9684x (`read_compressed` 20.29M -> 19.54M), zstd -0.17%,
+  held-out within 0.012%, std corpus -72 and clcg -707 static
+  instructions (the sort alone: no corpus function worse). Tests
+  `aarch64_narrowadd.rs`, `editpair_sort.rs`;
+  `docs/history/2026-12-25-fdeflate-narrowadd.md`.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
   measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is
   default on for aarch64 as `_A64` since 2026-12-25, see above). `NFOLD_EARLY`

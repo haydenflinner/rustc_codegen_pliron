@@ -1,5 +1,7 @@
 # 2026-12-25: fdeflate's lookup chain and spill pairing (`PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT`)
 
+Both default on for aarch64 since the same day (`=0` off each).
+
 After the Paeth chain (`2026-12-25-paeth-chain.md`), image's largest
 cycles excess was fdeflate's `read_compressed`: macOS samply put it at
 11.6% of our time and 8.8% of LLVM's (inlined into `read` there). Exact

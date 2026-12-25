@@ -86,7 +86,7 @@
 (rule iadd_base_case -1 (lower (iadd (ty_int_ref_scalar_64_extract ty) x y))
       (add ty  x y))
 
-;; PLIRON (`PLIRON_A64_NARROWADD`, opt-in): an i8/i16 `iadd`/`isub` reads
+;; PLIRON (`PLIRON_A64_NARROWADD`, default on since 2026-12-25, `=0` off): an i8/i16 `iadd`/`isub` reads
 ;; the wide source of an `ireduce` operand instead of its `uxtb`/`uxth`. The
 ;; low bits of a sum or difference depend only on the operands' low bits, and
 ;; the result's register is dirty above the narrow width anyway
