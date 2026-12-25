@@ -806,6 +806,17 @@ fn accesses_m(
     r
 }
 
+type AccScratch = (FxHashSet<(Value, i64, bool)>, Vec<pliron::value::Use<Value>>);
+
+thread_local! {
+    /// `accesses_walk`'s `visited` set and use buffer, kept between walks
+    /// (walks nest through `slot_loads`, so a stack of them): most walks
+    /// are a few entries, and a fresh set paid its allocation and growth
+    /// every time.
+    static ACC_SCRATCH: core::cell::RefCell<Vec<AccScratch>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
 fn accesses_inner(
     ctx: &Context,
     st: &State,
@@ -817,11 +828,32 @@ fn accesses_inner(
     if depth > MAX_FLOW_DEPTH {
         return None;
     }
+    let (mut visited, mut ubuf) =
+        ACC_SCRATCH.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+    visited.clear();
+    let r = accesses_walk(ctx, st, a, size, depth, memo, &mut visited, &mut ubuf);
+    // A set grown by one huge walk is dropped rather than cleared again
+    // for every small one.
+    if visited.capacity() <= 1024 {
+        ACC_SCRATCH.with(|p| p.borrow_mut().push((visited, ubuf)));
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accesses_walk(
+    ctx: &Context,
+    st: &State,
+    a: Value,
+    size: u64,
+    depth: u32,
+    memo: &mut AccMemo,
+    visited: &mut FxHashSet<(Value, i64, bool)>,
+    ubuf: &mut Vec<pliron::value::Use<Value>>,
+) -> Option<(Vec<Access>, Vec<Ptr<Operation>>)> {
     let mut out = Vec::new();
     let mut geps = Vec::new();
     let mut work = vec![(a, 0i64, false)];
-    let mut visited = FxHashSet::default();
-    let mut ubuf = Vec::new();
     while let Some((p, base, flow)) = work.pop() {
         if !visited.insert((p, base, flow)) {
             continue;
@@ -830,7 +862,7 @@ fn accesses_inner(
         if memo.budget == 0 || visited.len() > MAX_ACC_WALK {
             return None;
         }
-        p.uses_into(ctx, &mut ubuf);
+        p.uses_into(ctx, ubuf);
         for u in ubuf.iter().copied() {
             let op = u.user_op();
             let idx = u.find_index(ctx);
