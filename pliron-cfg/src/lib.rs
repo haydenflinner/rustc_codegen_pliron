@@ -2297,6 +2297,14 @@ pub const DEFAULT_ON: &[&str] = &[
     "PLIRON_POSTINC_NEZ",
     "PLIRON_LOOPVERSION_UB",
     "PLIRON_RETEST_SEL",
+    // 2026-12-25 (`docs/history/2026-12-25-tokio-undefmemset.md`): a
+    // non-volatile memset of an `undef` byte (rustc's `[MaybeUninit::
+    // uninit(); N]`) emits nothing, as LLVM deletes it. tokio's
+    // `WakeList::new()` zeroed 512 bytes per `add_permits_locked`: tokio
+    // exact 1.2179x -> 1.1962x; the other popular crates and the held-out
+    // programs within 5k. Stanza `undefmemset`. Off switch:
+    // `PLIRON_UNDEFMEMSET=0`.
+    "PLIRON_UNDEFMEMSET",
 ];
 
 /// Valued defaults: an unset variable reads as the given string.

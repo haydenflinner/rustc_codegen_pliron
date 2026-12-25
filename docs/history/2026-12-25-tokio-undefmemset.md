@@ -61,3 +61,9 @@ Stanza `undefmemset`:
 - the drop glue rows (`ResetGuard` 20 instructions a call; `[Waker]`
   called with an empty or short slice);
 - the TLS rows.
+
+## 4. Flip
+
+Default on (`DEFAULT_ON`), `PLIRON_UNDEFMEMSET=0` off. The numbers are
+those of §2. Popular and held-out were measured with the knob on top of
+`af6ce1dc`'s default.

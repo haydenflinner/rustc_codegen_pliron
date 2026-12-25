@@ -1228,7 +1228,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
         _align: Align,
         flags: MemFlags,
     ) {
-        // PLIRON (`PLIRON_UNDEFMEMSET=1`, opt-in): rustc writes an
+        // PLIRON (`PLIRON_UNDEFMEMSET`, default on, `=0` off): rustc writes an
         // all-uninit repeat (`[MaybeUninit::uninit(); N]`) as a memset of
         // `undef` (`rvalue.rs`, `is_entirely_uninit_const`), which lowering
         // turned into a real fill: tokio's `WakeList::new()` zeroed 512

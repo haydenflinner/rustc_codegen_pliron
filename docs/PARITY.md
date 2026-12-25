@@ -797,7 +797,7 @@ column; instructions take the minimum over rounds.
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
 | httparse | 1.173x | 0.943x | 1.187x |
-| tokio | 1.221x | 1.309x | 1.224x |
+| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, **1.196x**♭) |
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
 (1.082x), exact **1.142x** (1.177x). Only image's code moved (exact
@@ -906,6 +906,15 @@ held-out html -0.073%, regex -0.039%, blind-sig -0.17%, the rest better
 or equal; image -2k. The sort rows were +7.4M at the 2026-12-23
 attribution, about 1.0M now; arrow's gap is in `BooleanArray::from`,
 `collect_bool`, memchr's NEON searcher and `apply_op` (history §1).
+
+♭ 2026-12-25 (`docs/history/2026-12-25-tokio-undefmemset.md`):
+`PLIRON_UNDEFMEMSET` (default on): rustc writes `[MaybeUninit::uninit();
+N]` as a memset of `undef`, and we filled it (tokio's `WakeList::new()`,
+512 bytes on every `add_permits_locked`). tokio exact 1.2179x ->
+**1.1962x** (`memset` -5.50M); the other popular crates and held-out
+programs within 5k. tokio was 1.242x at the 2026-12-22 attribution. Left:
+out-of-line drop glue (+10.4M: `ResetGuard`, `[Waker]`) and the task-id
+and coop budget TLS rows.
 
 The table at `81ff714a` (2026-12-23, the interleave flip):
 
