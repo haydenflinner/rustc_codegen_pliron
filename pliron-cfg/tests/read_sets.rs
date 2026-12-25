@@ -48,6 +48,27 @@ fn nested_frames_union_and_equal_sets_intern() {
     assert!(pliron_cfg::reads_begin());
     assert!(*MEMO);
     assert_eq!(keys(&pliron_cfg::reads_take_set()), [("PLIRON_TEST_RS_MEMO", Some("1"))]);
+    // One call site (one remembered lookup) read in an outer window, then
+    // in a nested one, then in the outer one again, then in a later
+    // window: each frame open at a read gets it, though the lookup skips
+    // the bit it already set in the innermost frame.
+    fn read_c() {
+        let _ = pliron_cfg::env_get("PLIRON_TEST_RS_C");
+    }
+    let c = [("PLIRON_TEST_RS_C", None)];
+    assert!(pliron_cfg::reads_begin());
+    read_c();
+    read_c();
+    assert!(pliron_cfg::reads_begin());
+    read_c();
+    assert_eq!(keys(&pliron_cfg::reads_take_set()), c);
+    read_c();
+    assert_eq!(keys(&pliron_cfg::reads_take_set()), c);
+    assert!(pliron_cfg::reads_begin());
+    assert_eq!(keys(&pliron_cfg::reads_take_set()), []);
+    assert!(pliron_cfg::reads_begin());
+    read_c();
+    assert_eq!(keys(&pliron_cfg::reads_take_set()), c);
     // Outside every window nothing is recorded.
     assert!(*MEMO);
     assert!(pliron_cfg::reads_take().is_empty());

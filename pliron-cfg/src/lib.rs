@@ -2789,7 +2789,7 @@ impl PassConfig {
             Some((k, v)) => (k.as_str(), Some(v.as_str())),
             None => (absent_name(var), None),
         };
-        let mut e = Hot { ptr: p, len: l, key, val, skip: unrecorded(key), id: u32::MAX };
+        let mut e = Hot { ptr: p, len: l, key, val, skip: unrecorded(key), id: u32::MAX, win: 0 };
         record_hot(&mut e);
         HOT.with(|c| c.borrow_mut()[h] = Some(e));
         val
@@ -2825,6 +2825,11 @@ struct Hot {
     skip: bool,
     /// `read_id(key, val)`, `u32::MAX` until the first armed read.
     id: u32,
+    /// The read window (`window_id`) this entry last set its bit in, 0
+    /// for none. Window ids are unique in the process and a frame's bits
+    /// are only ever added to while it is open, so while that window is
+    /// still the innermost one the bit is already there.
+    win: u64,
 }
 
 const HOT_N: usize = 256;
@@ -2853,13 +2858,23 @@ fn absent_name(var: &str) -> &'static str {
 /// windows, without hashing the name.
 #[inline]
 fn record_hot(e: &mut Hot) {
-    if e.skip || ARMED.with(|a| a.get() == 0) {
+    if e.skip {
+        return;
+    }
+    // A window is open exactly when `window_id()` is non-zero (the same
+    // test `EnvMemo` makes; `ARMED` and `WIN_IDS` move together).
+    let w = window_id();
+    if w == 0 {
         return;
     }
     if mcprof() {
         record(e.key, e.val);
         return;
     }
+    if e.win == w {
+        return;
+    }
+    e.win = w;
     if e.id == u32::MAX {
         e.id = read_id(e.key, e.val);
     }
