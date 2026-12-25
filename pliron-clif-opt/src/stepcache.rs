@@ -40,8 +40,9 @@
 //! recorded `(ran, reads)` pair.
 //!
 //! Size is bounded by `PLIRON_STEPCACHE_MB` (default 2048, `0` =
-//! uncapped): LRU eviction by file mtime across all four trees combined,
-//! hits touching their file. Eviction is a scan-and-delete with no
+//! uncapped): LRU eviction by file mtime across every tree combined
+//! (`pipe`, `step`, `code`, `cgu` and the `reads` sets the pipe variants
+//! name), hits touching their file. Eviction is a scan-and-delete with no
 //! coordination — a deleted file is just a future miss — rate-limited
 //! across processes by the `.evictscan` marker and run at most once
 //! per process on the first store, synchronously. The cap is
@@ -1130,7 +1131,7 @@ pub(crate) fn file_path(kind: &str, k: &[u8; 32]) -> Option<PathBuf> {
 // ---------------------------------------------------------------------
 // Eviction (`PLIRON_STEPCACHE_MB`, default 2048, `0` = uncapped): the
 // disk cache is LRU by file mtime — hits touch their file — and capped
-// across all four trees combined. Eviction needs no coordination with
+// across every tree combined (`reads` too). Eviction needs no coordination with
 // readers or writers: every IO/serde failure already degrades to a
 // miss, so a deleted file is simply a future miss, and a concurrent
 // evictor can never break correctness. The scan runs at most once per
@@ -1203,6 +1204,15 @@ pub(crate) fn evict_scan() {
         walk_files(&root.join("step"), &mut files);
         walk_files(&root.join("code"), &mut files);
         walk_files(&root.join("cgu"), &mut files);
+        // The read sets pipe variants name (`read_set_publish`): small,
+        // but a set's digest covers every knob name a run read, so each
+        // backend build that adds a knob writes new ones. Left out of the
+        // scan until 2026-12-25 they were never evicted (one agent
+        // host: 421k files, 4.6 GB, past a 2 GB cap). A set is touched
+        // when a store publishes it and when a lookup reads it, so a
+        // live one is as young as its newest variant; an evicted one
+        // makes its variants miss.
+        walk_files(&root.join("reads"), &mut files);
         let total: u64 = files.iter().map(|f| f.1).sum();
         if total <= cap as u64 {
             let _ = std::fs::write(&marker, b"");

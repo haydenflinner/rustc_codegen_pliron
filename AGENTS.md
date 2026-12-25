@@ -1378,7 +1378,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   full transitive `pliron-clif-opt` dep graph, manifests, build scripts,
   profile/target env, and `rustc -vV` (no `git HEAD`), so unrelated
   commits keep hits. Size-bounded by `PLIRON_STEPCACHE_MB` (default 2048,
-  `0` uncapped): soft-cap LRU by file mtime, hits refresh;
+  `0` uncapped): soft-cap LRU by file mtime over every tree, hits refresh
+  (the `reads/` sets pipe variants name were left out of the scan until
+  2026-12-25 and grew without bound: 4.6 GB on one agent host);
   `harness/stepcache_probe.py` exercises it. An entry is valid for the
   `PLIRON_*` reads made while it was computed, so a knob a pass memoizes
   goes in a `pliron_cfg::EnvMemo` (not a `LazyLock`/`OnceLock`, which
