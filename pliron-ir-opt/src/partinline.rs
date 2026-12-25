@@ -650,6 +650,11 @@ fn prune_guard(ctx: &Context, stages: &mut [GuardStage]) -> usize {
     live_ops
 }
 
+/// `PLIRON_PARTINLINE_SLOT=1`: `guard_of_multi`'s callee-own slot rule.
+fn slot_rule() -> bool {
+    crate::env_is("PLIRON_PARTINLINE_SLOT", "1")
+}
+
 fn guard_of_multi(ctx: &Context, st: &State, f: Ptr<Operation>) -> Option<Guard> {
     let bs = blocks(ctx, f);
     let Some(&entry) = bs.first() else { return None };
@@ -664,11 +669,52 @@ fn guard_of_multi(ctx: &Context, st: &State, f: Ptr<Operation>) -> Option<Guard>
     let mut cur_steps: Vec<Step> = Vec::new();
     let mut scanned_ops = 0usize;
     let mut b = entry;
+    // `PLIRON_PARTINLINE_SLOT=1` (opt-in): the prefix may keep values in
+    // the callee's own allocas, as a slice's drop glue keeps its loop
+    // counter before sroa (`alloca; store 0; br header; header: load; icmp
+    // eq _, len`). A store of a known value to one of them records it, and
+    // a load of the same slot and type reads it (nothing is cloned for
+    // either). Any other use of such an alloca is not a known operand and
+    // refuses the guard; the allocas themselves are never copied.
+    let slot_on = slot_rule();
+    let mut own: FxHashSet<Value> = FxHashSet::default();
+    let mut slots: FxHashMap<Value, Value> = FxHashMap::default();
 
     for _ in 0..MAX_WALK_BLOCKS {
         let os = ops(ctx, b);
         let Some((&t, rest)) = os.split_last() else { return nog(100) };
         for &o in rest {
+            if slot_on && Operation::get_op::<AllocaOp>(o, ctx).is_some() {
+                own.insert(o.deref(ctx).get_result(ctx, 0));
+                continue;
+            }
+            if slot_on && Operation::is_op::<StoreOp>(o, ctx) {
+                let val = o.deref(ctx).get_operand(ctx, 0);
+                let ptr = o.deref(ctx).get_operand(ctx, 1);
+                if st.volatile.contains(o) || !own.contains(&ptr) || !ok(&val, &known) {
+                    return nog(10);
+                }
+                slots.insert(ptr, val);
+                continue;
+            }
+            if slot_on
+                && Operation::get_op::<LoadOp>(o, ctx).is_some()
+                && !st.volatile.contains(o)
+                && let Some(&val) = slots.get(&o.deref(ctx).get_operand(ctx, 0))
+            {
+                let r = o.deref(ctx).get_result(ctx, 0);
+                if r.get_type(ctx) != val.get_type(ctx) {
+                    return nog(11);
+                }
+                if let Some(bits) = sim.const_bits(st, val) {
+                    sim.consts.insert(r, bits);
+                    cur_steps.push(Step::Const(r, r.get_type(ctx), ConstVal::Bits(bits)));
+                } else {
+                    cur_steps.push(Step::Bind(r, val));
+                }
+                known.insert(r);
+                continue;
+            }
             if skippable(ctx, st, o, true) {
                 continue;
             }

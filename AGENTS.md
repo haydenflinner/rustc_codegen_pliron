@@ -1060,6 +1060,17 @@ time, memory, code size, stack frames) in ~20 min and writes
   exact 1.2179x -> 1.1962x; the other popular crates and held-out programs
   within 5k, checksums equal. `=0` restores the fill (sound too). Stanza
   `undefmemset`; `docs/history/2026-12-25-tokio-undefmemset.md`.
+- `PLIRON_PARTINLINE_SLOT=1` (opt-in, 2026-12-25; `partinline.rs`
+  `guard_of_multi`) — a drop glue guard may keep values in the callee's
+  own allocas: a store of a known value records it, a load of that slot
+  and type reads it, and any other use of the alloca refuses the guard. A
+  slice's drop glue keeps its loop counter that way before sroa, so its
+  `len == 0` test was not a guard. tokio's `drop_glue::<[Waker]>` (225,602
+  calls from `add_permits_locked`, all with empty slices): tokio exact
+  1.1962x -> 1.1847x; the other popular crates are equal to the
+  instruction; held-out regex -17.9k, blind-sig +0.22% (placement: its
+  hot functions are byte-identical). Stanza `partslot`;
+  `docs/history/2026-12-25-tokio-undefmemset.md` §5.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
   measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is
   default on for aarch64 as `_A64` since 2026-12-25, see above). `NFOLD_EARLY`

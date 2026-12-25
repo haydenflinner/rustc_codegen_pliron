@@ -11,7 +11,7 @@
 #   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair pmull rshrn pmulhrsw bcheck unswitch slotmerge bittab polsw tailrec
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean closurehint inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
 #   o0std mcrdwrap sretnosync shrinkwrap sibcall mergefn fnalign x18 halfclob vecfma regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
-#   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem repart memstride copyleaf undefmemset
+#   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem repart memstride copyleaf undefmemset partslot
 #   asmcfi asmextern debuginfo dbgnested dbgextpath nocapfields stackmove xfactsall
 #   wasm_smoke — wasm emit smoke, no sysroot build (~1 s)
 #   (sysroot/mold still need their flags)
@@ -2595,6 +2595,28 @@ t_partinline() {
   done
 }
 
+t_partslot() {
+  # PLIRON_PARTINLINE_SLOT: partinline also guards drop glue whose entry
+  # keeps its loop counter in the glue's own alloca (a slice's drop glue
+  # before sroa: `store 0; br header; load; icmp eq _, len`), so an empty
+  # slice skips the call (tokio's `WakeList`). Drops are counted and summed:
+  # output equal to stock with the rule off and on, 1 and 4 CGUs, -O and
+  # opt-level 0; with the rule the `[D]` glue's guard is copied into
+  # `release` (no copy without it).
+  rustc --edition 2021 -O tests/partslot/main.rs -o $out/partslot-stock$exe || return 1
+  local v o
+  for v in "PLIRON_PARTINLINE_SLOT=0 CGU=1" "PLIRON_PARTINLINE_SLOT=1 CGU=1" "PLIRON_PARTINLINE_SLOT=1 CGU=4"; do
+    for o in "-O" "-Copt-level=0"; do
+      env ${v% CGU=*} PLIRON_VERIFY=full rustc $BE --edition 2021 $o -C codegen-units=${v##*CGU=} tests/partslot/main.rs -o $out/partslot$exe || return 1
+      [[ -n "$exe" ]] && continue
+      diff <($out/partslot-stock$exe) <($out/partslot$exe) || { echo "partslot: output differs ($v $o)" >&2; return 1; }
+    done
+  done
+  local n
+  n=$(PLIRON_PARTINLINE_SLOT=1 PLIRON_CGUCACHE=0 PLIRON_TRACE=pliron::partinline=debug rustc $BE --edition 2021 -O --emit=obj tests/partslot/main.rs -o $out/partslot.o 2>&1 | grep -c "drop_glueS.*main1D.* copied into .*7release" || true)
+  [ "$n" -ge 1 ] || { echo "partslot: no slice drop glue guard copied into release" >&2; return 1; }
+}
+
 t_vtablehome() {
   # PLIRON_XCGU_HOME_DATA=1 (opt-in): a shared mono item named by vtable
   # data still converts to its elected owner after inlining. Besides the
@@ -3905,6 +3927,7 @@ want x16 && t_x16
 want halfclob && t_halfclob
 want vecfma && t_vecfma
 want partinline && t_partinline
+want partslot && t_partslot
 want vtablehome && t_vtablehome
 want solecopy && t_solecopy
 want srcfwd && t_srcfwd

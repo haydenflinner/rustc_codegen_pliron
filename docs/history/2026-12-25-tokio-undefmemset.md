@@ -67,3 +67,75 @@ Stanza `undefmemset`:
 Default on (`DEFAULT_ON`), `PLIRON_UNDEFMEMSET=0` off. The numbers are
 those of §2. Popular and held-out were measured with the knob on top of
 `af6ce1dc`'s default.
+
+## 5. `drop_glue::<[Waker]>`: partinline through the glue's own slot
+
+`add_permits_locked` called `drop_glue::<[Waker]>` 225,602 times, twice
+a call: `WakeList`'s drop and `wake_all`'s guard. Every call had an empty
+slice, so each one was a frame, four callee saves, `cbz len` and their
+undo: 13 instructions, 2.93M in all. LLVM inlines it. Our inliner kept the
+call (`cost=106 t=34`).
+
+`partinline` (default on) copies a kept drop glue's entry guard in front
+of the call. It refused this one at rule 1. Before sroa, a slice's drop
+glue keeps its loop counter in its own alloca:
+
+```
+entry:  alloca; alloca; store 0 -> cur; br header
+header: c = load cur; icmp eq c, len; cond_br return, body
+```
+
+The store is not a pure guard op.
+
+`PLIRON_PARTINLINE_SLOT=1` (`guard_of_multi`):
+- A store of a known value to one of the callee's own allocas records it.
+- A load of the same slot and type reads the recorded value. Nothing is
+  copied for either: a constant becomes a `Const` step, anything else a
+  `Bind`.
+- Any other use of such an alloca is not a known operand, so it refuses
+  the guard.
+- `guard_of_multi` already follows a jump into a block with other
+  predecessors (the loop header): it binds the first visit through this
+  edge's arguments.
+
+The copied guard is `if len != 0 { call }`.
+
+Results:
+- tokio exact 1.1962x -> **1.1847x**: `drop_glue::<[Waker]>` -2.93M,
+  `add_permits_locked` -0.23M.
+- The other seven popular crates are equal to the instruction, and all
+  checksums are equal.
+- Held-out:
+  - regex -17.9k (`drop_glue::<[Literal]>` and other slice glue);
+  - html -0.6k;
+  - blind-sig +65.9k (+0.22%). `montgomery` and `sub2` are byte-identical
+    between the two builds, and the delta sits in the allocator: placement
+    noise, accepted;
+  - the rest within 1.5k.
+
+Stanza `partslot`:
+- a counting `Drop` type in a `WakeList`-shaped container, lengths 0 to
+  19, two drop loops;
+- output equal to stock with the rule off and on, at 1 and 4 CGUs, `-O`
+  and opt-level 0;
+- the `[D]` glue's guard must be copied into `release` (no copy without
+  the rule).
+
+## 6. `ResetGuard`: CAPSAVE re-measured, still a trade
+
+The `ResetGuard` call that callgrind charges to `raw::poll::<..>` is really
+in `Context::run_task` (the call site is `0x545ac`, `run_task+0x15c`; the
+caller name comes across `poll`'s tail call). The site:
+`drop_glue::<Result<ResetGuard, AccessError>>`, `n=10 lean=7 cost=27
+t=12`, the guard in a local slot.
+
+`PLIRON_INLINE_CAPSAVE=1` on today's main:
+- tokio 1.1962x -> 1.1823x (-3.84M);
+- csv +2.28M (+0.40%: `Row::deserialize` +1.21M, `read_record` +1.07M,
+  spread over the body);
+- held-out: regex +0.011% (it was +0.48% on 2026-12-23), blind-sig
+  +0.050%, json -0.016%, the rest flat.
+
+csv still pays for it, so it stays opt-in. The `run_task` site does not
+know the `Result`'s variant either, so "the site knows the discriminant"
+(2026-12-23 §3) does not separate this winner from csv's losers.
