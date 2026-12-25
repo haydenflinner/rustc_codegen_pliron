@@ -7047,14 +7047,12 @@ impl<'a, 'b> FnLower<'a, 'b> {
             let ai = v.try_find_index(ctx).ok()?;
             return Some((self.block_arg_bits(blk, ai, depth)?, int_ty(v)));
         };
-        let id = Operation::get_opid(op, ctx);
         let tid = Operation::op_type_id(op, ctx);
         if pliron_cfg::tracing_on()
             && tracing::enabled!(target: "pliron::lower", tracing::Level::DEBUG)
         {
-            if pliron_cfg::tracing_on() {
-                tracing::debug!(target: "pliron::lower", "const_bits {}: {}", depth, id)
-            };
+            let id = Operation::get_opid(op, ctx);
+            tracing::debug!(target: "pliron::lower", "const_bits {}: {}", depth, id)
         }
         // Indexed `get_operand` instead of a `Vec` snapshot — this runs
         // once per recursion level on every int op's operand chain.
@@ -8203,7 +8201,6 @@ impl<'a, 'b> FnLower<'a, 'b> {
 
     fn lower_op_inner(&mut self, op: Ptr<Operation>, opnds: &[Value], succs: &[Ptr<BasicBlock>]) {
         let ctx = self.ctx;
-        let id = Operation::get_opid(op, ctx);
         // One dense-table lookup for the whole dispatch chain: every
         // `is!` arm is then a `TypeId` compare instead of an `OpId`
         // string compare.
@@ -9192,7 +9189,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             }
             self.set(op, r);
         } else {
-            panic!("pliron->cranelift: unsupported op {id}");
+            panic!("pliron->cranelift: unsupported op {}", Operation::get_opid(op, ctx));
         }
     }
 
