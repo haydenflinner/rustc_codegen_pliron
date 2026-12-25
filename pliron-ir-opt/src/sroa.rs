@@ -149,6 +149,23 @@ pub fn gep_offset(ctx: &Context, st: &State, op: Ptr<Operation>) -> Option<i64> 
     Some(off)
 }
 
+// Knobs the per-access helpers below read, memoized: they run once per
+// use of every alloca.
+static K_ESCAPE: pliron_cfg::EnvMemo<bool> =
+    pliron_cfg::EnvMemo::new(|| crate::pass_enabled("PLIRON_SROA_ESCAPE"));
+static K_PIN: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| crate::pass_enabled("PLIRON_SROA_PIN"));
+static K_SYNC: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| crate::pass_enabled("PLIRON_SROA_SYNC"));
+static K_PINFULL: pliron_cfg::EnvMemo<bool> =
+    pliron_cfg::EnvMemo::new(|| crate::env_is("PLIRON_SROA_PINFULL", "1"));
+static K_SYNC_INVOKE: pliron_cfg::EnvMemo<bool> =
+    pliron_cfg::EnvMemo::new(|| crate::env_is("PLIRON_SROA_SYNC_INVOKE", "1"));
+static K_SUBINT: pliron_cfg::EnvMemo<bool> =
+    pliron_cfg::EnvMemo::new(|| crate::pass_enabled("PLIRON_SROA_SUBINT"));
+static K_SUBINT_NPOT: pliron_cfg::EnvMemo<bool> =
+    pliron_cfg::EnvMemo::new(|| crate::env_is("PLIRON_SROA_SUBINT_NPOT", "1"));
+static K_NO_PINCOPY_GAP: pliron_cfg::EnvMemo<bool> =
+    pliron_cfg::EnvMemo::new(|| crate::env_is("PLIRON_SROA_NO_PINCOPY_GAP", "1"));
+
 /// `p` is an argument (not the callee) of `op`, a plain call that diverges:
 /// nothing after it can read the alloca, and an unwind leaves the frame.
 fn diverging_arg(ctx: &Context, op: Ptr<Operation>, p: Value) -> bool {
@@ -158,7 +175,7 @@ fn diverging_arg(ctx: &Context, op: Ptr<Operation>, p: Value) -> bool {
     op.get_next(ctx)
         .is_some_and(|n| Operation::is_op::<UnreachableOp>(n, ctx))
         && !matches!(c.callee(ctx), CallOpCallable::Indirect(f) if f == p)
-        && crate::pass_enabled("PLIRON_SROA_ESCAPE")
+        && *K_ESCAPE
 }
 
 /// `p` is argument `idx` of `op`, a call whose callee can't observe that it
@@ -202,7 +219,7 @@ fn copyable_arg(ctx: &Context, st: &State, op: Ptr<Operation>, _p: Value, idx: u
     st.nocapture
         .get(sym)
         .is_some_and(|s| s.contains(&(ai as u32)))
-        && crate::pass_enabled("PLIRON_SROA_ESCAPE")
+        && *K_ESCAPE
 }
 
 /// `p` is operand `idx` of `op`: if `op` is a call whose `idx`-th argument
@@ -255,7 +272,7 @@ fn int_may_repoint(ctx: &Context, v: Value) -> bool {
 }
 
 fn pin_extent(ctx: &Context, st: &State, op: Ptr<Operation>, idx: usize) -> Option<(u64, u64)> {
-    if !crate::pass_enabled("PLIRON_SROA_PIN") {
+    if !*K_PIN {
         return None;
     }
     let c = Operation::get_op::<CallOp>(op, ctx)?;
@@ -342,7 +359,7 @@ fn consuming_drop(ctx: &Context, op: Ptr<Operation>) -> bool {
 /// callee sees real memory in `pin_a`, and `split` writes the SSA value
 /// back before the call and reloads it on the call's return edges.
 fn nonretaining(ctx: &Context, st: &State, op: Ptr<Operation>, idx: usize) -> bool {
-    if !crate::pass_enabled("PLIRON_SROA_SYNC") {
+    if !*K_SYNC {
         return false;
     }
     let Some(c) = Operation::get_op::<CallOp>(op, ctx) else {
@@ -362,7 +379,7 @@ fn nonretaining(ctx: &Context, st: &State, op: Ptr<Operation>, idx: usize) -> bo
     // legal read of the object. Its pin is synced by writeback only:
     // `split` emits no reloads for it, so the `get_next`/invoke
     // structural gates below don't apply.
-    if crate::env_is("PLIRON_SROA_PINFULL", "1") && consuming_drop(ctx, op) {
+    if *K_PINFULL && consuming_drop(ctx, op) {
         return true;
     }
     // A call with no following op has no normal edge to reload on; an
@@ -384,7 +401,7 @@ fn nonretaining(ctx: &Context, st: &State, op: Ptr<Operation>, idx: usize) -> bo
     // reads correct and the trampoline isn't involved; the defect is
     // downstream of sroa and not yet found — see
     // docs/history/2026-10-24-cranelift-sightglass.md.
-    if st.invokes.contains(op) && !crate::env_is("PLIRON_SROA_SYNC_INVOKE", "1") {
+    if st.invokes.contains(op) && !*K_SYNC_INVOKE {
         return false;
     }
     let ai = idx - usize::from(!direct);
@@ -457,7 +474,7 @@ fn pin_full(
     size: u64,
     flow: bool,
 ) -> Option<Access> {
-    if flow || base != 0 || !crate::env_is("PLIRON_SROA_PINFULL", "1") {
+    if flow || base != 0 || !*K_PINFULL {
         return None;
     }
     let c = Operation::get_op::<CallOp>(op, ctx)?;
@@ -1110,8 +1127,8 @@ fn slices(
     acc: &[Access],
     st_size: Option<(&State, u64)>,
 ) -> Result<Vec<Slice>, &'static str> {
-    let subint = crate::pass_enabled("PLIRON_SROA_SUBINT");
-    let subint_npot = subint && crate::env_is("PLIRON_SROA_SUBINT_NPOT", "1");
+    let subint = *K_SUBINT;
+    let subint_npot = subint && *K_SUBINT_NPOT;
     let wide = crate::pass_enabled("PLIRON_SROA_GAPWIDE");
     let mut order: Vec<(&Access, TypeHandle, u64)> = acc
         .iter()
@@ -1222,7 +1239,7 @@ fn slices(
     }
     if has_copy
         && !gaps.is_empty()
-        && crate::env_is("PLIRON_SROA_NO_PINCOPY_GAP", "1")
+        && *K_NO_PINCOPY_GAP
         && {
             let sret_nosync = crate::env_is("PLIRON_SROA_SRETNOSYNC", "1");
             let gap_pin = |lo: u64, hi: u64| gaps.iter().any(|&(off, k)| lo < off + k && off < hi);
@@ -1261,9 +1278,12 @@ fn slices(
     // slice at every block edge) instead of staying one memcpy. 16 preserves
     // 16-word crypto/hash states while cutting x86-64 syn -6.6% and
     // regex-syntax -3.5% with zero hot-kernel codegen change.
-    let max_slices = crate::env_get("PLIRON_SROA_MAXSLICES")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(MAX_SLICES);
+    static K_MAXSLICES: pliron_cfg::EnvMemo<usize> = pliron_cfg::EnvMemo::new(|| {
+        crate::env_get("PLIRON_SROA_MAXSLICES")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MAX_SLICES)
+    });
+    let max_slices = *K_MAXSLICES;
     if typed.len() > max_slices {
         return Err("too many slices");
     }
@@ -1440,6 +1460,52 @@ impl SplitDom {
     }
 }
 
+/// The `PLIRON_SROA_*` knobs `split` reads, once per process: `split` runs
+/// per alloca, and these were a dozen string-keyed lookups each.
+struct SplitKnobs {
+    sret_nosync: bool,
+    pinwhole_off: bool,
+    /// `PLIRON_SROA_FRAGWORD` when it is a power of two.
+    fragword: Option<u64>,
+    movewhole_off: bool,
+    mw_min: u64,
+    mwlw: u32,
+    mwcw: u32,
+    fragcopy: usize,
+    fragcopy_out: u64,
+    pinfull: bool,
+    tailsplit: bool,
+    debug: Option<&'static str>,
+    perslice_ipo_off: bool,
+    ltundef: bool,
+}
+
+static SPLIT_KNOBS: pliron_cfg::EnvMemo<SplitKnobs> = pliron_cfg::EnvMemo::new(|| SplitKnobs {
+    sret_nosync: crate::env_is("PLIRON_SROA_SRETNOSYNC", "1"),
+    pinwhole_off: crate::env_is("PLIRON_SROA_PINWHOLE", "0"),
+    fragword: crate::env_get("PLIRON_SROA_FRAGWORD")
+        .and_then(|v| v.parse().ok())
+        .filter(|w: &u64| w.is_power_of_two()),
+    movewhole_off: crate::env_is("PLIRON_SROA_MOVEWHOLE", "0"),
+    mw_min: crate::env_get("PLIRON_SROA_MOVEWHOLE_MIN")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6),
+    mwlw: crate::env_get("PLIRON_SROA_MWLW")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024)
+        .max(1),
+    mwcw: crate::env_get("PLIRON_SROA_MWCW")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1),
+    fragcopy: crate::env_get("PLIRON_SROA_FRAGCOPY").and_then(|v| v.parse().ok()).unwrap_or(8),
+    fragcopy_out: crate::env_get("PLIRON_SROA_FRAGCOPY_OUT").and_then(|v| v.parse().ok()).unwrap_or(0),
+    pinfull: crate::env_is("PLIRON_SROA_PINFULL", "1"),
+    tailsplit: crate::env_is("PLIRON_SROA_TAILSPLIT", "1"),
+    debug: crate::env_get("PLIRON_SROA_DEBUG"),
+    perslice_ipo_off: crate::env_is("PLIRON_SROA_PERSLICE_IPO", "0"),
+    ltundef: crate::env_is("PLIRON_LTUNDEF", "1"),
+});
+
 fn split(
     ctx: &mut Context,
     st: &mut State,
@@ -1526,7 +1592,8 @@ fn split(
     // `PLIRON_SROA_SRETNOSYNC=1`: calls whose every pin on this alloca is
     // their `sret` argument covering the whole alloca (the call fills the
     // alloca as its return place). See the sync loop below.
-    let sret_nosync = crate::env_is("PLIRON_SROA_SRETNOSYNC", "1");
+    let kn = &*SPLIT_KNOBS;
+    let sret_nosync = kn.sret_nosync;
     let mut sret_only: FxHashMap<Ptr<Operation>, bool> = FxHashMap::default();
     let mut covered = vec![false; sl.len()];
     let mut bad = vec![false; sl.len()];
@@ -1605,7 +1672,7 @@ fn split(
     // copied as eleven pieces at offsets 0, 1, 9, 17, ..).
     let all_pinned = sl.iter().all(|x| x.pinned);
     let none_sync = !syncable.iter().any(|&x| x);
-    if !crate::env_is("PLIRON_SROA_PINWHOLE", "0")
+    if !kn.pinwhole_off
         && sl.len() >= 3
         && all_pinned
         && (none_sync || syncable.iter().all(|&x| x))
@@ -1654,11 +1721,8 @@ fn split(
     // computes on (arrays, hot fields) scalarized; the touched-slice cap
     // keeps the pass-through shape (most of the object merely copied)
     // memory-resident.
-    let word: u64 = crate::env_get("PLIRON_SROA_FRAGWORD")
-        .and_then(|v| v.parse().ok())
-        .filter(|w: &u64| w.is_power_of_two())
-        .unwrap_or(st.target.word_bytes());
-    if st.target.has_regalloc() && !crate::env_is("PLIRON_SROA_MOVEWHOLE", "0") {
+    let word: u64 = kn.fragword.unwrap_or(st.target.word_bytes());
+    if st.target.has_regalloc() && !kn.movewhole_off {
         let whole_copy = acc
             .iter()
             .any(|x| matches!(x.kind, Kind::Copy { n, .. } if x.off == 0 && n == size));
@@ -1678,9 +1742,7 @@ fn split(
         }
         let nt = touched.iter().filter(|&&t| t).count();
         let pieces: Vec<(u64, u64)> = sl.iter().map(|x| (x.off, x.size)).collect();
-        let mw_min: u64 = crate::env_get("PLIRON_SROA_MOVEWHOLE_MIN")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(6);
+        let mw_min: u64 = kn.mw_min;
         if whole_copy && size >= mw_min.saturating_mul(word) && move_whole_stays_whole(size, &pieces, direct, nt, word) {
             // `PLIRON_SROA_MWLW=<base>` (default 1024, `=1` the
             // unweighted rule): an access at loop-nesting depth `d`
@@ -1704,10 +1766,7 @@ fn split(
             // `domcheck::Dom::loop_depths`, memoized once per function
             // in `loopdepths`; a block the analysis can't place counts
             // as depth 0. Profitability only: both outcomes are correct.
-            let base: u32 = crate::env_get("PLIRON_SROA_MWLW")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1024)
-                .max(1);
+            let base: u32 = kn.mwlw;
             // `PLIRON_SROA_MWCW` (default 0 = off): copy-side amplification
             // of the cap, the other half of the per-entry ratio. The strict
             // loop-depth rule above weights only the accesses, which is
@@ -1726,9 +1785,7 @@ fn split(
             // rather than dynamic multiplicity). Frequency cancels in the
             // ratio, so IPO heat adds nothing here: it shifts both sides
             // by the same per-function constant.
-            let cwmode: u32 = crate::env_get("PLIRON_SROA_MWCW")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1);
+            let cwmode: u32 = kn.mwcw;
             let mut wdirect = direct;
             let mut cw = 1usize;
             let mut hist: Vec<u32> = Vec::new();
@@ -1798,7 +1855,7 @@ fn split(
     // `FirstPass::parse_block`. Arrays the function computes on have many
     // accesses per piece and still split: with no bound, blake3's block
     // words stayed in memory (49.1M -> 73.4M executed instructions).
-    let per: usize = crate::env_get("PLIRON_SROA_FRAGCOPY").and_then(|v| v.parse().ok()).unwrap_or(8);
+    let per: usize = kn.fragcopy;
     if per > 0 {
         let whole_copy = acc
             .iter()
@@ -1814,10 +1871,7 @@ fn split(
         // (dsa game_asteroids 1.44x -> 1.23x LLVM), strwork +5.6% ->
         // +3.9%, the other kernels and dsa rows unchanged, module -1.7%.
         // Native is 8 either way.
-        let word: u64 = crate::env_get("PLIRON_SROA_FRAGWORD")
-            .and_then(|v| v.parse().ok())
-            .filter(|w: &u64| w.is_power_of_two())
-            .unwrap_or(st.target.word_bytes());
+        let word: u64 = kn.fragword.unwrap_or(st.target.word_bytes());
         // `PLIRON_SROA_FRAGCOPY_OUT=1`: an aggregate that only direct
         // stores write and that one copy moves out is built in place:
         // split, its pieces are SSA values at the copy, which becomes the
@@ -1834,8 +1888,8 @@ fn split(
         // split copy a store, where the whole copy moved it for free
         // (regex's `CompileClass::c_utf8_seq`, 32 bytes, 7 pieces, 4
         // accesses: +96k executed instructions).
-        let out_min: u64 = crate::env_get("PLIRON_SROA_FRAGCOPY_OUT").and_then(|v| v.parse().ok()).unwrap_or(0);
-        let pinfull = crate::env_is("PLIRON_SROA_PINFULL", "1");
+        let out_min: u64 = kn.fragcopy_out;
+        let pinfull = kn.pinfull;
         // `Some(written)` per piece when only direct accesses and one
         // copy out touch the aggregate. `PLIRON_SROA_PINFULL` also
         // admits a pin whose call operand is syncable (a `drop_glue`
@@ -1924,7 +1978,7 @@ fn split(
     // leaves in memory anyway.
     if deferrable_pin
         && !st.sroa_facts
-        && crate::env_is("PLIRON_SROA_TAILSPLIT", "1")
+        && kn.tailsplit
         && sl.iter().enumerate().any(|(i, s)| s.pinned && !syncable[i])
     {
         st.sroa_defer.insert(a);
@@ -1932,7 +1986,7 @@ fn split(
     }
     // `PLIRON_SROA_DEBUG=<fn substr>`: the access list and slices of each
     // split attempted in matching functions (eprintln, for bisect repros).
-    if let Some(want) = crate::env_get("PLIRON_SROA_DEBUG")
+    if let Some(want) = kn.debug
         && crate::bisect_name(st, alloca_fn(ctx, alloca)).contains(want)
     {
         let kinds: Vec<String> = acc
@@ -2077,7 +2131,7 @@ fn split(
                 // once per parse character is hot even though every block
                 // is depth 0 intraprocedurally. `=0` is the raw-depth
                 // experiment.
-                let hot = if !crate::env_is("PLIRON_SROA_PERSLICE_IPO", "0") {
+                let hot = if !kn.perslice_ipo_off {
                     let fheat = st.fnheat.get(&fop).copied().unwrap_or(0);
                     crate::ipoheat::effective_depth(d, fheat) > 0
                 } else {
@@ -2197,7 +2251,7 @@ fn split(
     // fields as loop-carried block params from one iteration's `Err` to
     // the next, which spill in call-heavy loops (NestLimiter::check:
     // 45 such params, 624 B of spill slots).
-    let lt_root = if !crate::env_is("PLIRON_LTUNDEF", "1") {
+    let lt_root = if !kn.ltundef {
         None
     } else if a.uses_iter(ctx).any(|u| {
         matches!(

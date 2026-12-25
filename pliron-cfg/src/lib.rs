@@ -2775,7 +2775,7 @@ impl PassConfig {
         let hit = HOT.with(|c| {
             let mut c = c.borrow_mut();
             match &mut c[h] {
-                Some(e) if e.ptr == p && e.len == l && e.key.as_bytes() == var.as_bytes() => {
+                Some(e) if e.ptr == p && e.len == l && same_bytes(e.key.as_bytes(), var.as_bytes()) => {
                     record_hot(e);
                     Some(e.val)
                 }
@@ -2810,6 +2810,31 @@ impl PassConfig {
             None => format!("default, off: {}", off.join(",")),
         }
     }
+}
+
+/// `a == b` for two slices of one length, compared a word at a time
+/// inline: knob names are 10 to 40 bytes, and the `memcmp` call the slice
+/// compare makes was a sixth of every remembered lookup.
+#[inline]
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    if n < 8 {
+        return a == b;
+    }
+    let w = |s: &[u8], i: usize| u64::from_ne_bytes(s[i..i + 8].try_into().unwrap());
+    let mut i = 0;
+    while i + 8 <= n {
+        if w(a, i) != w(b, i) {
+            return false;
+        }
+        i += 8;
+    }
+    // The last, partial word: the final eight bytes, overlapping the
+    // previous word.
+    i == n || w(a, n - 8) == w(b, n - 8)
 }
 
 /// One remembered `config()` lookup (`PassConfig::lookup`).
@@ -3836,5 +3861,32 @@ mod fn_sel_tests {
         let t1 = thread_cpu_time().expect("CLOCK_THREAD_CPUTIME_ID available");
         assert!(t1 >= t0, "thread CPU time went backwards: {t0:?} -> {t1:?}");
         assert!(t1 > t0, "thread CPU time did not advance across busy loop: {t0:?}");
+    }
+}
+
+#[cfg(test)]
+mod same_bytes_tests {
+    use super::same_bytes;
+
+    #[test]
+    fn same_bytes_is_slice_equality() {
+        let names = [
+            "", "P", "PLIRON_", "PLIRON_X", "PLIRON_XY", "PLIRON_SROA_FWD", "PLIRON_SROA_FWE",
+            "QLIRON_SROA_FWD", "PLIRON_SROA_FRAGCOPY_OUT", "PLIRON_SROA_FRAGCOPY_OUU",
+            "PLIRON_SROA_FRAGCOPY_OVT", "PLIRON_INLINE_SPECREF_LEAN",
+        ];
+        for a in names {
+            for b in names {
+                assert_eq!(same_bytes(a.as_bytes(), b.as_bytes()), a == b, "{a:?} {b:?}");
+            }
+            // Every single-byte change at every position.
+            let mut m = a.as_bytes().to_vec();
+            for i in 0..m.len() {
+                m[i] ^= 1;
+                assert!(!same_bytes(a.as_bytes(), &m), "{a:?} at {i}");
+                m[i] ^= 1;
+            }
+            assert!(same_bytes(a.as_bytes(), &m));
+        }
     }
 }

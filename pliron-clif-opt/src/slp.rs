@@ -1620,7 +1620,10 @@ enum LinBase {
 
 #[inline]
 fn slp_slot_canon() -> bool {
-    crate::pass_enabled("PLIRON_SLP_SLOT_CANON")
+    // Read on every `lin_add`/`lin_disjoint` step: memoized.
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::pass_enabled("PLIRON_SLP_SLOT_CANON"));
+    *ON
 }
 
 type Lin = (SmallVec<[(LinBase, i64); 8]>, i64);
