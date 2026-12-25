@@ -1608,6 +1608,10 @@ pub struct WideCaps {
     pub vbits: u32,
     pub fma: bool,
     pub avx512bw: bool,
+    /// x86-64 without SSSE3 (the baseline target): no `pshufb`, so a byte
+    /// or word lane reverse is an SSE2 unpack/shuffle/pack sequence (with
+    /// `PLIRON_X64_SSE2SHUF=1`) or calls of a software helper.
+    pub sse2_only: bool,
 }
 
 impl WideCaps {
@@ -1616,6 +1620,7 @@ impl WideCaps {
         vbits: 128,
         fma: false,
         avx512bw: false,
+        sse2_only: false,
     };
 }
 
@@ -3048,6 +3053,18 @@ fn plan(
         if apply {
             unroll = eu;
         }
+    }
+    // `PLIRON_X64_SSE2SHUF=1` (opt-in): on x86-64 without SSSE3 the lane
+    // reverse of a byte or word stream is nine (bytes) or three (words)
+    // shuffles a vector, all on one port, so unrolling it buys code and no
+    // speed: one vector a trip, as LLVM (num-bigint's `to_be_bytes` and
+    // radix formatting reverse a byte buffer).
+    if wc.sse2_only
+        && unroll > 1
+        && streams.iter().any(|s| s.neg && s.eb < 4)
+        && crate::env_is("PLIRON_X64_SSE2SHUF", "1")
+    {
+        unroll = 1;
     }
     let vf = vb / elem.bits();
     let Some(vt) = elem.by(vf) else {
@@ -7332,6 +7349,7 @@ mod tests {
                 vbits: 256,
                 fma: true,
                 avx512bw: true,
+                sse2_only: false,
             },
         );
         assert_eq!(n, 0);
@@ -7562,6 +7580,7 @@ mod tests {
                 vbits: 256,
                 fma: true,
                 avx512bw: false,
+                sse2_only: false,
             },
         );
         assert_eq!(n, 1);
@@ -7586,6 +7605,7 @@ mod tests {
                 vbits: 512,
                 fma: true,
                 avx512bw: true,
+                sse2_only: false,
             },
         );
         assert_eq!(n, 1);
@@ -7609,6 +7629,7 @@ mod tests {
                 vbits: 256,
                 fma: true,
                 avx512bw: false,
+                sse2_only: false,
             },
         );
         assert_eq!(n, 1);

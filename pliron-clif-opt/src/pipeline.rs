@@ -3833,6 +3833,7 @@ fn loopvec_wc(p: &Pipe) -> loopvec::WideCaps {
         vbits: if p.target.is_x64() { vb.min(x64_wide_bits()) } else { 128 },
         fma: isa_flag("has_fma"),
         avx512bw: isa_flag("has_avx512bw"),
+        sse2_only: p.target.is_x64() && !isa_flag("has_ssse3"),
     }
 }
 

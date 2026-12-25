@@ -2549,6 +2549,32 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             .use_constant(VCodeConstantData::Generated(mask))
     }
 
+    /// PLIRON (`PLIRON_X64_SSE2SHUF=1`, opt-in): shuffles without SSSE3 (byte
+    /// reverse as SSE2 unpack/shuffle/pack, one software `pshufb` for a
+    /// one-source shuffle).
+    fn pliron_sse2shuf(&mut self) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            matches!(std::env::var("PLIRON_X64_SSE2SHUF").as_deref(), Ok("1"))
+        });
+        *ON
+    }
+
+    /// Every lane reverses `eb`-byte elements of the first operand.
+    fn pliron_rev_lhs(&mut self, mask: &VecMask, eb: u8) -> bool {
+        pliron_rev_mask(mask, eb, |_, want, b| b == want)
+    }
+
+    /// Every lane reverses `eb`-byte elements of the second operand.
+    fn pliron_rev_rhs(&mut self, mask: &VecMask, eb: u8) -> bool {
+        pliron_rev_mask(mask, eb, |_, want, b| b == want + 16)
+    }
+
+    /// Every lane reverses `eb`-byte elements of either operand (the two are
+    /// one value).
+    fn pliron_rev_any(&mut self, mask: &VecMask, eb: u8) -> bool {
+        pliron_rev_mask(mask, eb, |_, want, b| b == want || b == want + 16)
+    }
+
     #[inline]
     fn shuffle_lhs_only(&mut self, mask: &VecMask) -> Option<VecMask> {
         if mask.iter().all(|&b| b < 16) {
@@ -3427,4 +3453,17 @@ fn pliron_test_eff_mask(ty: Type, src: &GprMemImm) -> Option<u64> {
         I64 => Some(sext64),
         _ => None,
     }
+}
+
+/// PLIRON: does `mask` (16 byte lanes) reverse `eb`-byte elements, lane `i`
+/// reading byte `want` of its source as `ok` decides?
+fn pliron_rev_mask(mask: &VecMask, eb: u8, ok: impl Fn(usize, usize, usize) -> bool) -> bool {
+    let eb = eb as usize;
+    mask.len() == 16
+        && (eb == 1 || eb == 2)
+        && mask.iter().enumerate().all(|(i, &b)| {
+            let (k, j) = (i / eb, i % eb);
+            let want = (16 / eb - 1 - k) * eb + j;
+            ok(i, want, b as usize)
+        })
 }

@@ -5567,6 +5567,65 @@
 (rule 1 (lower (vconst ty (u128_from_constant -1))) (vector_all_ones))
 
 ;; Rules for `shuffle` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; PLIRON (`PLIRON_X64_SSE2SHUF=1`, opt-in): shuffles on a target without
+;; SSSE3 (the x86-64 baseline). A byte reverse (`slice::reverse` once
+;; loopvec takes it) is LLVM's SSE2 form: both halves zero-extended to
+;; words, each half's words reversed with `pshufd; pshuflw; pshufhw`, and
+;; packed back; a 16-bit lane reverse is the word step alone. Without it every reverse was two calls of the software
+;; `pshufb` helper plus a `por`, and the calls clobber every vector register.
+(decl pure pliron_sse2shuf () bool)
+(extern constructor pliron_sse2shuf pliron_sse2shuf)
+;; `pliron_rev_*` take the element size in bytes: lanes reversed in
+;; units of 1 or 2 bytes, from the first operand, the second, or either
+;; (both operands one value).
+(decl pure pliron_rev_lhs (VecMask u8) bool)
+(extern constructor pliron_rev_lhs pliron_rev_lhs)
+(decl pure pliron_rev_rhs (VecMask u8) bool)
+(extern constructor pliron_rev_rhs pliron_rev_rhs)
+(decl pure pliron_rev_any (VecMask u8) bool)
+(extern constructor pliron_rev_any pliron_rev_any)
+
+(decl pliron_rev_words (Xmm) Xmm)
+(rule (pliron_rev_words x)
+      (x64_pshufhw (x64_pshuflw (x64_pshufd x 0x4e) 0x1b) 0x1b))
+(decl pliron_byterev_sse2 (Xmm) Xmm)
+(rule (pliron_byterev_sse2 x)
+      (let ((z Xmm (xmm_zero $I8X16))
+            (lo Xmm (x64_punpcklbw x z))
+            (hi Xmm (x64_punpckhbw x z)))
+        (x64_packuswb (pliron_rev_words hi) (pliron_rev_words lo))))
+
+(rule 17 (lower (shuffle _ a a (vec_mask_from_immediate mask)))
+         (if-let false (has_ssse3))
+         (if-let true (pliron_sse2shuf))
+         (if-let true (pliron_rev_any mask 1))
+         (pliron_byterev_sse2 a))
+(rule 16 (lower (shuffle _ a _ (vec_mask_from_immediate mask)))
+         (if-let false (has_ssse3))
+         (if-let true (pliron_sse2shuf))
+         (if-let true (pliron_rev_lhs mask 1))
+         (pliron_byterev_sse2 a))
+(rule 15 (lower (shuffle _ _ b (vec_mask_from_immediate mask)))
+         (if-let false (has_ssse3))
+         (if-let true (pliron_sse2shuf))
+         (if-let true (pliron_rev_rhs mask 1))
+         (pliron_byterev_sse2 b))
+(rule 20 (lower (shuffle _ a a (vec_mask_from_immediate mask)))
+         (if-let false (has_ssse3))
+         (if-let true (pliron_sse2shuf))
+         (if-let true (pliron_rev_any mask 2))
+         (pliron_rev_words a))
+(rule 19 (lower (shuffle _ a _ (vec_mask_from_immediate mask)))
+         (if-let false (has_ssse3))
+         (if-let true (pliron_sse2shuf))
+         (if-let true (pliron_rev_lhs mask 2))
+         (pliron_rev_words a))
+(rule 18 (lower (shuffle _ _ b (vec_mask_from_immediate mask)))
+         (if-let false (has_ssse3))
+         (if-let true (pliron_sse2shuf))
+         (if-let true (pliron_rev_rhs mask 2))
+         (pliron_rev_words b))
+
 
 ;; Special case for `pblendw` which takes an 8-bit immediate where each bit
 ;; indicates which lane of the two operands is chosen for the output. A bit of
@@ -5720,10 +5779,22 @@
       (if-let true (has_avx512vbmi))
       (x64_vpermi2b (x64_xmm_load_const $I8X16 (perm_from_mask mask)) a b))
 
+;; PLIRON (`PLIRON_X64_SSE2SHUF=1`): without SSSE3, a shuffle of one source
+;; is one software `pshufb`, not two and a `por`.
+(rule -2 (lower (shuffle _ a a (vec_mask_from_immediate mask)))
+         (if-let true (pliron_sse2shuf))
+         (lower_pshufb a (const_to_xmm_mem_128 (shuffle_0_31_mask mask))))
+(rule -3 (lower (shuffle _ a _ (vec_mask_from_immediate (shuffle_lhs_only mask))))
+         (if-let true (pliron_sse2shuf))
+         (lower_pshufb a (const_to_xmm_mem_128 (shuffle_0_15_mask mask))))
+(rule -4 (lower (shuffle _ _ b (vec_mask_from_immediate (shuffle_rhs_only mask))))
+         (if-let true (pliron_sse2shuf))
+         (lower_pshufb b (const_to_xmm_mem_128 (shuffle_16_31_mask mask))))
+
 ;; If `lhs` and `rhs` are different, we must shuffle each separately and then OR
 ;; them together. This is necessary due to PSHUFB semantics. As in the case
 ;; above, we build the `constructed_mask` for each case statically.
-(rule -2 (lower (shuffle _ a b (vec_mask_from_immediate mask)))
+(rule -5 (lower (shuffle _ a b (vec_mask_from_immediate mask)))
       (x64_por
         (lower_pshufb a (const_to_xmm_mem_128 (shuffle_0_15_mask mask)))
         (lower_pshufb b (const_to_xmm_mem_128 (shuffle_16_31_mask mask)))))
