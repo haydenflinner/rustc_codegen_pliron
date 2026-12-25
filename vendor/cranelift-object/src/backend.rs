@@ -249,6 +249,9 @@ pub struct ObjectModule {
     per_data_object_section: bool,
     #[cfg(feature = "unwind")]
     unwind: Option<crate::unwind::UnwindBuilder>,
+    /// PLIRON (`PLIRON_X64_CONSTRO`): out-of-line constants already placed
+    /// in `.rodata`, (bytes, alignment) -> offset in that section.
+    const_pool: HashMap<(Vec<u8>, u32), u64>,
 }
 
 impl ObjectModule {
@@ -284,8 +287,21 @@ impl ObjectModule {
             per_data_object_section: builder.per_data_object_section,
             #[cfg(feature = "unwind")]
             unwind,
+            const_pool: HashMap::new(),
         }
     }
+}
+
+std::thread_local! {
+    static PLIRON_CONSTS: std::cell::RefCell<Option<(Vec<cranelift_codegen::MachConstRef>, Vec<(Vec<u8>, u32)>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// PLIRON (`PLIRON_X64_CONSTRO`): the out-of-line constants of the function
+/// the next `define_function_bytes` on this thread defines (a caller that
+/// holds only a `dyn Module`). `None` clears what is left.
+pub fn pliron_stash_consts(c: Option<(Vec<cranelift_codegen::MachConstRef>, Vec<(Vec<u8>, u32)>)>) {
+    PLIRON_CONSTS.with(|s| *s.borrow_mut() = c);
 }
 
 fn validate_symbol(name: &str) -> ModuleResult<()> {
@@ -465,7 +481,8 @@ impl Module for ObjectModule {
                 self.process_reloc(&ModuleReloc::from_mach_reloc(&reloc, &ctx.func, func_id))
             })
             .collect::<Vec<_>>();
-        self.define_function_inner(func_id, alignment, buffer.data(), relocs)?;
+        let (section, offset) = self.define_function_inner(func_id, alignment, buffer.data(), relocs)?;
+        self.pliron_const_relocs(section, offset, buffer.const_refs(), buffer.const_pool());
         #[cfg(feature = "unwind")]
         if let (Some(builder), Some(info)) = (self.unwind.as_mut(), unwind_info) {
             let symbol = self.functions[func_id].unwrap().0;
@@ -485,7 +502,13 @@ impl Module for ObjectModule {
             .iter()
             .map(|reloc| self.process_reloc(reloc))
             .collect();
-        self.define_function_inner(func_id, alignment, bytes, relocs)
+        let (section, offset) = self.define_function_inner(func_id, alignment, bytes, relocs)?;
+        // PLIRON: the constants the caller handed over for this function
+        // (`pliron_stash_consts`).
+        if let Some((refs, pool)) = PLIRON_CONSTS.with(|c| c.borrow_mut().take()) {
+            self.pliron_const_relocs(section, offset, &refs, &pool);
+        }
+        Ok(())
     }
 
     fn define_data(&mut self, data_id: DataId, data: &DataDescription) -> ModuleResult<()> {
@@ -677,7 +700,7 @@ impl ObjectModule {
         alignment: u64,
         bytes: &[u8],
         relocs: Vec<ObjectRelocRecord>,
-    ) -> Result<(), ModuleError> {
+    ) -> Result<(SectionId, u64), ModuleError> {
         info!("defining function {func_id} with bytes");
         let decl = self.declarations.get_function_decl(func_id);
         let decl_name = decl.linkage_name(func_id);
@@ -729,7 +752,60 @@ impl ObjectModule {
             });
         }
 
-        Ok(())
+        Ok((section, offset))
+    }
+
+    /// PLIRON: place each constant of `pool` that `refs` name in `.rodata`
+    /// once per object (equal bytes and alignment share one copy) and
+    /// resolve the references of the function at `func_off` in `section`
+    /// with PC-relative relocations against the section symbol, as LLVM
+    /// resolves `.LCPI` labels. ELF only (`pliron_set_consts_out`).
+    fn pliron_const_relocs(
+        &mut self,
+        section: SectionId,
+        func_off: u64,
+        refs: &[cranelift_codegen::MachConstRef],
+        pool: &[(Vec<u8>, u32)],
+    ) {
+        if refs.is_empty() {
+            return;
+        }
+        assert_eq!(
+            self.object.format(),
+            object::BinaryFormat::Elf,
+            "out-of-line constants are ELF only"
+        );
+        let ro = self.object.section_id(StandardSection::ReadOnlyData);
+        let sym = self.object.section_symbol(ro);
+        for r in refs {
+            let (bytes, align) = &pool[r.constant as usize];
+            let key = (bytes.clone(), *align);
+            let at = match self.const_pool.get(&key) {
+                Some(&at) => at,
+                None => {
+                    let at = self
+                        .object
+                        .append_section_data(ro, bytes, u64::from((*align).max(1)));
+                    self.const_pool.insert(key, at);
+                    at
+                }
+            };
+            self.object
+                .add_relocation(
+                    section,
+                    Relocation {
+                        offset: func_off + u64::from(r.offset),
+                        flags: RelocationFlags::Generic {
+                            kind: RelocationKind::Relative,
+                            encoding: RelocationEncoding::Generic,
+                            size: 32,
+                        },
+                        symbol: sym,
+                        addend: r.addend + at as i64,
+                    },
+                )
+                .unwrap();
+        }
     }
 
     /// Finalize all relocations and output an object.

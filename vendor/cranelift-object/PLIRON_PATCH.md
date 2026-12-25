@@ -19,6 +19,15 @@ marked `PLIRON:` in `src/backend.rs`. They serve patches described in
   `PLIRON_MERGEFN` (MergeFunctions at emission, `pliron-clif-lower`
   `lower.rs` `merge_plan`; `docs/history/2026-12-22-native-siz-attack.md`).
 
+- `PLIRON_X64_CONSTRO`: `define_function_with_control_plane` and
+  `define_function_bytes` (the latter through `pliron_stash_consts`, a
+  thread-local the lowering sets around the call) place a function's
+  out-of-line constants (`MachBuffer::const_refs`/`const_pool`) in
+  `.rodata`, each distinct `(bytes, align)` once per object
+  (`ObjectModule::const_pool`), and emit an `R_X86_64_PC32` relocation
+  against the section symbol for each use (`pliron_const_relocs`; ELF only).
+  `define_function_inner` returns the function's offset too.
+
 0.138.0 sync note: the 0.136.7 local Mach-O `N_NO_DEAD_STRIP` ordering fix is
 dropped as upstreamed. Upstream now applies the mutation after
 `add_symbol_data`/`add_symbol_bss`, avoiding object 0.40's frozen

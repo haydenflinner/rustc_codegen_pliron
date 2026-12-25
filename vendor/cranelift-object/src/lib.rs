@@ -8,7 +8,7 @@ mod backend;
 #[cfg(feature = "unwind")]
 mod unwind;
 
-pub use crate::backend::{ObjectBuilder, ObjectModule, ObjectProduct};
+pub use crate::backend::{ObjectBuilder, ObjectModule, ObjectProduct, pliron_stash_consts};
 
 /// Version number of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

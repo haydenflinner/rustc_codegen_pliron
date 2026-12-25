@@ -52,6 +52,8 @@ mod machinst;
 pub use crate::machinst::pliron_last_frame;
 pub use crate::machinst::pliron_last_layout;
 pub use crate::machinst::{pliron_cost_begin, pliron_cost_end, pliron_cost_take};
+// PLIRON: out-of-line constants (`pliron_set_consts_out`).
+pub use crate::machinst::MachConstRef;
 #[doc(hidden)]
 pub use crate::machinst::pliron_emitcse_shared_slot_selftest;
 #[doc(hidden)]
@@ -151,6 +153,26 @@ pub fn pliron_div32_keep() -> bool {
 /// PLIRON: whether the build targets x86-64 (`pliron_set_x64_target`).
 static PLIRON_X64_TARGET: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+/// PLIRON: constants out of the function (`pliron_set_consts_out`).
+static PLIRON_CONSTS_OUT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// PLIRON (`PLIRON_X64_CONSTRO`): the backend says once, before it compiles
+/// anything, that a function's constants (vector masks, float bits) are not
+/// emitted after its code but referenced through PC-relative relocations
+/// (`MachBufferFinalized::const_refs`), which it places in read-only data,
+/// as LLVM's `.rodata.cst*`. x86-64 ELF only: an x86-64 RIP-relative
+/// operand is the same instruction either way.
+pub fn pliron_set_consts_out(on: bool) {
+    PLIRON_CONSTS_OUT.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// PLIRON: whether constants stay out of the function
+/// (`pliron_set_consts_out`).
+pub(crate) fn pliron_consts_out() -> bool {
+    PLIRON_CONSTS_OUT.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 /// PLIRON: whether the build targets AArch64 (`pliron_set_aarch64_target`).
 static PLIRON_AARCH64_TARGET: core::sync::atomic::AtomicBool =

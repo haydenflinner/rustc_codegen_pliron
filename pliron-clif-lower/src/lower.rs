@@ -2945,6 +2945,13 @@ fn merge_key(
         }
         let _ = write!(s, ":{};", r.addend);
     }
+    // `PLIRON_X64_CONSTRO`: constants out of line are relocations too; two
+    // bodies that differ only in a mask are different functions.
+    let pool = code.buffer.const_pool();
+    for r in code.buffer.const_refs() {
+        let (bytes, align) = &pool[r.constant as usize];
+        let _ = write!(s, "c{}:{}:{align}:{bytes:?};", r.offset, r.addend);
+    }
     let _ = write!(s, "|{:?}|", code.buffer.unwind_info());
     // The frame layout's slot map is a `SecondaryMap`: its `Debug` prints
     // the backing vector, whose trailing default entries a serde round trip
@@ -3909,8 +3916,19 @@ pub fn lower_module(
             }
             continue;
         }
+        // `PLIRON_X64_CONSTRO`: the object module places the constants.
+        let consts = !code.buffer.const_refs().is_empty();
+        if consts {
+            cranelift_object::pliron_stash_consts(Some((
+                code.buffer.const_refs().to_vec(),
+                code.buffer.const_pool().to_vec(),
+            )));
+        }
         m.define_function_bytes(j.id, align, code.buffer.data(), &relocs)
             .unwrap_or_else(|e| panic!("define {}: {e}", j.name));
+        if consts {
+            cranelift_object::pliron_stash_consts(None);
+        }
         if st.dbg.is_some() {
             dbg_fns.push(crate::dwarf::FnLines {
                 id: j.id,
@@ -4652,6 +4670,57 @@ mod tests {
         assert_eq!(f.srcloc(i1), ir::SourceLoc::new(821));
         assert_eq!(f.srcloc(i2), ir::SourceLoc::new(820));
         assert_eq!(f.srcloc(i3), ir::SourceLoc::new(1));
+    }
+
+    /// `PLIRON_X64_CONSTRO`: a function's constants leave its code for
+    /// `.rodata`, so two functions that differ only in a constant have equal
+    /// code bytes (the RIP-relative field is patched at object emission).
+    /// MERGEFN's key must read the constants, or `x * 2.5` would become an
+    /// alias of `x * 3.5`. Needs the x86 backend: runs on an x86-64 host.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn merge_key_reads_rodata_constants() {
+        let isa = {
+            let mut fb = settings::builder();
+            fb.set("opt_level", "speed").unwrap();
+            cranelift_codegen::isa::lookup_by_name("x86_64-unknown-linux-gnu")
+                .unwrap()
+                .finish(settings::Flags::new(fb))
+                .unwrap()
+        };
+        let compile = |c: f64| {
+            let mut sig = Signature::new(CallConv::SystemV);
+            sig.params.push(AbiParam::new(clt::F64));
+            sig.returns.push(AbiParam::new(clt::F64));
+            let mut f = ir::Function::with_name_signature(ir::UserFuncName::user(0, 0), sig);
+            let mut fbc = FunctionBuilderContext::new();
+            {
+                let mut b = FunctionBuilder::new(&mut f, &mut fbc);
+                let block = b.create_block();
+                b.append_block_params_for_function_params(block);
+                b.switch_to_block(block);
+                b.seal_block(block);
+                let x = b.block_params(block)[0];
+                let k = b.ins().f64const(Ieee64::with_float(c));
+                let y = b.ins().fmul(x, k);
+                b.ins().return_(&[y]);
+            }
+            let mut ctx = cranelift_codegen::Context::for_function(f);
+            ctx.compile(&*isa, &mut ControlPlane::default()).unwrap();
+            let code = ctx.compiled_code().unwrap();
+            (
+                code.buffer.data().to_vec(),
+                code.buffer.const_refs().len(),
+                merge_key(code, &[], 16, FuncId::from_u32(0), &FxHashMap::default()),
+            )
+        };
+        cranelift_codegen::pliron_set_consts_out(true);
+        let (da, na, ka) = compile(2.5);
+        let (db, nb, kb) = compile(3.5);
+        cranelift_codegen::pliron_set_consts_out(false);
+        assert_eq!((na, nb), (1, 1), "the constant goes to .rodata");
+        assert_eq!(da, db, "code bytes no longer hold the constant");
+        assert_ne!(ka, kb, "merge key must tell the constants apart");
     }
 
     #[test]

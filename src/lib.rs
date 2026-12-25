@@ -266,6 +266,15 @@ pub(crate) fn build_isa(sess: &Session, tail_calls: bool) -> Arc<dyn TargetIsa> 
     cranelift_codegen::pliron_set_aarch64_target(
         sess.target.arch == rustc_target::spec::Arch::AArch64,
     );
+    // `PLIRON_X64_CONSTRO=1` (opt-in): x86-64 ELF functions keep their
+    // constants (vector masks, float bits) in `.rodata`, reached by
+    // `PC32` relocations, instead of after their code in `.text`
+    // (cranelift-object `pliron_const_relocs`). The instructions are the same.
+    cranelift_codegen::pliron_set_consts_out(
+        sess.target.arch == rustc_target::spec::Arch::X86_64
+            && sess.target.options.binary_format == rustc_target::spec::BinaryFormat::Elf
+            && env_is("PLIRON_X64_CONSTRO", "1"),
+    );
     crate::lower::RET_NOEXT.store(
         sess.target.arch == rustc_target::spec::Arch::X86_64 && pass_enabled("PLIRON_RET_NOEXT"),
         std::sync::atomic::Ordering::Relaxed,

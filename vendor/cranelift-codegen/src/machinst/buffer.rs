@@ -336,6 +336,14 @@ pub struct MachBuffer<I: VCodeInst> {
     /// PLIRON (`PLIRON_X64_JCCALIGN`): record the branches emitted from here
     /// on in `jcc_units` (the emitter sets it per block).
     pliron_jcc_on: bool,
+    /// PLIRON (`pliron_set_consts_out`): constants are not emitted in
+    /// islands; a use of one becomes a `MachConstRef` (labels in
+    /// `const_labels`, never bound).
+    pliron_consts_out: bool,
+    const_labels: Vec<Option<VCodeConstant>>,
+    /// The `VCodeConstant` of each `const_refs` entry until `finish` builds
+    /// the pool.
+    const_ref_srcs: SmallVec<[VCodeConstant; 8]>,
     /// PLIRON (`PLIRON_X64_JCCALIGN`): `(unit start, branch start)` of each
     /// relaxable x86-64 branch recorded while `pliron_jcc_on`: the unit is
     /// the branch, or the compare/test/ALU instruction just before a `jcc`
@@ -470,6 +478,29 @@ pub struct MachBufferInner {
     pub(crate) srclocs: SmallVec<[MachSrcLoc; 64]>,
     /// The required alignment of this buffer.
     pub min_alignment: u32,
+    /// PLIRON (`PLIRON_X64_CONSTRO`): references to constants kept out of
+    /// the function (`pliron_set_consts_out`): the consumer places
+    /// `const_pool[r.constant]` in read-only data and resolves each with a
+    /// PC-relative 32-bit relocation, `S + r.addend - P` at `r.offset`.
+    pub(crate) const_refs: SmallVec<[MachConstRef; 4]>,
+    /// PLIRON: the distinct constants `const_refs` name, (bytes, alignment).
+    pub(crate) const_pool: Vec<(Vec<u8>, u32)>,
+}
+
+/// PLIRON: a reference to a constant kept out of the function
+/// (`MachBufferInner::const_refs`).
+#[derive(PartialEq, Debug, Clone, Copy)]
+#[cfg_attr(
+    feature = "enable-serde",
+    derive(serde_derive::Serialize, serde_derive::Deserialize)
+)]
+pub struct MachConstRef {
+    /// Offset of the 32-bit field in the code.
+    pub offset: CodeOffset,
+    /// Addend of the PC-relative relocation.
+    pub addend: i64,
+    /// Index into `const_pool`.
+    pub constant: u32,
 }
 
 impl<I: VCodeInst> Deref for MachBuffer<I> {
@@ -600,6 +631,8 @@ impl<I: VCodeInst> MachBuffer<I> {
             frame_layout: None,
             srclocs: SmallVec::new(),
             min_alignment: I::function_alignment().minimum,
+            const_refs: SmallVec::new(),
+            const_pool: Vec::new(),
         });
         MachBuffer {
             inner,
@@ -621,12 +654,21 @@ impl<I: VCodeInst> MachBuffer<I> {
             pliron_phase: 0,
             pliron_inst_marks: [0, 0],
             pliron_jcc_on: false,
+            pliron_consts_out: crate::pliron_consts_out(),
+            const_labels: Vec::new(),
+            const_ref_srcs: SmallVec::new(),
             jcc_units: SmallVec::new(),
             align_pads: SmallVec::new(),
             deferred_jts: Vec::new(),
             jt_tail_bound: None,
             any_fixup_patched: false,
         }
+    }
+
+    /// PLIRON: the constant whose (never bound) label `label` is, when
+    /// constants are kept out of the function.
+    fn const_label(&self, label: MachLabel) -> Option<VCodeConstant> {
+        self.const_labels.get(label.0 as usize).copied().flatten()
     }
 
     /// PLIRON: set the bound on what the rest of the function can still emit
@@ -1031,6 +1073,16 @@ impl<I: VCodeInst> MachBuffer<I> {
         }
 
         let label = self.get_label();
+        if self.pliron_consts_out {
+            // Never bound: every use becomes a `MachConstRef`.
+            self.constants[constant].upcoming_label = Some(label);
+            let i = label.0 as usize;
+            if self.const_labels.len() <= i {
+                self.const_labels.resize(i + 1, None);
+            }
+            self.const_labels[i] = Some(constant);
+            return label;
+        }
         trace!(
             "defer constant: eventually emit {size} bytes aligned \
              to {align} at label {label:?}",
@@ -1831,6 +1883,9 @@ impl<I: VCodeInst> MachBuffer<I> {
     }
 
     fn should_apply_fixup(&self, fixup: &MachLabelFixup<I>, forced_threshold: CodeOffset) -> bool {
+        if self.pliron_consts_out && self.const_label(fixup.label).is_some() {
+            return true;
+        }
         let label_offset = self.resolve_label_offset(fixup.label);
         trace!(
             "should_apply_fixup: fixup {fixup:?} label_offset {label_offset} deadline {} forced_threshold {forced_threshold} supports_veneer {}",
@@ -1861,6 +1916,25 @@ impl<I: VCodeInst> MachBuffer<I> {
         } = fixup;
         let start = offset as usize;
         let end = (offset + kind.patch_size()) as usize;
+        if self.pliron_consts_out
+            && let Some(constant) = self.const_label(label)
+        {
+            // What `patch` would write with the label at the field itself is
+            // the relocation's addend: `patch` writes `L - P + k` and the
+            // relocation `S + A - P`, so `A = k`.
+            assert_eq!(kind.patch_size(), 4, "out-of-line constant needs a 32-bit field");
+            let mut field: [u8; 4] = self.data[start..end].try_into().unwrap();
+            kind.patch(&mut field, offset, offset);
+            self.const_refs.push(MachConstRef {
+                offset,
+                addend: i64::from(i32::from_le_bytes(field)),
+                constant: 0,
+            });
+            self.const_ref_srcs.push(constant);
+            // As for a patched fixup: offsets must not move after this.
+            self.any_fixup_patched = true;
+            return;
+        }
         let label_offset = self.resolve_label_offset(label);
 
         if label_offset != UNKNOWN_LABEL_OFFSET {
@@ -2362,6 +2436,24 @@ impl<I: VCodeInst> MachBuffer<I> {
         // PLIRON: after the last island (nothing left to place or move).
         self.emit_deferred_jump_tables();
         self.finish_constants(constants);
+        // PLIRON: the pool of out-of-line constants, in order of first use.
+        if !self.const_ref_srcs.is_empty() {
+            let mut idx: SmallVec<[(VCodeConstant, u32); 8]> = SmallVec::new();
+            let srcs = mem::take(&mut self.const_ref_srcs);
+            for (r, c) in srcs.iter().enumerate() {
+                let i = match idx.iter().find(|(k, _)| k == c) {
+                    Some(&(_, i)) => i,
+                    None => {
+                        let d = constants.get(*c);
+                        let i = self.const_pool.len() as u32;
+                        self.const_pool.push((d.as_slice().to_vec(), d.alignment()));
+                        idx.push((*c, i));
+                        i
+                    }
+                };
+                self.const_refs[r].constant = i;
+            }
+        }
 
         // Resolve all labels to their offsets.
         let mut relocs = core::mem::take(&mut self.relocs);
@@ -2671,6 +2763,17 @@ impl MachBufferFinalized {
     /// Get the list of external relocations for this code.
     pub fn relocs(&self) -> &[MachReloc] {
         &self.relocs[..]
+    }
+
+    /// PLIRON (`PLIRON_X64_CONSTRO`): references to out-of-line constants.
+    pub fn const_refs(&self) -> &[MachConstRef] {
+        &self.const_refs[..]
+    }
+
+    /// PLIRON: the out-of-line constants `const_refs` name, (bytes,
+    /// alignment).
+    pub fn const_pool(&self) -> &[(Vec<u8>, u32)] {
+        &self.const_pool[..]
     }
 
     /// Get the list of trap records for this code.

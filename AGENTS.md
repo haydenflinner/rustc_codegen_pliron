@@ -964,6 +964,22 @@ time, memory, code size, stack frames) in ~20 min and writes
   syn -0.05%, flate2 -0.02%, the rest equal. Test
   `pliron-clif-opt/tests/x64_sse2shuf.rs`;
   `docs/history/2026-12-25-x64-num-bigint.md`.
+- `PLIRON_X64_CONSTRO=1` (opt-in, 2026-12-25; x86-64 ELF only, read in
+  `src/lib.rs`; vendored `MachBuffer`, cranelift-object) — a function's
+  constants (vector masks, float literals) go to one `.rodata` pool per
+  object instead of an island after the function's code: the RIP-relative
+  use is an `R_X86_64_PC32` relocation, not a label, and equal constants
+  of one object share an entry (`ObjectModule::pliron_const_relocs`). Not a
+  `SHF_MERGE` `.rodata.cst*` section (`object` 0.40 writes no entry size),
+  so constants are shared per CGU, not across them. No instruction changes
+  (a `disp32` either way). MERGEFN's key reads the pool (two bodies that
+  differ only in a constant have equal code bytes). ctime x86-64 `.text`
+  -39.2 KB over the 12 native inputs (SIZ 1.110x -> 1.094x; num-bigint
+  186,035 -> 181,794 B, its `.rodata` +1,096 B); 8-app and appbench-ext
+  checksums equal, exact instructions equal (hashbrown/petgraph run to run).
+  aarch64 keeps islands (`ldr q, literal` is one instruction). Test
+  `lower::tests::merge_key_reads_rodata_constants` (x86-64 host);
+  `docs/history/2026-12-25-x64-num-bigint.md` §10.
 - `PLIRON_INLINE_SLOTFLOW` (default on since 2026-12-25, `=0` off, `=2` the
   meet of visited edges only) — the
   inliner's specialized cost walk carried its slot memory (`specmem`
