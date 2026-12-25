@@ -929,6 +929,9 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
             p.param.push((a, i as u32));
         }
         for &b in &bs {
+            // `false`: no op of `b` is an invoke, so the per-op probe below
+            // (a cache miss into the invoke table for every op) is skipped.
+            let may_inv = st.invokes.may_be_in(ctx, b);
             for op in b.deref(ctx).iter(ctx) {
                 let tid = Operation::op_type_id(op, ctx);
                 let d = op.deref(ctx);
@@ -1024,7 +1027,8 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                 }
                 // The exception payload is produced by the callee; it may
                 // encode any arg.
-                if let Some(&(lp, _)) = st.invokes.get(op)
+                if may_inv
+                    && let Some(&(lp, _)) = st.invokes.get(op)
                     && let Some(x) = lp.deref(ctx).arguments(ctx).next()
                 {
                     p.flow.extend(d.operands(ctx).map(|v| (v, x)));

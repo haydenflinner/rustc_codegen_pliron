@@ -250,13 +250,16 @@ pub fn run(ctx: &Context, st: &mut State) {
         let ret_tid = TypeId::of::<ReturnOp>();
         for (bi, &b) in bs.iter().enumerate() {
             let bi = bi as u32;
+            // `false`: no op of `b` is an invoke (skips a probe per op).
+            let may_inv = st.invokes.may_be_in(ctx, b);
             for op in b.deref(ctx).iter(ctx) {
                 for s in op.deref(ctx).successors(ctx) {
                     if let Some(&si) = bidx.get(&s) {
                         rp[si as usize].push(bi);
                     }
                 }
-                if let Some(&(l, _)) = st.invokes.get(op)
+                if may_inv
+                    && let Some(&(l, _)) = st.invokes.get(op)
                     && let Some(&li) = bidx.get(&l)
                 {
                     rp[li as usize].push(bi);
