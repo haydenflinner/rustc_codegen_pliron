@@ -351,6 +351,12 @@ fn push_to_use_blocks(func: &mut Function, dt: &DominatorTree, la: &LoopAnalysis
 }
 
 pub fn run(func: &mut Function) -> usize {
+    run_with(func, pliron_cfg::env_is("PLIRON_EDGESINK_NOBACK", "1"))
+}
+
+/// `run`; `noback` (`PLIRON_EDGESINK_NOBACK=1`) keeps the `brif` phase off
+/// loop back edges.
+pub fn run_with(func: &mut Function, noback: bool) -> usize {
     let uses = use_counts(func);
     let mut changed = 0;
     // A load on the edge saves work only when the edge leaves a loop
@@ -373,6 +379,25 @@ pub fn run(func: &mut Function) -> usize {
             continue;
         }
         for edge in 0..2 {
+            // `PLIRON_EDGESINK_NOBACK=1`: not onto a loop's back edge. It is
+            // the edge taken on every trip but the last, so the sunk work
+            // runs as often as before, and the edge block it needs ends in
+            // a `jump` back (png's `chunks_exact` latches: `cbz` out, the
+            // pointer steps, `b` to the header).
+            if noback {
+                let la = la.get_or_insert_with(|| {
+                    let cfg = ControlFlowGraph::with_function(func);
+                    let dt = DominatorTree::with_function(func, &cfg);
+                    let mut la = LoopAnalysis::new();
+                    la.compute(func, &cfg, &dt);
+                    la
+                });
+                let InstructionData::Brif { blocks, .. } = func.dfg.insts[t] else { unreachable!() };
+                let d = blocks[edge].block(&func.dfg.value_lists);
+                if la.is_loop_header(d).is_some_and(|lp| la.is_in_loop(b, lp)) {
+                    continue;
+                }
+            }
             let Some(set) = sink_set(func, &uses, b, edge) else {
                 continue;
             };

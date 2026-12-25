@@ -869,6 +869,32 @@ time, memory, code size, stack frames) in ~20 min and writes
   `PLIRON_PLACE_PHASE=36|24|12` it is -0.045% each (Linux exact -1.9%).
   `PLIRON_INLINE_COSTTRACE=<symbol>` with `pliron::inline_cost=debug`
   lists the ops a walk counts. `docs/history/2026-12-25-image-nfold.md`.
+- `PLIRON_REJOIN_MULTI`, `PLIRON_TZCMP`, `PLIRON_EDGESINK_NOBACK`,
+  `PLIRON_TOPPAGE_LATE` (opt-in, 2026-12-25; png's encoder
+  `filter_internal`, four `chunks_exact(32)` zips). `REJOIN_MULTI`
+  (inside `nfold0`, so aarch64 by default): `split_rejoin_tests` also
+  splits a zip's `Option` join whose re-test reads the end test negated
+  (`brif (c == 0)`) and whose successor has other predecessors (every
+  `None` goes to one remainder block), when nothing past the join reads
+  its values under that successor. `TZCMP` (step `tzcmp` after `ivmerge`,
+  `pliron-clif-opt/src/tzcmp.rs`): an unsigned compare with a constant
+  whose operand has `t` known trailing zero bits (a fixpoint through
+  block parameters) is a zero test when no multiple of `2^t` lies between
+  (`len >= 32` with `len & 31 == 0`: `len != 0`). `EDGESINK_NOBACK`:
+  `edgesink` leaves a back edge's computation in its latch (the cursor
+  steps: a sunk copy is a block on the back edge). `TOPPAGE_LATE` (step
+  `toppage2`, not wasm): `fold_top_page_tests` again late, also reading
+  `(p + k) == K` (the out cursor's `p + 32 == 0` after its stores). The
+  last three read `PLIRON_X=1` (any target), `PLIRON_X_A64=1` (aarch64)
+  and `PLIRON_X=0` (off). The filter repro 363M -> 262M instructions (LLVM
+  225M), cycles 56M -> 40M (36M); image exact 0.9918x -> 0.9801x
+  (`filter_internal` 8.12M -> 5.67M, LLVM 4.69M), macOS cycles 1.044x ->
+  1.034x; held-out within 0.002%; std corpus weighted -1.2% (core bignum).
+  `split_rejoin_tests` now leaves a join whose test, body or arm jump
+  reads another split join's value for the next round (unconditional: the
+  copy kept the deleted value; regalloc2's `build_home_live` under
+  `REJOIN_MULTI`). Tests `nfold0.rs`, `tzcmp.rs`, stanza `pngzip`;
+  `docs/history/2026-12-25-png-filter-zip.md`.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
   measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is
   default on for aarch64 as `_A64` since 2026-12-25, see above). `NFOLD_EARLY`

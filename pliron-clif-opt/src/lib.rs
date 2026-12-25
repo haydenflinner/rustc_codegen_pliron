@@ -29,6 +29,7 @@ pub mod demand;
 pub mod demanded;
 pub mod ivdown;
 pub mod ivmerge;
+pub mod tzcmp;
 pub mod ivscale;
 pub mod tripfold;
 pub mod ivptr;

@@ -4623,8 +4623,21 @@ pub fn thread_join_tests_cd(func: &mut Function, cd: &mut Cd) -> usize {
 /// the jumpthread rounds this takes nothing else (they cost png's
 /// filter loops their vectorization when run ahead of `loopvec`).
 pub fn split_rejoin_tests(func: &mut Function) -> usize {
+    split_rejoin_tests_with(func, pliron_cfg::env_is("PLIRON_REJOIN_MULTI", "1"))
+}
+
+/// `split_rejoin_tests`; `multi` (`PLIRON_REJOIN_MULTI=1`): a successor of
+/// the test may have other predecessors (png's `chunks_exact` zips: every
+/// `None` goes to one remainder block), as long as nothing past the join
+/// reads a value of `J` under it (such a read would need a parameter
+/// there), and the test may read `c` negated (`brif (c == 0)`, what the
+/// niche fold leaves of `select c, p, 0 == 0`).
+pub fn split_rejoin_tests_with(func: &mut Function, multi: bool) -> usize {
     const MAX_JOIN: usize = 16;
     let mut n = 0;
+    // Joins found unsplittable: they no longer hold their blocks against
+    // another candidate's (`multi`: joins share the remainder exit).
+    let mut skip: FxHashSet<Block> = FxHashSet::default();
     for _ in 0..8 {
         let mut cfg = ControlFlowGraph::new();
         cfg.compute(func);
@@ -4632,9 +4645,12 @@ pub fn split_rejoin_tests(func: &mut Function) -> usize {
         dt.compute(func, &cfg);
         // (d_term, t, f, j, test_block, test_term)
         let mut cands: Vec<(Block, Block, Block, Block, Inst)> = Vec::new();
+        // Per candidate: `D`'s condition root and whether the test reads it
+        // negated (`brif (c == 0)`, `PLIRON_REJOIN_MULTI`).
+        let mut cneg: Vec<(Value, bool)> = Vec::new();
         let mut taken: FxHashSet<Block> = FxHashSet::default();
         'j: for j in func.layout.blocks() {
-            if !dt.is_reachable(j) {
+            if !dt.is_reachable(j) || skip.contains(&j) {
                 continue;
             }
             let preds: Vec<_> = cfg.pred_iter(j).collect();
@@ -4674,7 +4690,7 @@ pub fn split_rejoin_tests(func: &mut Function) -> usize {
             }
             let d_term = d_term.unwrap();
             let InstructionData::Brif { arg: dc, .. } = func.dfg.insts[d_term] else { continue };
-            let c = truth_root(func, dc);
+            let (c, dneg) = if multi { neg_root(func, dc) } else { (truth_root(func, dc), false) };
             // The test: `J`'s own `brif`, or a `jump` to a bare `brif` block.
             let Some(jt) = func.layout.last_inst(j) else { continue };
             let (tb, tt) = match func.dfg.insts[jt] {
@@ -4697,16 +4713,18 @@ pub fn split_rejoin_tests(func: &mut Function) -> usize {
                 _ => continue,
             };
             let InstructionData::Brif { arg: tc, blocks: tbl, .. } = func.dfg.insts[tt] else { continue };
-            if truth_root(func, tc) != c {
+            let (troot, tneg) = if multi { neg_root(func, tc) } else { (truth_root(func, tc), false) };
+            if troot != c {
                 continue;
             }
+            let neg = dneg != tneg;
             let succ = [tbl[0].block(&func.dfg.value_lists), tbl[1].block(&func.dfg.value_lists)];
             let d_blk = func.layout.inst_block(d_term).unwrap();
             let mut blocks = vec![d_blk, arms[0], arms[1], j, tb, succ[0], succ[1]];
             blocks.dedup();
             if succ[0] == succ[1]
                 || succ.iter().any(|&s| s == j || s == tb || arms.contains(&s) || s == d_blk)
-                || succ.iter().any(|&s| cfg.pred_iter(s).count() != 1)
+                || (!multi && succ.iter().any(|&s| cfg.pred_iter(s).count() != 1))
             {
                 continue;
             }
@@ -4725,6 +4743,7 @@ pub fn split_rejoin_tests(func: &mut Function) -> usize {
             }
             taken.extend(blocks.iter().copied());
             cands.push((arms[0], arms[1], j, tb, tt));
+            cneg.push((c, neg));
         }
         if cands.is_empty() {
             break;
@@ -4743,9 +4762,24 @@ pub fn split_rejoin_tests(func: &mut Function) -> usize {
                 }
             }
         }
+        // The instructions a split copies or replaces: `J`'s body and test,
+        // the test block's `brif`, the arms' jumps. A fix to one of them
+        // made after the copy would be lost (the copy keeps the old value),
+        // so a candidate that reads another's `J` there waits a round.
+        let mut copied: FxHashMap<Inst, usize> = FxHashMap::default();
+        for (ci, &(t, f, j, _, tt)) in cands.iter().enumerate() {
+            for i in func.layout.block_insts(j) {
+                copied.insert(i, ci);
+            }
+            copied.insert(tt, ci);
+            for arm in [t, f] {
+                copied.insert(func.layout.last_inst(arm).unwrap(), ci);
+            }
+        }
         // (inst, arg index, value, candidate, side)
         let mut fixes: Vec<(Inst, Value, Value, usize, usize)> = Vec::new();
         let mut bad: FxHashSet<usize> = FxHashSet::default();
+        let mut wait: FxHashSet<usize> = FxHashSet::default();
         for b in func.layout.blocks() {
             for i in func.layout.block_insts(b) {
                 for raw in func.dfg.inst_values(i).collect::<Vec<_>>() {
@@ -4755,13 +4789,20 @@ pub fn split_rejoin_tests(func: &mut Function) -> usize {
                     if b == j || (b == tb && i == tt) {
                         continue;
                     }
+                    if let Some(&cj) = copied.get(&i)
+                        && cj != ci
+                    {
+                        wait.insert(cj);
+                    }
                     let succ = {
                         let InstructionData::Brif { blocks, .. } = func.dfg.insts[tt] else { unreachable!() };
                         [blocks[0].block(&func.dfg.value_lists), blocks[1].block(&func.dfg.value_lists)]
                     };
-                    match succ.iter().position(|&s| dt.block_dominates(s, b)) {
-                        Some(side) => fixes.push((i, raw, a, ci, side)),
+                    match succ.iter().position(|&s| cfg.pred_iter(s).count() == 1 && dt.block_dominates(s, b)) {
+                        // `side` names the arm: 0 the one `c` true reaches.
+                        Some(pos) => fixes.push((i, raw, a, ci, pos ^ usize::from(cneg[ci].1))),
                         None => {
+                            tracing::debug!(target: "pliron::rejoin", "join {j}: {a} read in {b} under no single-edge successor");
                             bad.insert(ci);
                         }
                     }
@@ -4771,7 +4812,7 @@ pub fn split_rejoin_tests(func: &mut Function) -> usize {
         let mut done = 0;
         let mut maps: FxHashMap<usize, [FxHashMap<Value, Value>; 2]> = FxHashMap::default();
         for (ci, &(t, f, j, tb, tt)) in cands.iter().enumerate() {
-            if bad.contains(&ci) {
+            if bad.contains(&ci) || wait.contains(&ci) {
                 continue;
             }
             let _ = tb;
@@ -4779,7 +4820,8 @@ pub fn split_rejoin_tests(func: &mut Function) -> usize {
             let body: Vec<Inst> = func.layout.block_insts(j).filter(|&i| i != jt).collect();
             let jparams = func.dfg.block_params(j).to_vec();
             let InstructionData::Brif { blocks: tbl, .. } = func.dfg.insts[tt] else { unreachable!() };
-            let side_calls = [tbl[0], tbl[1]];
+            let (c, neg) = cneg[ci];
+            let side_calls = if neg { [tbl[1], tbl[0]] } else { [tbl[0], tbl[1]] };
             let args_ok = [t, f].iter().all(|&arm| {
                 let aterm = func.layout.last_inst(arm).unwrap();
                 let InstructionData::Jump { destination, .. } = func.dfg.insts[aterm] else { return false };
@@ -4813,11 +4855,20 @@ pub fn split_rejoin_tests(func: &mut Function) -> usize {
                         let v = func.dfg.resolve_aliases(v);
                         *vm.get(&v).unwrap_or(&v)
                     };
+                    // A select on `c` (or on the test's own value) picks
+                    // this arm's side; `sflip` when it reads `c` negated.
+                    let sel_side = |func: &Function, sc: Value| -> Option<bool> {
+                        if multi {
+                            let (r, sn) = neg_root(func, sc);
+                            return (r == c).then_some(sn);
+                        }
+                        (truth_root(func, sc) == c_of(func, tt)).then_some(false)
+                    };
                     if let InstructionData::Ternary { opcode: Opcode::Select, args: [sc, sa, sb] } = func.dfg.insts[i]
-                        && truth_root(func, sc) == c_of(func, tt)
+                        && let Some(sflip) = sel_side(func, sc)
                     {
                         let r = func.dfg.first_result(i);
-                        let pick = mv(vm, func, if side == 0 { sa } else { sb });
+                        let pick = mv(vm, func, if (side == 0) != sflip { sa } else { sb });
                         vm.insert(r, pick);
                         continue;
                     }
@@ -4852,7 +4903,14 @@ pub fn split_rejoin_tests(func: &mut Function) -> usize {
             func.dfg.map_inst_values(i, |v| if v == raw { nv } else { v });
         }
         if done == 0 {
-            break;
+            let before = skip.len();
+            if multi {
+                skip.extend(bad.iter().map(|&ci| cands[ci].2));
+            }
+            if skip.len() == before {
+                break;
+            }
+            continue;
         }
         n += done;
         remove_unreachable_blocks(func);
@@ -4945,6 +5003,13 @@ pub fn fold_const_selects(func: &mut Function) -> usize {
 /// `p == -4`. Not for wasm32 (its pointers are `i32`, the whole 4 GiB
 /// can be memory). Returns the compares folded.
 pub fn fold_top_page_tests(func: &mut Function, cfg: &ControlFlowGraph) -> usize {
+    fold_top_page_tests_with(func, cfg, false)
+}
+
+/// `fold_top_page_tests`; `through_add` also reads `(p + k) == K` as
+/// `p == K - k` (a rotated latch tests the stepped pointer, `p + 32 == 0`,
+/// after the stores through `p`; `PLIRON_TOPPAGE_LATE`).
+pub fn fold_top_page_tests_with(func: &mut Function, cfg: &ControlFlowGraph, through_add: bool) -> usize {
     const PAGE: i64 = 4096;
     let mut acc: FxHashMap<Value, Vec<(Inst, i64)>> = FxHashMap::default();
     let mut cands: Vec<(Inst, Value, i64, bool)> = Vec::new();
@@ -4976,6 +5041,15 @@ pub fn fold_top_page_tests(func: &mut Function, cfg: &ControlFlowGraph) -> usize
                     };
                     if (-PAGE..0).contains(&c) {
                         cands.push((i, func.dfg.resolve_aliases(x), c, cond == IntCC::NotEqual));
+                    } else if through_add
+                        && let x = func.dfg.resolve_aliases(x)
+                        && let ValueDef::Result(d, 0) = func.dfg.value_def(x)
+                        && let InstructionData::Binary { opcode: Opcode::Iadd, args: [a, b] } = func.dfg.insts[d]
+                        && let Some(kk) = k(b)
+                        && let Some(c2) = c.checked_sub(kk)
+                        && (-PAGE..0).contains(&c2)
+                    {
+                        cands.push((i, func.dfg.resolve_aliases(a), c2, cond == IntCC::NotEqual));
                     }
                 }
                 _ => {}
@@ -5000,6 +5074,35 @@ pub fn fold_top_page_tests(func: &mut Function, cfg: &ControlFlowGraph) -> usize
         n += 1;
     }
     n
+}
+
+/// `truth_root` through `icmp eq|ne b, 0` of a 0/1 compare result `b`:
+/// (root, negated).
+fn neg_root(func: &Function, v: Value) -> (Value, bool) {
+    let mut neg = false;
+    let mut v = truth_root(func, v);
+    for _ in 0..4 {
+        let ValueDef::Result(i, 0) = func.dfg.value_def(v) else { break };
+        let InstructionData::IntCompare { cond, args: [x, k], .. } = func.dfg.insts[i] else { break };
+        if !matches!(cond, IntCC::Equal | IntCC::NotEqual) || !is_zero_const(func, k) {
+            break;
+        }
+        let x = truth_root(func, x);
+        let is_bool = matches!(func.dfg.value_def(x), ValueDef::Result(j, 0)
+            if matches!(func.dfg.insts[j], InstructionData::IntCompare { .. }));
+        if !is_bool {
+            break;
+        }
+        neg ^= cond == IntCC::Equal;
+        v = x;
+    }
+    (v, neg)
+}
+
+fn is_zero_const(func: &Function, v: Value) -> bool {
+    let v = func.dfg.resolve_aliases(v);
+    matches!(func.dfg.value_def(v), ValueDef::Result(i, 0)
+        if matches!(func.dfg.insts[i], InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } if imm.bits() == 0))
 }
 
 fn c_of(func: &Function, tt: Inst) -> Value {

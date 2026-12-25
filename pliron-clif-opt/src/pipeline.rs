@@ -4620,7 +4620,15 @@ fn s_nfold0(p: &mut Pipe, an: &mut Analysis) -> usize {
     an.invalidate(&p.clctx.func);
     // Not a full jumpthread round: it if-converts png's filter loops before
     // `loopvec` sees them (image +75M instructions).
-    let mut n = k + jumpthread::split_rejoin_tests(&mut p.clctx.func);
+    let mut n = k;
+    // `PLIRON_REJOIN_MULTI`: the niche fold leaves the join's re-test in a
+    // block of its own (`icmp; brif` behind a `jump`), which the split
+    // only takes once the chain is fused.
+    if pliron_cfg::env_is("PLIRON_REJOIN_MULTI", "1") {
+        n += jumpthread::remove_dead_insts(&mut p.clctx.func, true);
+        n += clifpeep::fusechains(&mut p.clctx.func);
+    }
+    n += jumpthread::split_rejoin_tests(&mut p.clctx.func);
     an.invalidate(&p.clctx.func);
     n += jumpthread::remove_dead_insts(&mut p.clctx.func, true);
     n += clifpeep::fusechains(&mut p.clctx.func);
@@ -5058,7 +5066,10 @@ fn s_coldstore(p: &mut Pipe, an: &mut Analysis) -> usize {
 }
 
 fn s_edgesink(p: &mut Pipe, _an: &mut Analysis) -> usize {
-    let k = edgesink::run(&mut p.clctx.func);
+    // `PLIRON_EDGESINK_NOBACK=1` any target, `_A64` aarch64, `=0` off.
+    let noback = !pliron_cfg::env_is("PLIRON_EDGESINK_NOBACK", "0")
+        && on_or_a64(p, "PLIRON_EDGESINK_NOBACK", "PLIRON_EDGESINK_NOBACK_A64");
+    let k = edgesink::run_with(&mut p.clctx.func, noback);
     if k > 0 && p.dump {
         p.dump("edgesink");
     }
@@ -5118,6 +5129,41 @@ fn s_ivmerge(p: &mut Pipe, an: &mut Analysis) -> usize {
         p.dump("ivmerge");
     }
     k
+}
+
+/// `PLIRON_X=1` on any target, or on aarch64 `PLIRON_X_A64=1` (where the
+/// knob was measured); the step's `Gate::Env` makes `PLIRON_X=0` off.
+fn on_or_a64(p: &Pipe, x: &str, a64: &str) -> bool {
+    pliron_cfg::env_is(x, "1") || (p.target.is_aarch64() && pliron_cfg::env_is(a64, "1"))
+}
+
+fn s_tzcmp(p: &mut Pipe, an: &mut Analysis) -> usize {
+    if !on_or_a64(p, "PLIRON_TZCMP", "PLIRON_TZCMP_A64") {
+        return 0;
+    }
+    let k = crate::tzcmp::run(&mut p.clctx.func);
+    if k > 0 {
+        an.invalidate(&p.clctx.func);
+        p.dump("tzcmp");
+    }
+    k
+}
+
+fn s_toppage2(p: &mut Pipe, an: &mut Analysis) -> usize {
+    if p.target.is_wasm() || !on_or_a64(p, "PLIRON_TOPPAGE_LATE", "PLIRON_TOPPAGE_LATE_A64") {
+        return 0;
+    }
+    let cfg = ControlFlowGraph::with_function(&p.clctx.func);
+    let n = jumpthread::fold_top_page_tests_with(&mut p.clctx.func, &cfg, true);
+    if n > 0 {
+        jumpthread::fold_const_branches(&mut p.clctx.func);
+        jumpthread::remove_unreachable_blocks(&mut p.clctx.func);
+        jumpthread::merge_chains(&mut p.clctx.func, &mut jumpthread::Cd::new());
+        jumpthread::remove_dead_insts(&mut p.clctx.func, true);
+        an.invalidate(&p.clctx.func);
+        p.dump("toppage2");
+    }
+    n
 }
 
 fn s_ivscale(p: &mut Pipe, an: &mut Analysis) -> usize {
@@ -7723,6 +7769,14 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // `q`'s end test becomes `p`'s and folds. After the last GVN and
         // retest, which leave the shape. Opt-in: `PLIRON_IVMERGE=1`.
         step("ivmerge", "ivmerge", Gate::OptIn("PLIRON_IVMERGE"), s_ivmerge).needs(shape::LOOPS),
+        // `x >=u 32` on a multiple of 32 is `x != 0` (png's `chunks_exact`
+        // lengths, also the `p + D` ivmerge just made). Opt-in:
+        // `PLIRON_TZCMP=1`.
+        step("tzcmp", "tzcmp", Gate::Env("PLIRON_TZCMP"), s_tzcmp).needs(shape::CONDBR),
+        // `p + 32 == 0` after an access through `p` (png's
+        // `chunks_exact_mut` cursor at a rotated latch; see
+        // `fold_top_page_tests`). Opt-in: `PLIRON_TOPPAGE_LATE=1`.
+        step("toppage2", "toppage", Gate::Env("PLIRON_TOPPAGE_LATE"), s_toppage2).needs(shape::CONDBR),
         step("ivscale", "ivscale", Gate::OptIn("PLIRON_IVSCALE"), s_ivscale).needs(shape::LOOPS),
         // `ivmerge` can collapse a two-param Range loop (`for i in 0..4`)
         // into a single-param latch-bounded counter after the earlier `vrp`

@@ -568,6 +568,33 @@ t_pngchunk() {
   if echo "$body" | sed '/uhadd/q' | grep -q ccmp; then echo "pngchunk: avg's chunk loop keeps a runtime overlap test" >&2; return 1; fi
 }
 
+t_pngzip() {
+  # png 0.18's encoder `filter_internal` (tests/pngzip): `chunks_exact(32)`
+  # zips of two to five streams. PLIRON_REJOIN_MULTI splits each stream's
+  # `Option` join (its re-test reads the end test negated, every `None`
+  # goes to the one remainder block), PLIRON_TZCMP makes `len >= 32` on a
+  # length that stays a multiple of 32 a zero test, PLIRON_EDGESINK_NOBACK
+  # keeps the cursor steps out of a back-edge block and PLIRON_TOPPAGE_LATE
+  # folds the out cursor's `p + 32 == 0` after its stores. Output equals
+  # stock rustc's under the verifier with the knobs off and on; on aarch64
+  # no chunk test compares against 32.
+  rustc --edition 2021 -O tests/pngzip/main.rs -o $out/pngzip-stock$exe || return 1
+  local e o
+  local on="PLIRON_REJOIN_MULTI=1 PLIRON_TZCMP=1 PLIRON_EDGESINK_NOBACK=1 PLIRON_TOPPAGE_LATE=1"
+  for e in "X=0" "$on"; do
+    for o in "-O" "-Copt-level=0"; do
+      env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/pngzip/main.rs -o $out/pngzip$exe || return 1
+      diff <($out/pngzip-stock$exe) <($out/pngzip$exe) || { echo "pngzip: [$e] $o differs from stock" >&2; return 1; }
+    done
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  env $on rustc $BE --edition 2021 -O --emit=obj tests/pngzip/main.rs -o $out/pngzip.o || return 1
+  local n
+  n=$(objdump -d --no-show-raw-insn $out/pngzip.o | awk '$2 ~ /15filter_internal>:/ {f=1; next} /^[0-9a-f]+ </{f=0} f' \
+    | grep -cE "cmp[[:space:]]+x[0-9]+, #0x20$" || true)
+  [ "$n" = 0 ] || { echo "pngzip: $n chunk tests still compare against 32" >&2; return 1; }
+}
+
 t_uabd() {
   # PLIRON_A64_UABD (vendored aarch64 lowering): `max(a, b) - min(a, b)` on
   # vector lanes and loopvec's select form of it are one `uabd`/`sabd` (png's
@@ -3538,6 +3565,7 @@ want pngfilt && t_pngfilt
 want slpacc && t_slpacc
 want slpbytes && t_slpbytes
 want pngchunk && t_pngchunk
+want pngzip && t_pngzip
 want ldn && t_ldn
 want addlp && t_addlp
 want veclast && t_veclast
