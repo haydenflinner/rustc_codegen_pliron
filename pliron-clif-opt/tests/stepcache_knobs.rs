@@ -39,7 +39,9 @@ fn no_lazylock_memo_of_a_knob() {
     let mut bad = Vec::new();
     for f in files {
         // The cache's own knobs are not recorded (`pliron_cfg::record`).
-        if f.ends_with("stepcache.rs") {
+        // The compile tier (`codecache.rs`) reads outside every step's
+        // window and keys on the whole `PLIRON_*` environment itself.
+        if f.ends_with("stepcache.rs") || f.ends_with("codecache.rs") {
             continue;
         }
         let s = std::fs::read_to_string(&f).unwrap();

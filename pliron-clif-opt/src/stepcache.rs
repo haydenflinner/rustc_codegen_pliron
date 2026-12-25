@@ -17,6 +17,9 @@
 //!   fallback: a gate flip misses the pipe variants, runs the
 //!   pipeline, and still hits every step whose input hash and read-set
 //!   are unchanged.
+//! - `code/<key>` — the opt-in compile tier (`PLIRON_CODECACHE=1`,
+//!   `codecache.rs`): one function's Cranelift compile, keyed on its
+//!   final CLIF. Its hit rules are in that module.
 //!
 //! Function identity for keys is a hash of `(stencil, params-walk,
 //! derived)` — `params` is walked (`PrimaryMap` order is stable), not
@@ -34,7 +37,7 @@
 //! recorded `(ran, reads)` pair.
 //!
 //! Size is bounded by `PLIRON_STEPCACHE_MB` (default 2048, `0` =
-//! uncapped): LRU eviction by file mtime across both trees combined,
+//! uncapped): LRU eviction by file mtime across all three trees combined,
 //! hits touching their file. Eviction is a scan-and-delete with no
 //! coordination — a deleted file is just a future miss — rate-limited
 //! across processes by the `.evictscan` marker and run at most once
@@ -1030,7 +1033,7 @@ pub(crate) fn file_path(kind: &str, k: &[u8; 32]) -> Option<PathBuf> {
 // ---------------------------------------------------------------------
 // Eviction (`PLIRON_STEPCACHE_MB`, default 2048, `0` = uncapped): the
 // disk cache is LRU by file mtime — hits touch their file — and capped
-// across both trees combined. Eviction needs no coordination with
+// across all three trees combined. Eviction needs no coordination with
 // readers or writers: every IO/serde failure already degrades to a
 // miss, so a deleted file is simply a future miss, and a concurrent
 // evictor can never break correctness. The scan runs at most once per
