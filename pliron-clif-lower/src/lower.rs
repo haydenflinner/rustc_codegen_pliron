@@ -2326,6 +2326,20 @@ fn collect_vec256(ctx: &Context, ty: TypeHandle, out: &mut FxHashSet<(TypeHandle
     }
 }
 
+/// `collect_vec256`'s keys for `ty`, memoized: they depend on the type
+/// alone.
+fn vec256_keys<'m>(
+    ctx: &Context,
+    memo: &'m mut FxHashMap<TypeHandle, SmallVec<[(TypeHandle, u64); 2]>>,
+    ty: TypeHandle,
+) -> &'m [(TypeHandle, u64)] {
+    memo.entry(ty).or_insert_with(|| {
+        let mut s = FxHashSet::default();
+        collect_vec256(ctx, ty, &mut s);
+        s.into_iter().collect()
+    })
+}
+
 fn avx2_wide_intrinsic_ok(n: &str, lane: u32) -> bool {
     if n.starts_with("pliron.vcmp.") || n.starts_with("pliron.vshuffle.") {
         return true;
@@ -2461,6 +2475,9 @@ fn scan_avx2_wide(ctx: &Context, st: &State, isa: &Arc<dyn TargetIsa>) -> std::c
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let taken = address_taken(ctx, st);
+    // `collect_vec256` per type, once: every operand and result of every
+    // op asks, and a CGU uses a few hundred types.
+    let mut vmemo: FxHashMap<TypeHandle, SmallVec<[(TypeHandle, u64); 2]>> = FxHashMap::default();
     let mut ok: std::collections::HashMap<(TypeHandle, u64), bool> = Default::default();
     // Representation-equivalence edges. A bitcast (or a mixed-type vector
     // operation) is valid only when all of its vector types choose the same
@@ -2501,14 +2518,13 @@ fn scan_avx2_wide(ctx: &Context, st: &State, isa: &Arc<dyn TargetIsa>) -> std::c
             for b in r.deref(ctx).iter(ctx) {
                 for op in b.deref(ctx).iter(ctx) {
                     let o = op.deref(ctx);
-                    let tys: Vec<_> = o
-                        .operands(ctx)
-                        .chain(o.results(ctx))
-                        .map(|v| v.get_type(ctx))
-                        .collect();
                     let mut keys = FxHashSet::default();
-                    for t in tys {
-                        collect_vec256(ctx, t, &mut keys);
+                    for v in o.operands(ctx).chain(o.results(ctx)) {
+                        keys.extend(vec256_keys(ctx, &mut vmemo, v.get_type(ctx)).iter().copied());
+                    }
+                    drop(o);
+                    if keys.is_empty() {
+                        continue;
                     }
                     let ks: Vec<_> = keys.iter().copied().collect();
                     for &k in &ks {
