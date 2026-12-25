@@ -12,6 +12,7 @@ use pliron_llvm::ops::{
     AllocaOp, AtomicCmpxchgOp, AtomicLoadOp, AtomicRmwOp, AtomicStoreOp, CallIntrinsicOp, CallOp,
     FenceOp, GetElementPtrOp, InlineAsmOp, ReturnOp, StoreOp, UnreachableOp, VAArgOp,
 };
+use core::any::TypeId;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::inline::{blocks, direct_callee};
@@ -237,41 +238,57 @@ pub fn run(ctx: &Context, st: &mut State) {
         // `return`/`become` blocks over CFG+invoke edges. Pads that only
         // reach `panic_cannot_unwind` or `unreachable` stay out — writes
         // there (e.g. `pliron.eh.exn` clearing the flag) die with the path.
-        let mut can_ret = FxHashSet::default();
-        let mut wl = Vec::new();
-        let mut rp: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> = FxHashMap::default();
-        for &b in &bs {
+        // Indexed by position in `bs`: every block the walk can enter is
+        // one of them (it starts at `bs` blocks and steps to predecessors,
+        // which are `bs` blocks), so an edge into a block outside `bs` is
+        // never walked back from.
+        let bidx: FxHashMap<Ptr<BasicBlock>, u32> =
+            bs.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let mut can_ret = vec![false; bs.len()];
+        let mut wl: Vec<u32> = Vec::new();
+        let mut rp: Vec<Vec<u32>> = vec![Vec::new(); bs.len()];
+        let ret_tid = TypeId::of::<ReturnOp>();
+        for (bi, &b) in bs.iter().enumerate() {
+            let bi = bi as u32;
             for op in b.deref(ctx).iter(ctx) {
                 for s in op.deref(ctx).successors(ctx) {
-                    rp.entry(s).or_default().push(b);
-                }
-                if let Some(&(l, _)) = st.invokes.get(op) {
-                    rp.entry(l).or_default().push(b);
-                }
-                if Operation::is_op::<ReturnOp>(op, ctx)
-                    || st.calls.get(op).is_some_and(|ci| ci.tail)
-                {
-                    if can_ret.insert(b) {
-                        wl.push(b);
+                    if let Some(&si) = bidx.get(&s) {
+                        rp[si as usize].push(bi);
                     }
+                }
+                if let Some(&(l, _)) = st.invokes.get(op)
+                    && let Some(&li) = bidx.get(&l)
+                {
+                    rp[li as usize].push(bi);
+                }
+                if (Operation::op_type_id(op, ctx) == ret_tid
+                    || st.calls.get(op).is_some_and(|ci| ci.tail))
+                    && !can_ret[bi as usize]
+                {
+                    can_ret[bi as usize] = true;
+                    wl.push(bi);
                 }
             }
         }
         while let Some(b) = wl.pop() {
-            for &p in rp.get(&b).into_iter().flatten() {
-                if can_ret.insert(p) {
+            for &p in &rp[b as usize] {
+                if !can_ret[p as usize] {
+                    can_ret[p as usize] = true;
                     wl.push(p);
                 }
             }
         }
         let mut os = Vec::new();
-        for b in bs {
-            let cr = can_ret.contains(&b);
+        for (bi, b) in bs.into_iter().enumerate() {
+            let cr = can_ret[bi];
             crate::inline::ops_into(ctx, b, &mut os);
             for (k, &op) in os.iter().enumerate() {
+                // One `TypeId` read per op for the tests below (each
+                // `is_op` re-reads the op's kind tables).
+                let tid = Operation::op_type_id(op, ctx);
                 macro_rules! is {
                     ($t:ty) => {
-                        Operation::is_op::<$t>(op, ctx)
+                        tid == TypeId::of::<$t>()
                     };
                 }
                 if is!(CallOp) {
