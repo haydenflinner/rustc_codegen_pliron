@@ -673,6 +673,13 @@ fn run_fn(ctx: &mut Context, st: &mut State, fop: Ptr<Operation>) -> bool {
                 Ptr<BasicBlock>,
                 FxHashMap<(Value, i64, i64), Option<Vec<Ptr<Operation>>>>,
             > = FxHashMap::default();
+            // `relevant` by slot: a store meets only its own slot's keys
+            // (each key is written at most once per store, so the order
+            // within a slot does not matter).
+            let mut rel_by_slot: FxHashMap<Value, Vec<(i64, i64)>> = FxHashMap::default();
+            for &(s, off, sz) in &relevant {
+                rel_by_slot.entry(s).or_default().push((off, sz));
+            }
             let mut wl: Vec<Ptr<BasicBlock>> = reach.clone();
             let mut inq: FxHashSet<Ptr<BasicBlock>> = wl.iter().copied().collect();
             while let Some(b) = wl.pop() {
@@ -711,12 +718,13 @@ fn run_fn(ctx: &mut Context, st: &mut State, fop: Ptr<Operation>) -> bool {
                     let Some(sl) = slot_base(ctx, op.deref(ctx).get_operand(ctx, 1)) else {
                         continue;
                     };
+                    let Some(keys) = rel_by_slot.get(&sl) else {
+                        continue;
+                    };
+                    let s = sl;
                     match store_range(ctx, st, op) {
                         Some((_, soff, ssz)) => {
-                            for &(s, off, sz) in &relevant {
-                                if s != sl {
-                                    continue;
-                                }
+                            for &(off, sz) in keys {
                                 if soff == off && ssz == sz {
                                     m.insert((s, off, sz), Some(vec![op]));
                                 } else if soff < off + sz && off < soff + ssz {
@@ -725,10 +733,8 @@ fn run_fn(ctx: &mut Context, st: &mut State, fop: Ptr<Operation>) -> bool {
                             }
                         }
                         None => {
-                            for &(s, off, sz) in &relevant {
-                                if s == sl {
-                                    m.insert((s, off, sz), None);
-                                }
+                            for &(off, sz) in keys {
+                                m.insert((s, off, sz), None);
                             }
                         }
                     }
@@ -797,10 +803,23 @@ fn run_fn(ctx: &mut Context, st: &mut State, fop: Ptr<Operation>) -> bool {
             memo: FxHashMap::default(),
             fuel: MAX_PROOF,
         };
+        // Only a prescan candidate can fold (the fold below needs an
+        // `unreachable`-terminated successor and a predicate the prescan
+        // admits), and each proof is independent (`facts` and `atom` are
+        // pure, `fuel` is reset per branch): the other branches are proved
+        // only for the debug trace. `cand_terms` is in block order.
+        let trace_all = pliron_cfg::tracing_on()
+            && tracing::enabled!(target: "pliron::guardelim", tracing::Level::DEBUG);
+        let mut next_cand = 0usize;
         for &b in &bs {
             let Some(&term) = info.bops[&b].last() else {
                 continue;
             };
+            if cand_terms.get(next_cand) == Some(&term) {
+                next_cand += 1;
+            } else if !trace_all {
+                continue;
+            }
             if !Operation::is_op::<CondBrOp>(term, ctx) {
                 continue;
             }
