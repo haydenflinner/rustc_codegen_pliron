@@ -1435,7 +1435,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   -0.8%, regex -0.18%, the rest equal
   (`docs/history/2026-11-17-demanded-bits.md`). `clif-check codegen`
   also reports `ext` (standalone narrow extensions).
-- `PLIRON_SHRINKWRAP=1` (opt-in, aarch64; vendored Cranelift) — callee
+- `PLIRON_SHRINKWRAP` (aarch64, vendored Cranelift; default on since
+  2026-11-17, `=0` off) — callee
   saves and frame allocation move to the nearest closed dominator of the
   blocks that need them (`VCode::pliron_shrink_wrap`), after a CLIF
   live-range split at that block (`Context::shrink_split`) that runs only
@@ -1444,7 +1445,19 @@ time, memory, code size, stack frames) in ~20 min and writes
   (`PLIRON_SHRINKWRAP_LEAF=1` / `_COLD=1` drop the first two rules).
   `PLIRON_SHRINKWRAP_FNS=lo..hi` limits it to functions whose content
   hash is in range (bisecting; `PLIRON_SHRINKWRAP_DEBUG` prints hashes).
-  Stanza `shrinkwrap`; PARITY item 10.
+  Stanza `shrinkwrap`; PARITY item 10. The frame record stayed at the
+  entry: `PLIRON_SHRINKWRAP_FRAME` (default `2` since 2026-12-25, `=0`
+  off, `=1` only where callee saves move) moves it to the save block too, and a return before it is a bare `ret` (not with pointer
+  authentication, stack arguments, or fp/lr allocated before the save
+  block). tokio's `<RestoreOnPending as Drop>::drop` returns at once on
+  440k of 560k calls through `stp x29, x30; mov x29, sp; .. ldp; ret`
+  (LLVM `ldrb; cbz; ret`): tokio exact 1.1860x -> 1.1741x (-3.28M), the
+  other seven popular crates equal, held-out within 13k (pulldown
+  -12.8k). `=2` also takes functions whose frame is the record alone
+  (calls, no callee saves): zstd 1.1304x -> 1.1245x, held-out html -84k,
+  protobuf -56k, pulldown -40k, blind-sig -21k, none worse. Tests
+  `aarch64_swframe.rs`, `aarch64_swframe2.rs`, stanza `shrinkwrap`
+  (`unwind.rs`); `docs/history/2026-12-25-tokio-undefmemset.md` §10-11.
 - `PLIRON_UNDEFPHI=1` (opt-in, not ready; PARITY item 10) — a block
   parameter whose inputs are one dominating value or the lowering's
   undefined zeros becomes that value (`pliron_clif_opt::undefphi`, run
@@ -3167,6 +3180,13 @@ time, memory, code size, stack frames) in ~20 min and writes
   reads them. Exact counts: html -0.046%, but compression +1.62% and
   pulldown +0.55% (loads +294k / +262k in their hottest functions: not
   yet understood). Tests `pliron-clif-opt/tests/guardsink.rs`.
+  `PLIRON_LOADSINK=1` (opt-in, 2026-12-25, measured mixed; step
+  `loadsink` after it) is the same walk for `notrap` loads alone, outside
+  loops, a load with an `ldp` partner staying (tokio's
+  `RestoreOnPending::drop` loaded its payload byte on entry for the slow
+  arm's store): tokio -0.79M, but zstd +0.57M (`encode_sequences` saves
+  one more callee-saved pair). Test `pliron-clif-opt/tests/loadsink.rs`;
+  history `2026-12-25-tokio-undefmemset.md` §13.
 - `PLIRON_TAILARGCOPY` (default on since 2026-11-22, `=0` off; vendored
   Cranelift) — `arg_detach` for `return_call` too: a tail call's
   multi-use arguments are copied into fresh vregs so the long-lived value
