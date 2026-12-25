@@ -946,7 +946,7 @@
       (if-let true (a64_uabd_on))
       (vec_rrr (VecALUOp.Uabd) a b (vector_size ty)))
 
-;; PLIRON (`PLIRON_A64_UABDL`, opt-in): `|uwiden x - uwiden y|` is the
+;; PLIRON (`PLIRON_A64_UABDL`, default on since 2026-12-25, `=0` off): `|uwiden x - uwiden y|` is the
 ;; absolute difference of the narrow lanes, one `uabdl`/`uabdl2` (png's Paeth
 ;; unfilter as `slprec` emits it: `|a - c|` of two widened byte vectors; was
 ;; `ushll; ushll; sub; abs`). Exact: the difference of two zero-extended

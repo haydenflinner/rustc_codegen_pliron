@@ -31,7 +31,7 @@ pub struct PassConfig {
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
 /// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`,
-/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD` and `PLIRON_A64_PMULL_LANE` (aarch64), and the vendored
+/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD`, `PLIRON_A64_PMULL_LANE` and `PLIRON_A64_UABDL` (aarch64), and the vendored
 /// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`,
 /// `PLIRON_WTREE_EFFECT`, `PLIRON_WDCE`, `PLIRON_WIVREBASE`
 /// (and `PLIRON_WBRIF`, whose unset value is the `lean` mode), and
@@ -212,6 +212,15 @@ pub const DEFAULT_ON: &[&str] = &[
     "PLIRON_BITCAST_CHAIN",
     "PLIRON_UNROLL_SYMSEL_A64",
     "PLIRON_UNROLL_GUARD_A64",
+    // 2026-12-25 (`docs/history/2026-12-25-paeth-chain.md`): in a loop that
+    // carries a vector, add/sub trees take the carried value last; with the
+    // vendored `PLIRON_A64_UABDL` png's Paeth unfilter's carried chain is 6
+    // vector ops, was 8 (LLVM 7): image macOS cycles 1.0330x -> 0.9764x,
+    // exact 0.9735x -> 0.9716x; held-out, popular crates and the std/clcg
+    // corpora unchanged. Read on aarch64, where `uabdl` absorbs the inner
+    // op it keeps (alone it adds one); `PLIRON_RECASSOC=1` on any target,
+    // `=0` off.
+    "PLIRON_RECASSOC_A64",
     // 2026-12-23 (`docs/history/2026-12-23-paeth-ehcatch.md`): `slprec`
     // packs png's serial Paeth unfilter across channels, as LLVM's SLP does
     // (image exact 1.6232x -> 1.5218x; nothing else fires). Read only on

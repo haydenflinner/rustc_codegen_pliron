@@ -6992,8 +6992,8 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // (png's Paeth unfilter), while the body is one block and the rows
         // are still separate induction pointers.
         step("slprec", "slprec", Gate::Env("PLIRON_SLP_REC"), s_slprec),
-        // `PLIRON_RECASSOC` (opt-in; `=1` any target, `PLIRON_RECASSOC_A64=1`
-        // aarch64 builds, `=0` off): add/sub trees in a small loop that
+        // `PLIRON_RECASSOC` (default on for aarch64 since 2026-12-25 as
+        // `PLIRON_RECASSOC_A64`; `=1` any target, `=0` off): add/sub trees in a small loop that
         // carries a vector take the carried value last (`recassoc.rs`).
         step("recassoc", "recassoc", Gate::Env("PLIRON_RECASSOC"), s_recassoc),
         cstep("edgefwd", "edgefwd", Gate::Env("PLIRON_EDGEFWD"), s_edgefwd)

@@ -71,7 +71,17 @@ no cycle change), and `uabdl` alone leaves the `pc` path at 8 ops.
   45,600,342): main moved, not the knobs.
 - **Corpora:** std and clcg `clif-check codegen`, no function changes.
   std `report --check` under `PLIRON_VERIFY=full` is clean.
-- **Popular crates:** see the flip commit.
+- **Popular crates** (exact): zstd, arrow, rayon, sha2, csv, httparse,
+  blake3 and tokio are all unchanged, to the 0.01M.
+
+## Flip
+
+`PLIRON_RECASSOC_A64` is in `DEFAULT_ON`, and the vendored `PLIRON_A64_UABDL`
+reads `!= "0"`. `RECASSOC` is read only on aarch64, where `uabdl` absorbs the
+inner op it keeps. On other targets it would add an op for no gain, so
+`PLIRON_RECASSOC=1` turns it on there explicitly. Stanza `slprec` checks
+that the default object has `uabdl` and `uaddw` in every width's loop, and
+that the off switches remove both.
 
 ## Tests
 

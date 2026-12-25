@@ -936,8 +936,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   0.9712x (`read_compressed` -0.53M more) but compression +0.15%, json
   +0.03%. Tests `loadpre_ext.rs`, `loadpre_ext_edge.rs`;
   `docs/history/2026-12-25-fdeflate-nbits.md`.
-- `PLIRON_RECASSOC=1`, `PLIRON_A64_UABDL=1` (opt-in, 2026-12-25; png's
-  Paeth unfilter; a pair: `RECASSOC_A64=1` is the aarch64-build form) —
+- `PLIRON_RECASSOC_A64`, `PLIRON_A64_UABDL` (default on for an aarch64
+  build since 2026-12-25; `PLIRON_RECASSOC=0` / `PLIRON_A64_UABDL=0` off,
+  `PLIRON_RECASSOC=1` on any target; png's Paeth unfilter; a pair) —
   step `recassoc` after `slprec` (`pliron-clif-opt/src/recassoc.rs`): in a
   loop of one block, or a header and a latch only it enters, that carries a
   vector around its back edge, add/sub trees mixing the carried value with
@@ -949,8 +950,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   add`). Alone, `RECASSOC` keeps `a - c` for its `iabs` and adds an op.
   Repro: 78.9M -> 61.4M cycles (LLVM 68.4M). image: exact 0.9735x ->
   0.9716x; macOS cycles 1.0330x -> 0.9764x, wall 1.0352x -> 0.9922x.
-  Held-out exact unchanged; no std or clcg corpus function changes.
-  Tests: `recassoc.rs`, stanza `slprec`;
+  Held-out exact and the other popular crates unchanged; no std or clcg
+  corpus function changes. Tests: `recassoc.rs`, stanza `slprec`;
   `docs/history/2026-12-25-paeth-chain.md`.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
   measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is

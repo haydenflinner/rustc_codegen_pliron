@@ -792,7 +792,7 @@ column; instructions take the minimum over rounds.
 | rayon (1 worker) | 1.102x | 1.043x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
 | ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x |
-| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†) |
+| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡) |
 | arrow (polars slot) | 1.355x | 1.010x | 1.311x |
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
@@ -857,6 +857,16 @@ image exact 0.9760x -> **0.9735x** (`write_data` -0.75M), macOS 15 rounds
 instructions 0.9787x, cycles 1.0226x -> 1.0201x (measured against a
 1.0226x default in the same run); held-out blake3 -0.068%, the rest
 within 0.03%.
+
+‡ 2026-12-25 (`docs/history/2026-12-25-paeth-chain.md`):
+`PLIRON_RECASSOC_A64` and the vendored `PLIRON_A64_UABDL` (default on):
+png's Paeth unfilter reads the pixel it just wrote, and its carried chain
+was 8 dependent vector ops (LLVM 7); the carried value now enters `pc`'s
+add last (`uaddw`) and `|a - c|` is one `uabdl`, so 6. image exact 0.9735x
+-> **0.9716x**, macOS 15 rounds instructions 0.9785x, cycles 1.0330x ->
+**0.9764x**, wall 1.0352x -> 0.9922x (against the default in the same
+run): the first image row under LLVM in cycles. Held-out exact, the
+other popular crates and the std/clcg corpora unchanged.
 
 The table at `81ff714a` (2026-12-23, the interleave flip):
 
