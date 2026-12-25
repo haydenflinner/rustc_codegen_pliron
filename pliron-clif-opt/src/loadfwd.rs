@@ -1895,29 +1895,32 @@ pub fn isolated_escapes_x(
     // memory is reachable through the stashed pointer.
     // Dense (`VMap`): every operand of every instruction probes it.
     let mut rmemo: VMap<(Root, i64)> = VMap::default();
+    // The third field is true when the root is known not to be a
+    // candidate without asking `cand` (the fast path below).
     let mut rt = |func: &Function, v: Value| {
-        if let Some(&x) = rmemo.get(&v) {
-            return x;
+        if let Some(&(r, o)) = rmemo.get(&v) {
+            return (r, o, false);
         }
         // A value `root_min` cannot peel (not a stop, no param source,
         // not `stack_addr`/`black_box`/`iadd`) is its own root under both
         // of `norm_root`'s walks: `(V(v), 0)`, as `norm_root` returns,
         // without the walks or a memo slot. Most operands are such values
-        // (arithmetic, loads, call results), and none is a candidate.
+        // (arithmetic, loads, call results), and none is a candidate:
+        // `cand`'s `V` members are `noalias` members, and `r` is not one.
         if !noalias.contains(&v) {
             let r = func.dfg.resolve_aliases(v);
-            if !noalias.contains(&r)
+            if (r == v || !noalias.contains(&r))
                 && ps.get(&r).is_none()
                 && func.dfg.value_def(r).inst().is_none_or(|i| {
                     !matches!(func.dfg.insts[i].opcode(), Opcode::StackAddr | Opcode::BlackBox | Opcode::Iadd)
                 })
             {
-                return (Root::V(r), 0);
+                return (Root::V(r), 0, true);
             }
         }
         let x = norm_root(func, ps, noalias, v);
         rmemo.insert(v, x);
-        x
+        (x.0, x.1, false)
     };
     // Blocks no path from the entry reaches can't escape anything: a pass
     // that folds a branch (looprot, licm2) leaves the dead arm in the layout
@@ -1967,15 +1970,15 @@ pub fn isolated_escapes_x(
             let is_mem_nob = matches!(data, InstructionData::Load { .. } | InstructionData::Store { .. });
             let check_val = |k: usize,
                              v: Value,
-                             rt: &mut dyn FnMut(&Function, Value) -> (Root, i64),
+                             rt: &mut dyn FnMut(&Function, Value) -> (Root, i64, bool),
                              escapes: &mut FxHashMap<Root, Vec<Block>>,
                              ncc_bad: &mut FxHashSet<Root>| {
                 let ty = func.dfg.value_type(v);
                 if !ty.is_int() || ty.bits() < 32 {
                     return;
                 }
-                let (r, _) = rt(func, v);
-                if !cand.contains(&r) {
+                let (r, _, noncand) = rt(func, v);
+                if noncand || !cand.contains(&r) {
                     return;
                 }
                 // `norm_root` of the fed param's source, through the memo.
