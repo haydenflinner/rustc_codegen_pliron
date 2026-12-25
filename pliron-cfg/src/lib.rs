@@ -1929,6 +1929,15 @@ pub const DEFAULT_ON: &[&str] = &[
     // equal, 1,079G -> 762G (docs/history/2026-12-25-cgu-tier-g.md §4).
     // `=0` off.
     "PLIRON_PIPECACHE_SLRANK",
+    // The pipe key reads a `-Cdebuginfo=2` function's value labels and
+    // variable slot keys by rank (CGU-numbered piece ids and decl groups);
+    // without it such functions skip the pipe tier. Cache configuration,
+    // objects identical. Flipped on: `clif-check slrank` with synthetic
+    // labels and keys (std 4,129, clcg 12,337 functions), stanza `cgucache`
+    // leg `labrank`, rg `-Cdebuginfo=2` editsweep (14 edits, CGU tier on,
+    // `--check --revert`) every object equal, edit median 82.67G -> 61.66G,
+    // cold +5.1% (docs/history/2026-12-25-cgu-tier-g.md §10). `=0` off.
+    "PLIRON_PIPECACHE_LABRANK",
     // Lifetime-undef on SROA-promoted locals (2026-10-27-spills.md;
     // side-table form in 922d8f7 keeps RSS flat).
     "PLIRON_LTUNDEF",
