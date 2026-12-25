@@ -1832,6 +1832,33 @@ impl State {
     }
 }
 
+impl State {
+    /// Attribution (`PLIRON_CGUCACHE_PARTS=1`): per queried key of
+    /// [`State::adopt_digest_since`], a hash of its part of the digest and
+    /// the ordinals whose published facts name it.
+    pub fn adopt_digest_parts(queries: &[(String, String)], lo: u32, ord: u32) -> Vec<(u64, Vec<u32>)> {
+        let global = GLOBAL_FACTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = CguFacts::default();
+        for (_, cf) in global.by_ord.range(lo..ord.max(lo)) {
+            g.merge(cf);
+        }
+        queries
+            .iter()
+            .map(|q| {
+                let d = g.digest(std::slice::from_ref(q));
+                let h = d.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+                let from = global
+                    .by_ord
+                    .range(lo..ord.max(lo))
+                    .filter(|(_, cf)| cf.copies.contains_key(q))
+                    .map(|(&o, _)| o)
+                    .collect();
+                (h, from)
+            })
+            .collect()
+    }
+}
+
 impl CguFacts {
     /// [`State::adopt_digest`] over already merged facts: per queried key,
     /// each value `facts_adopt_from` (not `all`) reads.

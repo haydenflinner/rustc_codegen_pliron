@@ -241,6 +241,36 @@ pub(crate) fn key_a(
     Ok(h.finish32())
 }
 
+/// `PLIRON_CGUCACHE_PARTS=1`: key B's inputs for attribution: the CGU's
+/// ordinal, keys A and B, and per adopt query a hash of the merged facts it
+/// reads and the ordinals that published it (`harness/cgucache_attr.py`
+/// diffs two builds' traces).
+pub(crate) fn attr_b(name: &str, ord: u32, a: &[u8; 32], b: &[u8; 32], queries: &[(String, String)], lo: u32) {
+    if !pliron_cfg::env_is("PLIRON_CGUCACHE_PARTS", "1") {
+        return;
+    }
+    let hx = |d: &[u8; 32]| format!("{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3]);
+    tracing::info!(target: "pliron::cgucache", "cgucache-attrB {name} ord={ord} a={} b={} queries={}", hx(a), hx(b), queries.len());
+    for ((sym, ty), (h, from)) in queries.iter().zip(State::adopt_digest_parts(queries, lo, ord)) {
+        let from: Vec<String> = from.iter().map(|o| o.to_string()).collect();
+        tracing::info!(target: "pliron::cgucache", "cgucache-attrQ {name} {sym} {h:016x} from={} ty={ty}", from.join(","));
+    }
+}
+
+/// `PLIRON_CGUCACHE_PARTS=1`: a hash of a CGU's output (object and IR
+/// text), stored or fresh.
+pub(crate) fn attr_out(name: &str, f: &Finished) {
+    if !pliron_cfg::env_is("PLIRON_CGUCACHE_PARTS", "1") {
+        return;
+    }
+    let mut h = Sha::new();
+    f.obj.hash(&mut h);
+    f.ir.hash(&mut h);
+    f.asm.hash(&mut h);
+    let d = h.finish32();
+    tracing::info!(target: "pliron::cgucache", "cgucache-attrOut {name} out={:02x}{:02x}{:02x}{:02x}{:02x}{:02x} objlen={}", d[0], d[1], d[2], d[3], d[4], d[5], f.obj.len());
+}
+
 /// Key B: key A and the merged facts stage B's adopt reads.
 pub(crate) fn key_b(a: &[u8; 32], digest: &[u8]) -> [u8; 32] {
     let mut h = Sha::new();

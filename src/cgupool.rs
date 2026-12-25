@@ -1616,11 +1616,13 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
             if let Some(c) = job.cc.take() {
                 let digest = State::adopt_digest(&c.queries, job.ord);
                 let kb = crate::cgucache::key_b(&c.a, &digest);
+                crate::cgucache::attr_b(&job.name, job.ord, &c.a, &kb, &c.queries, 0);
                 let stored = crate::cgucache::get_b(&kb);
                 if let Some(f) = stored {
                     if !crate::cgucache::check() {
                         crate::cgucache::HITS_B.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         crate::cgucache::note("cgucache-hitB", &job.name);
+                        crate::cgucache::attr_out(&job.name, &f);
                         return RunOut::Done { key: job.key, out: f };
                     }
                     cc_b = Some(CcB { kb, digest: Some(digest), stored: Some(f) });
@@ -1947,6 +1949,7 @@ struct CcB {
 /// such an output is never stored, and check mode panics.
 fn cc_finish(name: &str, cc_b: Option<CcB>, adopted: Option<&[u8]>, out: &Finished) {
     let Some(b) = cc_b else { return };
+    crate::cgucache::attr_out(name, out);
     if let Some(d) = &b.digest
         && adopted != Some(d.as_slice())
     {

@@ -1505,7 +1505,12 @@ time, memory, code size, stack frames) in ~20 min and writes
   and adopt from it: at 0 they shared the allocator shim's ordinal and
   followed thread timing (`PLIRON_TEST_SHIM_LATE=1` holds the shim back;
   leg `shimlate`); `PLIRON_CGUCACHE_PARTS=1`
-  traces each CGU's key parts (which part moved after an edit). Probes, for
+  traces each CGU's key parts, its key B with every queried key's merged
+  facts and publishing ordinals, and its output hash;
+  `harness/cgucache_attr.py BASE.log EDIT.log` (editsweep keeps both logs)
+  says why each CGU of an edited build missed: partition churn (`A: ir`), a
+  rename, an ordinal move, or which facts moved key B and whether the
+  output came out the same (history 2026-12-25-linux-edit-cascade). Probes, for
   the stanza only: `PLIRON_UNSAFE_CGUCACHE_NOIR=1` (key A without the IR),
   `PLIRON_UNSAFE_CGUCACHE_NODIGEST=1` (key B without the digest),
   `PLIRON_UNSAFE_CGUCACHE_NODBG=1` (no debug info in the keys). `-g` builds
