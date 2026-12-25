@@ -797,7 +797,7 @@ column; instructions take the minimum over rounds.
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
 | httparse | 1.173x | 0.943x | 1.187x |
-| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, **1.185x**♭) |
+| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, **1.186x**♭) |
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
 (1.082x), exact **1.142x** (1.177x). Only image's code moved (exact
@@ -916,6 +916,9 @@ programs within 5k. Then `PLIRON_PARTINLINE_SLOT` (default on): partinline
 guards a slice's drop glue whose loop counter sits in its own alloca, so
 tokio's empty `[Waker]` drops (225,602 calls) skip the call: **1.1847x**;
 the other popular crates equal to the instruction, held-out regex -17.9k.
+`PLIRON_INLINE_SLOTFLOW` (another lane, default on) then cost tokio +1.14M
+(1.1889x), and `PLIRON_A64_TLSOUT` (default on: the TLSDESC result in a
+free register, no `mov` out of x0) took 0.79M back: **1.1860x**.
 tokio was 1.242x at the 2026-12-22 attribution. Left: `ResetGuard`'s
 glue (`PLIRON_INLINE_CAPSAVE=1` gets tokio -3.84M for csv +0.40%), the
 task-id and coop budget TLS rows.

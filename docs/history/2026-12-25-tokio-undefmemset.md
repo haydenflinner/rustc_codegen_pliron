@@ -168,3 +168,8 @@ Results:
 
 Test `aarch64_tlsout.rs`: the result register is not x0, no `mov` follows,
 and both accesses use the result register. It fails without the knob.
+
+## 9. Flip
+
+`PLIRON_A64_TLSOUT` default on (`!= "0"`; listed in the `DEFAULT_ON` doc
+comment), `=0` off. The numbers are §8's.

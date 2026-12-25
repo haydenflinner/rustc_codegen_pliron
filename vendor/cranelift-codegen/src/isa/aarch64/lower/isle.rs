@@ -2343,11 +2343,11 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         *ON.get_or_init(|| std::env::var("PLIRON_A64_NEGSHL").as_deref() != Ok("0"))
     }
 
-    /// PLIRON (`PLIRON_A64_TLSOUT=1`, opt-in): the ELF TLSDESC sequence adds the
-    /// thread pointer into a free register (`ElfTlsGetAddrOut`), not x0.
+    /// PLIRON (`PLIRON_A64_TLSOUT`, default on, `=0` off): the ELF TLSDESC sequence adds
+    /// the thread pointer into a free register (`ElfTlsGetAddrOut`), not x0.
     fn pliron_a64_tlsout(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_A64_TLSOUT").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_TLSOUT").as_deref() != Ok("0"))
     }
 
     /// PLIRON (`PLIRON_PAIRWISE_ISLE`, default on, `=0` off): `umax`/`iadd` of a vector's even

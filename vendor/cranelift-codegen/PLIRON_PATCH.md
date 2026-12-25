@@ -5786,7 +5786,7 @@ cheaper `isub` changed if-conversion: rayon's `partition_in_blocks` made
 its block-end pointer steps branchless (+0.09%). Test
 `pliron-clif-opt/tests/aarch64_negshl.rs`.
 
-## The TLSDESC result in a free register (2026-12-25, `PLIRON_A64_TLSOUT=1`, opt-in)
+## The TLSDESC result in a free register (2026-12-25, `PLIRON_A64_TLSOUT`, default on since then, `=0` off)
 
 `isa/aarch64/inst.isle` (`MInst.ElfTlsGetAddrOut`, a rule ahead of
 `elf_tls_get_addr`), `inst/mod.rs` (operands: x0 a fixed def as before,
