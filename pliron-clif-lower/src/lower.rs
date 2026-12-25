@@ -12766,30 +12766,121 @@ fn cycle_blocks(ctx: &Context, pblocks: &[Ptr<BasicBlock>]) -> rustc_hash::FxHas
             None => Vec::new(),
         })
         .collect();
-    // Only blocks with a retreating edge somewhere below can cycle; the
-    // plain per-block search is fine at these sizes.
-    let mut seen = vec![usize::MAX; n];
-    let mut stack = Vec::new();
+    let cyc = cycle_flags(&succ);
     for i in 0..n {
-        stack.clear();
-        stack.extend(succ[i].iter().copied());
-        let mut hit = false;
-        while let Some(x) = stack.pop() {
-            if x == i {
-                hit = true;
-                break;
-            }
-            if seen[x] == i {
-                continue;
-            }
-            seen[x] = i;
-            stack.extend(succ[x].iter().copied());
-        }
-        if hit {
+        if cyc[i] {
             out.insert(pblocks[i]);
         }
     }
     out
+}
+
+/// `cyc[i]`: block `i` reaches itself over one or more `succ` edges.
+/// A block does exactly when its strongly connected component has
+/// another block or it has an edge to itself: one iterative Tarjan pass
+/// instead of a search from every block, which was quadratic (half of
+/// `FnLower::lower`'s own time on polars_core).
+fn cycle_flags(succ: &[Vec<usize>]) -> Vec<bool> {
+    let n = succ.len();
+    const UNSEEN: u32 = u32::MAX;
+    let mut index = vec![UNSEEN; n];
+    let mut low = vec![0u32; n];
+    let mut on = vec![false; n];
+    let mut cyc = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    // (block, next successor to visit)
+    let mut call: Vec<(usize, usize)> = Vec::new();
+    let mut next = 0u32;
+    for r in 0..n {
+        if index[r] != UNSEEN {
+            continue;
+        }
+        index[r] = next;
+        low[r] = next;
+        next += 1;
+        stack.push(r);
+        on[r] = true;
+        call.push((r, 0));
+        while let Some(&(v, k)) = call.last() {
+            if let Some(&w) = succ[v].get(k) {
+                call.last_mut().unwrap().1 = k + 1;
+                if index[w] == UNSEEN {
+                    index[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    stack.push(w);
+                    on[w] = true;
+                    call.push((w, 0));
+                } else if on[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+                continue;
+            }
+            call.pop();
+            if let Some(&(u, _)) = call.last() {
+                low[u] = low[u].min(low[v]);
+            }
+            if low[v] == index[v] {
+                let start = stack.iter().rposition(|&x| x == v).unwrap();
+                let many = stack.len() - start > 1;
+                for &x in &stack[start..] {
+                    on[x] = false;
+                    cyc[x] = many || succ[x].contains(&x);
+                }
+                stack.truncate(start);
+            }
+        }
+    }
+    cyc
+}
+
+#[cfg(test)]
+mod cycle_flags_tests {
+    use super::cycle_flags;
+
+    /// The search `cycle_blocks` did before: from each block's
+    /// successors, look for the block itself.
+    fn reference(succ: &[Vec<usize>]) -> Vec<bool> {
+        let n = succ.len();
+        let mut seen = vec![usize::MAX; n];
+        let mut out = vec![false; n];
+        let mut stack = Vec::new();
+        for i in 0..n {
+            stack.clear();
+            stack.extend(succ[i].iter().copied());
+            while let Some(x) = stack.pop() {
+                if x == i {
+                    out[i] = true;
+                    break;
+                }
+                if seen[x] == i {
+                    continue;
+                }
+                seen[x] = i;
+                stack.extend(succ[x].iter().copied());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn matches_the_per_block_search_on_random_graphs() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        for _ in 0..4000 {
+            let n = 1 + rnd(40) as usize;
+            let dens = 1 + rnd(4);
+            let succ: Vec<Vec<usize>> = (0..n)
+                .map(|_| (0..rnd(dens + 1)).map(|_| rnd(n as u64) as usize).collect())
+                .collect();
+            assert_eq!(cycle_flags(&succ), reference(&succ), "{succ:?}");
+        }
+    }
 }
 
 /// `lt_loop_blocks`' default: distinct restarted variables that make a
