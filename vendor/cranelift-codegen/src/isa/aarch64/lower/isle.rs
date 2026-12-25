@@ -2847,11 +2847,11 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         smallvec::smallvec![]
     }
 
-    /// PLIRON (`PLIRON_A64_PMULL_LANE=1`, opt-in): `pmull`/`pmull2` read
-    /// the lane an `extractlane` operand took.
+    /// PLIRON (`PLIRON_A64_PMULL_LANE`, default on since 2026-12-25, `=0`
+    /// off): `pmull`/`pmull2` read the lane an `extractlane` operand took.
     fn a64_pmull_lane_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_A64_PMULL_LANE").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_PMULL_LANE").as_deref() != Ok("0"))
     }
 
     /// PLIRON: both values are 128-bit vectors of 64-bit lanes.

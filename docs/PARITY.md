@@ -792,7 +792,7 @@ column; instructions take the minimum over rounds.
 | rayon (1 worker) | 1.102x | 1.043x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
 | ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x |
-| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*) | 1.182x (1.071x\*, 1.034x\*\*\*) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*) |
+| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*) |
 | arrow (polars slot) | 1.355x | 1.010x | 1.311x |
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
@@ -838,6 +838,17 @@ joins and make the chunk test a zero test: image exact 0.9918x ->
 rounds instructions 0.986x, cycles 1.044x -> 1.034x; held-out within
 0.002%. Left in `filter_internal`: the scalar remainders (LLVM's are
 8 wide) and the `0..bpp` loop.
+
+\*\*\*\* 2026-12-25, crc32fast's `calculate_pmull`
+(`docs/history/2026-12-25-crc32-pmull.md`): `PLIRON_BITCAST_CHAIN`,
+`PLIRON_A64_PMULL_LANE`, `PLIRON_UNROLL_SYMSEL_A64`,
+`PLIRON_UNROLL_GUARD_A64`, `PLIRON_UNROLL_LOOPS_A64=32` (default on): the
+fold step is `pmull; pmull2; eor; eor` with no lane traffic through general
+registers, and the 16-stream loop unrolls. `calculate_pmull` 1,286k ->
+299k exact (LLVM 298k); image exact 0.9801x -> **0.9760x**, macOS 15
+rounds instructions 0.9873x -> 0.9818x, cycles 1.0327x -> 1.0268x;
+held-out within 0.004%, the other popular crates unchanged; std static
++0.4% (core's integer `Display` digit loops unroll, weighted -0.04%).
 
 The table at `81ff714a` (2026-12-23, the interleave flip):
 

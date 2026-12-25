@@ -8380,9 +8380,9 @@ pub fn bitcast_pairs(func: &mut Function) -> usize {
     bitcast_pairs_with(func, pliron_cfg::env_is("PLIRON_BITCAST_CHAIN", "1"))
 }
 
-/// `bitcast_pairs`; `chain` (`PLIRON_BITCAST_CHAIN=1`): `bitcast.T
-/// (bitcast.U x)` with `x: V != T`, both casts little-endian, is `bitcast.T
-/// x` (the bytes are only reread), so a chain of any length ends at its
+/// `bitcast_pairs`; `chain` (`PLIRON_BITCAST_CHAIN`, default on since
+/// 2026-12-25, `=0` off): `bitcast.T (bitcast.U x)` with `x: V != T`, both
+/// casts little-endian, is `bitcast.T x` (the bytes are only reread), so a chain of any length ends at its
 /// source and a pair whose ends agree folds. `vmull_p64` returns `p128`:
 /// `a64_pmull`'s `i64x2` went `bitcast.i8x16`, `bitcast.i128` (stdarch's
 /// transmute) and `bitcast.i64x2` (`vreinterpretq_u64_p128`), and the

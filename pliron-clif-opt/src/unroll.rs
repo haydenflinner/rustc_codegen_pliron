@@ -800,8 +800,9 @@ fn trip(
 /// the trip does not know (the iterator's `None` join hides that it is
 /// 15), and stayed a loop that kept its `[__m256d; 16]` in memory.
 ///
-/// `PLIRON_UNROLL_GUARD_A64=1` is the same for an aarch64 function
-/// (crc32fast's `calculate_pmull`: `a[..16]` under `chunks_exact(256)`).
+/// `PLIRON_UNROLL_GUARD_A64` (default on since 2026-12-25) is the same for
+/// an aarch64 function (crc32fast's `calculate_pmull`: `a[..16]` in its
+/// 16-stream loop); `PLIRON_UNROLL_GUARD=0` is off on every target.
 fn guard_on() -> bool {
     static ON: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_GUARD", "1"));
@@ -809,18 +810,22 @@ fn guard_on() -> bool {
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_GUARD_X64", "1"));
     static A64: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_GUARD_A64", "1"));
-    *ON || (*X64 && TARGET_X64.with(|c| c.get())) || (*A64 && TARGET_A64.with(|c| c.get()))
+    static OFF: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_GUARD", "0"));
+    !*OFF && (*ON || (*X64 && TARGET_X64.with(|c| c.get())) || (*A64 && TARGET_A64.with(|c| c.get())))
 }
 
-/// `PLIRON_UNROLL_SYMSEL=1` (any target) or `PLIRON_UNROLL_SYMSEL_A64=1`
-/// (aarch64): a `select` whose condition the trip knows is the symbolic
+/// `PLIRON_UNROLL_SYMSEL=1` (any target) or `PLIRON_UNROLL_SYMSEL_A64`
+/// (aarch64, default on since 2026-12-25; `PLIRON_UNROLL_SYMSEL=0` off): a `select` whose condition the trip knows is the symbolic
 /// cursor of the arm it picks (`sym_step`).
 fn symsel_on() -> bool {
     static ON: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_SYMSEL", "1"));
     static A64: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_SYMSEL_A64", "1"));
-    *ON || (*A64 && TARGET_A64.with(|c| c.get()))
+    static OFF: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_SYMSEL", "0"));
+    !*OFF && (*ON || (*A64 && TARGET_A64.with(|c| c.get())))
 }
 
 thread_local! {

@@ -31,7 +31,7 @@ pub struct PassConfig {
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
 /// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`,
-/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU` and `PLIRON_A64_UABD` (aarch64), and the vendored
+/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD` and `PLIRON_A64_PMULL_LANE` (aarch64), and the vendored
 /// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`,
 /// `PLIRON_WTREE_EFFECT`, `PLIRON_WDCE`, `PLIRON_WIVREBASE`
 /// (and `PLIRON_WBRIF`, whose unset value is the `lean` mode), and
@@ -200,6 +200,18 @@ pub const DEFAULT_ON: &[&str] = &[
     "PLIRON_TZCMP_A64",
     "PLIRON_EDGESINK_NOBACK_A64",
     "PLIRON_TOPPAGE_LATE_A64",
+    // 2026-12-25 (`docs/history/2026-12-25-crc32-pmull.md`): crc32fast's
+    // `calculate_pmull`. `BITCAST_CHAIN` folds the `p128` bitcast chain
+    // around `vmull_p64` (no corpus function changes), `UNROLL_SYMSEL` and
+    // `UNROLL_GUARD` (aarch64, with `PLIRON_UNROLL_LOOPS_A64` in
+    // `DEFAULT_VALUES`) unroll the 16-stream fold loop; with the vendored
+    // `PLIRON_A64_PMULL_LANE`: `calculate_pmull` 1,286k -> 299k exact (LLVM
+    // 298k), image 0.9801x -> 0.9760x, held-out within 0.004%. `GUARD` also
+    // unrolls core's integer `Display` digit loops: std static +0.4%,
+    // weighted -0.04% (a size purchase). `=0` off each.
+    "PLIRON_BITCAST_CHAIN",
+    "PLIRON_UNROLL_SYMSEL_A64",
+    "PLIRON_UNROLL_GUARD_A64",
     // 2026-12-23 (`docs/history/2026-12-23-paeth-ehcatch.md`): `slprec`
     // packs png's serial Paeth unfilter across channels, as LLVM's SLP does
     // (image exact 1.6232x -> 1.5218x; nothing else fires). Read only on
@@ -2765,6 +2777,12 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // 1.063x -> 1.095x. `=0` off; `PLIRON_INLINE_SMALLSLOT_LEAF=1` the
     // narrower form (SIZ 1.078x).
     ("PLIRON_INLINE_SMALLSLOT", "16"),
+    // 2026-12-25 (`docs/history/2026-12-25-crc32-pmull.md`): the early
+    // `unroll` round takes up to 32 loops a function on aarch64 (was 8):
+    // crc32fast's 16-stream fold loops are the 17th to 24th of
+    // `calculate_pmull`. Alone it changes no std corpus function.
+    // `PLIRON_UNROLL_LOOPS_A64=8` (or `PLIRON_UNROLL_LOOPS=8`) restores it.
+    ("PLIRON_UNROLL_LOOPS_A64", "32"),
 ];
 
 // r[impl par.cfg.once]
