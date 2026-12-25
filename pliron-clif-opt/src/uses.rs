@@ -111,28 +111,36 @@ impl Uses {
     /// One histogram pass plus direct CSR scatter into `flat` — avoids
     /// allocating and repeatedly growing a 12-byte/use `(u32, Block, Inst)`
     /// staging buffer. The histogram pass records each use's resolved
-    /// index (4 bytes a use, `u32::MAX` closing each inst) so the scatter
-    /// replays them instead of walking `inst_values` and resolving
-    /// aliases a second time.
+    /// index (4 bytes a use, `u32::MAX` closing each inst) and each inst's
+    /// `(block, inst)` site, so the scatter replays them instead of walking
+    /// the layout, `inst_values` and alias chains a second time. Counts go
+    /// in `off[v]` and the prefix is inclusive (bucket ends); the scatter
+    /// runs backwards, decrementing each cursor to its bucket's start, so
+    /// every bucket still lists its sites in layout order and no pass is
+    /// needed to shift the ends back into starts.
     pub fn build(func: &Function, mut extra: impl FnMut(Value, Block, Inst)) -> Self {
         let n = func.dfg.num_values();
         let mut off = vec![0u32; n + 1];
-        let mut seq: Vec<u32> = Vec::with_capacity(func.dfg.num_insts() * 3);
+        let ni = func.dfg.num_insts();
+        let mut seq: Vec<u32> = Vec::with_capacity(ni * 3);
+        let mut at: Vec<(Block, Inst)> = Vec::with_capacity(ni);
         for b in func.layout.blocks() {
             for i in func.layout.block_insts(b) {
                 for v in func.dfg.inst_values(i) {
                     let v = func.dfg.resolve_aliases(v);
-                    off[v.index() + 1] += 1;
+                    off[v.index()] += 1;
                     extra(v, b, i);
                     seq.push(v.index() as u32);
                 }
                 seq.push(u32::MAX);
+                at.push((b, i));
             }
         }
-        for i in 1..=n {
+        for i in 1..n {
             off[i] += off[i - 1];
         }
-        let total = off[n] as usize;
+        let total = if n == 0 { 0 } else { off[n - 1] as usize };
+        off[n] = total as u32;
         if total == 0 {
             return Self {
                 off,
@@ -140,27 +148,18 @@ impl Uses {
             };
         }
         let mut flat = vec![(Block::new(0), Inst::new(0)); total];
-        let mut k = 0usize;
-        for b in func.layout.blocks() {
-            for i in func.layout.block_insts(b) {
-                loop {
-                    let idx = seq[k];
-                    k += 1;
-                    if idx == u32::MAX {
-                        break;
-                    }
-                    let p = &mut off[idx as usize];
-                    flat[*p as usize] = (b, i);
-                    *p += 1;
-                }
+        let mut site = (Block::new(0), Inst::new(0));
+        let mut ii = at.len();
+        for &idx in seq.iter().rev() {
+            if idx == u32::MAX {
+                ii -= 1;
+                site = at[ii];
+                continue;
             }
+            let p = &mut off[idx as usize];
+            *p -= 1;
+            flat[*p as usize] = site;
         }
-        // Scatter advanced each bucket cursor `off[i]` to bucket `i`'s end
-        // (`off[i + 1]` before scatter); shift right by 1 to restore starts.
-        for i in (1..=n).rev() {
-            off[i] = off[i - 1];
-        }
-        off[0] = 0;
         Self { off, flat }
     }
 
