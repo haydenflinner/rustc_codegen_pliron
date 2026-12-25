@@ -1370,6 +1370,17 @@ time, memory, code size, stack frames) in ~20 min and writes
   copy; one sweep per crate at a time (a lock: two sweeps write each
   other's edits back). `--same-line` keeps later lines (panic `Location`s)
   where they were.
+- `PLIRON_REPART_STABLE=1` (opt-in, 2026-12-25; `PLIRON_CHUNK` only) — a
+  chunk plan that an edit changes only near the edit: quantized sizes and
+  caps, then the clusters in def-path order cut into equal-load ranges at
+  hash-chosen points (content-defined chunking). One rg edit moved 17 roots
+  over 4 chunks under the default packing, 0 with it. rg's 8 chunks: edit
+  median 47.2G -> 33.4G (same line 46.5G -> 25.4G, stock 89.4G), cold
+  +1.4%, `__text` +0.64%.
+  `PLIRON_TRACE=pliron::repartplan=debug` prints the plan (one line a root)
+  to diff two builds'. In affinity mode (many CGUs) every stable placement
+  tried cost code size or balance, or still regrouped rg's CGUs after an
+  edit; see the history note §4.
 - `PLIRON_ANMEMO` (vendored Cranelift, default on, `=0` off) — a
   per-thread memo of the last CFG, dominator tree and loop analysis,
   reused when a step's function has exactly the same edge list

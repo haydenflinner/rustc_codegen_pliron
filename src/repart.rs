@@ -1253,6 +1253,25 @@ fn build_affinity_plan_from<'tcx>(
         })
         .collect();
 
+    // `PLIRON_REPART_STABLE=1` (chunk mode, `PLIRON_CHUNK`): a plan that an
+    // edit changes only near the edit, so the CGU tier (`cgucache.rs`)
+    // still finds the other chunks (see the assignment below). Edge
+    // weights, clustering and loads count each size rounded up to a step of
+    // an eighth of its top bit (100 and 101 both count 104), and the caps
+    // come from the total of those rounded up to 1/64..1/32 of it: a size
+    // change of a few ops then seldom moves a union's outcome, which would
+    // send the cluster's neighbours into other clusters. Not in affinity
+    // mode (many CGUs): every stable placement tried there cost code size
+    // or parallelism (`docs/history/2026-12-25-cgu-tier.md` §4).
+    let stable = chunk_all_roots && n > 1 && pliron_cfg::env_is("PLIRON_REPART_STABLE", "1");
+    let qsize = |x: usize| -> usize {
+        if !stable || x < 8 {
+            return x;
+        }
+        let q = (x.next_power_of_two() / 8).max(1);
+        x.div_ceil(q) * q
+    };
+
     // Build weighted undirected affinity edges between roots.
     let mut edge_map: FxHashMap<(usize, usize), usize> = FxHashMap::default();
     let mut add_edge = |a: usize, b: usize, w: usize| {
@@ -1276,9 +1295,10 @@ fn build_affinity_plan_from<'tcx>(
                 // caller enables internalization + inlining + dead-fn erasure.
                 4_000
             } else {
-                let base = if roots[v].inline == 2 || roots[v].size <= 80 {
+                let vsize = qsize(roots[v].size);
+                let base = if roots[v].inline == 2 || vsize <= 80 {
                     2_000
-                } else if roots[v].inline != 3 && roots[v].size <= 200 {
+                } else if roots[v].inline != 3 && vsize <= 200 {
                     800
                 } else if roots[v].inline != 3 {
                     200
@@ -1315,7 +1335,7 @@ fn build_affinity_plan_from<'tcx>(
         if !(2..=8).contains(&deg) {
             continue;
         }
-        let h_size = known_data.get(&helper).map_or(0, |d| d.size_estimate);
+        let h_size = qsize(known_data.get(&helper).map_or(0, |d| d.size_estimate));
         if h_size < 15 {
             continue;
         }
@@ -1327,7 +1347,7 @@ fn build_affinity_plan_from<'tcx>(
 
     // Initialize Union-Find: merge pinned roots sharing the same fixed slot.
     let mut uf = AffinityUf::new(
-        roots.iter().map(|r| r.size).collect(),
+        roots.iter().map(|r| qsize(r.size)).collect(),
         roots.iter().map(|r| r.pinned).collect(),
     );
     let mut slot_rep: Vec<Option<usize>> = vec![None; n];
@@ -1352,7 +1372,13 @@ fn build_affinity_plan_from<'tcx>(
         }
     }
 
-    let total_size: usize = roots.iter().map(|r| r.size).sum();
+    let total_size: usize = roots.iter().map(|r| qsize(r.size)).sum();
+    let total_size = if stable {
+        let q = (total_size / 64).next_power_of_two().max(1);
+        total_size.div_ceil(q) * q
+    } else {
+        total_size
+    };
     let min_cap = crate::env_get("PLIRON_REPART_MINCAP")
         .and_then(|s| s.parse().ok())
         .unwrap_or(1_200usize);
@@ -1461,6 +1487,117 @@ fn build_affinity_plan_from<'tcx>(
     } else {
         cap.saturating_mul(125) / 100
     };
+    if stable {
+        // Stable placement (`PLIRON_REPART_STABLE=1`, chunk mode). The
+        // clusters, in key order (a member's def path; a cluster with no item
+        // of this crate sorts right after the cluster of this crate it has
+        // the strongest edges to, as slot affinity would have placed it),
+        // are cut into ranges that fill each chunk to an equal load, chunk 0
+        // (the input slot: pinned items) first. A cut sits at the cluster
+        // with the smallest hash of its key within a quarter of a chunk of
+        // the ideal position, so a cluster that grows or shrinks moves no cut
+        // unless that minimum leaves the window, and chunks are numbered in
+        // key order (a chunk's index is its xfacts ordinal). Slot affinity is
+        // not used: the union-find clusters still hold the strong edges.
+        use std::hash::{Hash, Hasher};
+        let left: Vec<(usize, usize, String)> = std::mem::take(&mut unpinned_clusters);
+        let own: FxHashMap<usize, (String, bool)> = left
+            .iter()
+            .map(|&(rep, _, _)| {
+                let ms = &cluster_members[&rep];
+                let key = ms
+                    .iter()
+                    .map(|&u| {
+                        ty::print::with_no_trimmed_paths!(format!(
+                            "{}\u{0}{}",
+                            roots[u].item, roots[u].sym
+                        ))
+                    })
+                    .min()
+                    .unwrap_or_default();
+                let local = ms.iter().any(|&u| match roots[u].item {
+                    MonoItem::Fn(inst) => inst.def_id().is_local(),
+                    MonoItem::Static(d) => d.is_local(),
+                    MonoItem::GlobalAsm(_) => true,
+                });
+                (rep, (key, local))
+            })
+            .collect();
+        let per = (loads.iter().sum::<usize>() + left.iter().map(|c| c.1).sum::<usize>()) / n;
+        let mut assign: Vec<(usize, usize)> = Vec::new();
+        let mut nbr: FxHashMap<usize, FxHashMap<usize, usize>> = FxHashMap::default();
+        for &(a, b, w) in &edges {
+            let (ra, rb) = (uf.find(a), uf.find(b));
+            if ra == rb {
+                continue;
+            }
+            for (x, y) in [(ra, rb), (rb, ra)] {
+                if own.get(&x).is_some_and(|o| !o.1) && own.get(&y).is_some_and(|o| o.1) {
+                    *nbr.entry(x).or_default().entry(y).or_default() += w;
+                }
+            }
+        }
+        let mut cl: Vec<(String, usize, usize)> = left
+            .iter()
+            .map(|&(rep, csize, _)| {
+                let k = &own[&rep].0;
+                let key = match nbr.get(&rep).and_then(|m| {
+                    m.iter().max_by(|a, b| a.1.cmp(b.1).then_with(|| own[b.0].0.cmp(&own[a.0].0)))
+                }) {
+                    Some((&y, _)) => format!("{}\u{1}{k}", own[&y].0),
+                    None => k.clone(),
+                };
+                (key, csize, rep)
+            })
+            .collect();
+        cl.sort();
+        let utotal: usize = cl.iter().map(|c| c.1).sum();
+        let w = (per / 4).max(1);
+        let mut start = Vec::with_capacity(cl.len());
+        let mut acc = 0usize;
+        for c in &cl {
+            start.push(acc);
+            acc += c.1;
+        }
+        let hk: Vec<u64> = cl
+            .iter()
+            .map(|c| {
+                let mut h = rustc_hash::FxHasher::default();
+                c.0.hash(&mut h);
+                h.finish()
+            })
+            .collect();
+        // cuts[i]: the first cluster of chunk i.
+        let mut cuts = vec![0usize; n];
+        let mut want = 0usize;
+        for i in 1..n {
+            want = (want + per.saturating_sub(loads[i - 1])).min(utotal);
+            let lo = cuts[i - 1];
+            let pick = (lo..cl.len())
+                .filter(|&k| start[k] + w >= want && start[k] <= want + w)
+                .min_by_key(|&k| (hk[k], k))
+                .unwrap_or_else(|| {
+                    (lo..cl.len())
+                        .min_by_key(|&k| start[k].abs_diff(want))
+                        .unwrap_or(cl.len())
+                });
+            cuts[i] = pick.max(lo);
+        }
+        let mut r = 0usize;
+        for (k, c) in cl.iter().enumerate() {
+            while r + 1 < n && cuts[r + 1] <= k {
+                r += 1;
+            }
+            loads[r] = loads[r].saturating_add(c.1);
+            assign.push((c.2, r));
+        }
+        for (rep, dst) in assign {
+            for &u in &cluster_members[&rep] {
+                root_slot[u] = dst;
+                placed[u] = true;
+            }
+        }
+    }
     for (rep, csize, _) in unpinned_clusters {
         let members = &cluster_members[&rep];
         let mut slot_aff = vec![0usize; n];
@@ -1501,6 +1638,18 @@ fn build_affinity_plan_from<'tcx>(
         for &u in members {
             root_slot[u] = dst;
             placed[u] = true;
+        }
+    }
+
+    // `PLIRON_TRACE=pliron::repartplan=debug`: one line per root (slot,
+    // size, pinned, symbol, its cluster's representative, edge count), to
+    // diff two builds' plans.
+    if tracing::enabled!(target: "pliron::repartplan", tracing::Level::DEBUG) {
+        for u in 0..num_roots {
+            let r = uf.find(u);
+            tracing::debug!(target: "pliron::repartplan", "repartplan {} {} {} {} {} {}",
+                root_slot[u], roots[u].size, roots[u].pinned.is_some() as u8, roots[u].sym,
+                roots[r].sym, adj[u].len());
         }
     }
 

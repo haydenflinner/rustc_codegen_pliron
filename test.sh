@@ -1483,20 +1483,23 @@ t_cgucache() {
   # same source and print what it should. Leg `poolx`: the same with
   # PLIRON_XCGU=0 PLIRON_REPART=0, so the callers know `a::f` only by the facts they adopt
   # (copies put the edit in their IR, the repartitioner moves them next to it). Leg `chunk` (tests/std chunked
-  # into two serial chunks): the same over an edit to `main`. Then the
+  # into two serial chunks): the same over an edit to `main`. Leg `chunks`:
+  # `chunk` in three chunks under PLIRON_REPART_STABLE=1 (the
+  # repartitioner's stable plan). Then the
   # stanza proves it would see a key gap: under
   # PLIRON_UNSAFE_CGUCACHE_NOIR=1 (key A without the IR) and
   # PLIRON_UNSAFE_CGUCACHE_NODIGEST=1 (key B without the adopted facts) the
   # edited build must come out stale, and the oracle must panic on it.
   local d leg src cg ed want0 want1 n
   local -a E
-  for leg in pool poolx chunk; do
+  for leg in pool poolx chunk chunks; do
     d=$out/cgucache-$leg
     rm -rf $d && mkdir -p $d
     case $leg in
       pool) src=tests/cgucache/main.rs; cg=16; E=(); ed='s|// EDIT_WRITE|unsafe { S += 1 }|' ;;
       poolx) src=tests/cgucache/main.rs; cg=16; E=(PLIRON_XCGU=0 PLIRON_REPART=0); ed='s|// EDIT_WRITE|unsafe { S += 1 }|' ;;
       chunk) src=tests/std/main.rs; cg=1; E=(PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=2); ed='s|(1..=10).map|(1..=11).map|' ;;
+      chunks) src=tests/std/main.rs; cg=1; E=(PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=3 PLIRON_REPART_STABLE=1); ed='s|(1..=10).map|(1..=11).map|' ;;
     esac
     cp $src $d/m.rs
     # cc_build NAME CACHE [K=V..]: $d/m.rs -> $d/NAME/m, log $d/NAME.log.
