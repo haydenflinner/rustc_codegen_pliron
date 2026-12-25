@@ -354,17 +354,48 @@ impl<'a, F: Function> Env<'a, F> {
             + bundle.index();
         let mut cands: Vec<(f32, PReg, Vec<bool>)> = Vec::new();
         let total_s: f32 = infos.iter().map(|i| i.cost_s).sum();
+        let walk = crate::region_walk();
         for preg in RegTraversalIter::new(self.env, class, None, hint.as_valid(), scan_offset, None)
         {
             let btree = &self.ctx.pregs[preg.index()].allocations.btree;
             let mut free = vec![true; infos.len()];
             let mut gain = 0.0f32;
             let mut any_busy = false;
+            // `PLIRON_RA2_REGION_WALK`: the pieces ascend and the map's
+            // entries are disjoint and ascending, so the first entry ending
+            // after a piece's start is found by stepping on from the
+            // previous piece's (entries skipped end before an earlier
+            // piece's start). A long gap re-seeks with `range`.
+            let mut it = None;
+            let mut cur: Option<LiveRangeKey> = None;
             for (k, info) in infos.iter().enumerate() {
                 for p in info.lo..info.hi {
                     let (_, from, to) = pieces[p as usize];
                     let key = LiveRangeKey::from_range(&CodeRange { from, to });
-                    if let Some((k2, _)) = btree.range(key..).next() {
+                    let hit = if walk {
+                        let it = it.get_or_insert_with(|| {
+                            let mut i = btree.range(key..);
+                            cur = i.next().map(|(k2, _)| *k2);
+                            i
+                        });
+                        let mut steps = 0;
+                        while let Some(c) = cur {
+                            if c.to > key.from {
+                                break;
+                            }
+                            steps += 1;
+                            if steps > 8 {
+                                *it = btree.range(key..);
+                                cur = it.next().map(|(k2, _)| *k2);
+                                break;
+                            }
+                            cur = it.next().map(|(k2, _)| *k2);
+                        }
+                        cur
+                    } else {
+                        btree.range(key..).next().map(|(k2, _)| *k2)
+                    };
+                    if let Some(k2) = hit {
                         if k2.to_range().from < to {
                             free[k] = false;
                             break;

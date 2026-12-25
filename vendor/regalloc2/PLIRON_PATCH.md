@@ -1164,3 +1164,23 @@ another preg changed nothing, and the forwarding search's first match is
 the same in the same order. `ins`/`outs` were 4 KiB per block each, every
 function: ripgrep's `rg` crate 2.0G fewer instructions (-0.9%) and fewer
 page faults (`docs/history/2026-12-23-table-reuse.md`).
+
+## `PLIRON_RA2_REGION_WALK`, `PLIRON_RA2_POTTS_OIDX` (2026-12-24; compile time only, output-identical)
+
+- `REGION_WALK` (`ion/regionsplit.rs`, `try_region_split`): the
+  candidate scan tested each block piece of the bundle against each
+  preg's allocation map with a fresh `btree.range(key..).next()`, one
+  O(log n) seek per piece per preg (6.1G of 22.4G under
+  `try_region_split` on polars_core). The pieces come in block order,
+  so a preg keeps one range iterator and steps it forward while the
+  current entry ends at or before the piece starts. After 8 steps it
+  seeks again, so a long gap costs no more than the old probe. The
+  first entry with `to > key.from` is the same either way.
+- `POTTS_OIDX` (`ion/potts.rs`, `potts_relabel` / `potts_build`): the
+  start of each vreg's entries in the sorted `blockparam_outs` comes
+  from an index built in one sweep per `potts_relabel` call, not from a
+  `partition_point` per value per build (0.78G on polars_core).
+
+Both together: polars_core insn:u -0.29% (1831.4G -> 1826.1G), syn
+-0.36%, objects byte-identical (polars_core, syn, regex-syntax,
+regex-automata). `docs/history/2026-12-24-regalloc-attrib.md`.

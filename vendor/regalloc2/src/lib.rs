@@ -485,6 +485,34 @@ pub(crate) fn region_tie() -> bool {
     false
 }
 
+/// PLIRON: `PLIRON_RA2_POTTS_OIDX` (default 0): `potts_build` finds a
+/// value's branch-argument entries through a per-vreg start index built
+/// once per function instead of a binary search per build. Compile time
+/// only.
+pub(crate) fn potts_oidx() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static C: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        env_f32("PLIRON_RA2_POTTS_OIDX", &C, 0.0) != 0.0
+    }
+    #[cfg(not(feature = "std"))]
+    false
+}
+
+/// PLIRON: `PLIRON_RA2_REGION_WALK` (default 0): the region split's
+/// per-register free test walks the register's allocation map once along
+/// the bundle's pieces (in order) instead of one `range` probe per piece.
+/// Compile time only: the same entries are found.
+pub(crate) fn region_walk() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static C: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        env_f32("PLIRON_RA2_REGION_WALK", &C, 0.0) != 0.0
+    }
+    #[cfg(not(feature = "std"))]
+    false
+}
+
 /// PLIRON: `PLIRON_RA2_REGION_K` (default 8): registers whose cut is
 /// solved, the ones with the largest possible gain.
 pub(crate) fn region_k() -> usize {

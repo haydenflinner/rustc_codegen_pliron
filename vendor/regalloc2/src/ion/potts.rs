@@ -181,6 +181,21 @@ impl<'a, F: Function> Env<'a, F> {
             args.insert((o.to_vreg.raw_u32(), o.from_block.raw_u32()), o.from_vreg);
         }
 
+        // `PLIRON_RA2_POTTS_OIDX`: where each vreg's entries start in
+        // `blockparam_outs` (sorted by vreg), what `partition_point` gives.
+        let oidx: Option<Vec<u32>> = crate::potts_oidx().then(|| {
+            let outs = &self.ctx.blockparam_outs;
+            let mut os = vec![0u32; nv + 1];
+            let mut i = 0usize;
+            for (v, slot) in os.iter_mut().enumerate() {
+                while i < outs.len() && outs[i].from_vreg.index() < v {
+                    i += 1;
+                }
+                *slot = i as u32;
+            }
+            os
+        });
+        let oidx = oidx.as_deref();
         // Scratch, reused across values.
         let mut stamp = vec![u32::MAX; nb];
         let mut node_of = vec![0u32; nb];
@@ -200,7 +215,7 @@ impl<'a, F: Function> Env<'a, F> {
                 continue;
             }
             let vi = VRegIndex::new(v);
-            if !self.potts_build(vi, &sites[start[v] as usize..start[v + 1] as usize], &args,
+            if !self.potts_build(vi, &sites[start[v] as usize..start[v + 1] as usize], &args, oidx,
                                  v as u32, pieces, &mut stamp, &mut node_of, &mut nodes, &mut cur, &mut pairs) {
                 continue;
             }
@@ -221,7 +236,7 @@ impl<'a, F: Function> Env<'a, F> {
             let vi = VRegIndex::new(v as usize);
             // Labels may have moved since the first pass (a partner changed).
             let vs = &sites[start[v as usize] as usize..start[v as usize + 1] as usize];
-            if !self.potts_build(vi, vs, &args, v | (1 << 30), pieces, &mut stamp, &mut node_of, &mut nodes,
+            if !self.potts_build(vi, vs, &args, oidx, v | (1 << 30), pieces, &mut stamp, &mut node_of, &mut nodes,
                                  &mut cur, &mut pairs) {
                 continue;
             }
@@ -524,6 +539,7 @@ impl<'a, F: Function> Env<'a, F> {
         v: VRegIndex,
         vsites: &[u32],
         args: &FxHashMap<(u32, u32), VRegIndex>,
+        oidx: Option<&[u32]>,
         gen: u32,
         pieces: bool,
         stamp: &mut [u32],
@@ -662,7 +678,10 @@ impl<'a, F: Function> Env<'a, F> {
         // Edges out of a node into another value's parameter (the value as
         // a branch argument).
         let outs = &self.ctx.blockparam_outs;
-        let lo = outs.partition_point(|o| o.from_vreg < v);
+        let lo = match oidx {
+            Some(os) => os[v.index()] as usize,
+            None => outs.partition_point(|o| o.from_vreg < v),
+        };
         for o in &outs[lo..] {
             if o.from_vreg != v {
                 break;
