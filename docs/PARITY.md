@@ -816,7 +816,7 @@ column; instructions take the minimum over rounds.
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
 | httparse | 1.173x | 0.943x | 1.187x |
-| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, **1.0989x**♭) |
+| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, **1.0896x**♭) |
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
 (1.082x), exact **1.142x** (1.177x). Only image's code moved (exact
@@ -962,7 +962,10 @@ that cannot return, and a `v[len..].fill(0)` that inlining exposes is a
 `memset` as in LLVM: tokio **1.0989x** (-3.42M), csv -1.13M, arrow
 **1.298x**, zstd **1.123x** (+0.54M: the memset is LLVM's count, accepted);
 held-out protobuf -0.81%, html -0.33%, regex -0.25%, json -0.22%.
-tokio was 1.242x at the 2026-12-22 attribution. Left: `ResetGuard`'s
+`PLIRON_PARTINLINE_SLOTGEP` (default on): `RestoreOnPending`'s drop glue
+reads its budget tag through a `gep` of its own temp, and is a guard now
+(451k calls, all returning at once): tokio **1.0896x** (-2.57M), the rest
+equal. tokio was 1.242x at the 2026-12-22 attribution. Left: `ResetGuard`'s
 glue (`PLIRON_INLINE_CAPSAVE=1` gets tokio -3.84M for csv +0.40%), the
 task-id and coop budget TLS rows.
 

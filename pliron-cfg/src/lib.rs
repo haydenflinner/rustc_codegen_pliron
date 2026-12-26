@@ -2345,6 +2345,12 @@ pub const DEFAULT_ON: &[&str] = &[
     // held-out regex -17.9k, blind-sig +0.22% (placement). Stanza
     // `partslot`. Off switch: `PLIRON_PARTINLINE_SLOT=0`.
     "PLIRON_PARTINLINE_SLOT",
+    // 2026-12-25 (same note, §18): the slot rule also keys constant-offset
+    // geps of the glue's own allocas (tokio's `RestoreOnPending` reads its
+    // `Budget` tag back from a two-byte temp). tokio exact 1.0989x ->
+    // 1.0896x; the other popular crates equal, held-out within 20k. Stanza
+    // `partslotgep`. Off switch: `PLIRON_PARTINLINE_SLOTGEP=0`.
+    "PLIRON_PARTINLINE_SLOTGEP",
     // 2026-12-25 (same note, §14): `core::hint::spin_loop` on aarch64 is
     // one inline `isb` (CLIF `a64_isb`), not a call to the asm stub that
     // made every spinning function a non-leaf. tokio exact 1.1741x ->
