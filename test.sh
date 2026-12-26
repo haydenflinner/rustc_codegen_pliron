@@ -1547,7 +1547,10 @@ t_inlinerecx() {
   # (PLIRON_INLINE_RECX): the sites cloned out of that inline stay calls
   # (66 sites into `defaulted` without the rule, 2 with it); output
   # matches stock rustc's.
-  PLIRON_INLINE_TWOPASS=0 PLIRON_INLINE_RECX=1 PLIRON_TRACE=pliron::inline=debug rustc $BE --edition 2021 -O tests/inlinerecx/main.rs -o $out/inlinerecx$exe 2> $out/inlinerecx.log || { tail -20 $out/inlinerecx.log >&2; return 1; }
+  # Pin the historical DROPLIM=64 cap (as in partslotgep/leantp after fd31d191)
+  # so `defaulted` keeps reaching the `rec-chain` rejection instead of rejecting
+  # on `score` under DROPLIM=256.
+  PLIRON_INLINE_DROPLIM=64 PLIRON_INLINE_TWOPASS=0 PLIRON_INLINE_RECX=1 PLIRON_TRACE=pliron::inline=debug rustc $BE --edition 2021 -O tests/inlinerecx/main.rs -o $out/inlinerecx$exe 2> $out/inlinerecx.log || { tail -20 $out/inlinerecx.log >&2; return 1; }
   local n; n=$(grep -acE '9defaulted.* -> .*: accept' $out/inlinerecx.log)
   if [ "$n" -gt 8 ]; then echo "inlinerecx: $n sites inlined into defaulted, the clone cycle was unrolled" >&2; return 1; fi
   # On Windows the same sites are rejected earlier (score/ineligible)
