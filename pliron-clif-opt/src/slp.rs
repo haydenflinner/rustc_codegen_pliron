@@ -125,6 +125,15 @@ impl Uses<'_> {
 /// Max recursion depth when packing operand trees.
 const MAX_DEPTH: usize = 16;
 
+/// `PLIRON_SLP_WIDEN2` (opt-in): pack 32-byte (2-vector) contiguous store
+/// groups (`16x i16`, `8x i32`, `4x i64`) whose operand trees widen a 128-bit
+/// narrow vector (`uextend`/`sextend` from `i8x16`/`i16x8`/`i32x4`, including
+/// `popcnt.i8x16`) into one narrow vector tree + `uwiden_low`/`uwiden_high`
+/// (or `swiden_*`) feeding two 128-bit vector stores.
+fn slp_widen2_on() -> bool {
+    pliron_cfg::env_is("PLIRON_SLP_WIDEN2", "1")
+}
+
 /// Shift opcodes whose vector form takes `(vec, scalar_shift_amt)`.
 fn is_shift(op: Opcode) -> bool {
     matches!(op, Opcode::Ishl | Opcode::Ushr | Opcode::Sshr)
@@ -429,6 +438,12 @@ struct Ctx<'a> {
     /// stack slots disjoint from pointer parameters in `analyze`.
     na: &'a FxHashSet<Value>,
     ps_iso: &'a mut Option<(VMap<Value>, FxHashSet<crate::loadfwd::Root>)>,
+    /// `PLIRON_SLP_WIDEN2`: lazily computed per-slot derived value sets for
+    /// non-escaping stack slots (`Some(set)` = slot never escapes; `None` =
+    /// slot may escape). Covers slots whose address flows through a loop-
+    /// carried pointer param (like a flush loop reading `[u16; 16]`), which
+    /// `loadfwd::isolated` treats conservatively.
+    slot_derived: FxHashMap<StackSlot, Option<FxHashSet<Value>>>,
     /// `PLIRON_SLP_ACC_SEL`: loop-carried accumulator params `[p_0, ..., p_{N-1}]`
     /// matched only as `Pack::AccParam` (never captured as scalar leaves).
     acc_params: Option<&'a [Value]>,
@@ -1622,7 +1637,14 @@ impl Ctx<'_> {
             let o = self.func.dfg.insts[inst].opcode();
             let t = self.func.dfg.value_type(v);
             match (op, ty) {
-                (None, None) if vecable(o) || is_shift(o) => {
+                (None, None)
+                    if vecable(o)
+                        || is_shift(o)
+                        || (o == Opcode::Popcnt
+                            && t == cranelift_codegen::ir::types::I8
+                            && vals.len() == 16
+                            && slp_widen2_on()) =>
+                {
                     // Cranelift has no `imul.i8x16`.
                     if o == Opcode::Imul && t.bytes() == 1 {
                         return None;
@@ -2892,6 +2914,7 @@ fn emit_op(pos: &mut FuncCursor, op: Opcode, v: &[Value]) -> Value {
         (Opcode::Sqrt, [a]) => i.sqrt(*a),
         (Opcode::Ineg, [a]) => i.ineg(*a),
         (Opcode::Bnot, [a]) => i.bnot(*a),
+        (Opcode::Popcnt, [a]) => i.popcnt(*a),
         (Opcode::Ishl, [a, b]) => i.ishl(*a, *b),
         (Opcode::Ushr, [a, b]) => i.ushr(*a, *b),
         (Opcode::Sshr, [a, b]) => i.sshr(*a, *b),
@@ -3031,6 +3054,93 @@ fn try_block<'d>(
           for g in waves.iter_mut() {
             g.sort_by_key(|s| s.off);
             let esz = i64::from(g[0].ty.bytes());
+            if slp_widen2_on() && matches!(esz, 2 | 4 | 8) {
+                let pair_lanes = (32 / esz) as usize;
+                if g.len() >= pair_lanes {
+                    let mut run: Vec<&StoreInfo> = Vec::new();
+                    for &s in g.iter() {
+                        if taken.is(s.inst) {
+                            continue;
+                        }
+                        match run.last() {
+                            None => run.push(s),
+                            Some(&last) if last.off.checked_add(esz) == Some(s.off) => {
+                                run.push(s);
+                            }
+                            Some(&last) if s.off == last.off => continue,
+                            _ => {
+                                run.clear();
+                                run.push(s);
+                            }
+                        }
+                        if run.len() == pair_lanes
+                            && run[0].imm.checked_add(16).and_then(|o| i32::try_from(o).ok()).is_some()
+                            && i32::try_from(run[0].imm).is_ok()
+                        {
+                            let first_pos = run.iter().map(|s| s.pos).min().unwrap();
+                            let last_pos = run.iter().map(|s| s.pos).max().unwrap();
+                            let us = uses.get_or_insert_with(|| Uses {
+                                shared: an.uses(func),
+                                dead: dead_set,
+                                extra: FxHashMap::default(),
+                                covers: FxHashMap::default(),
+                                snap: func.dfg.num_insts(),
+                            });
+                            let mut chosen = None;
+                            for &emit in &[first_pos, last_pos] {
+                                if emit == last_pos && last_pos == first_pos {
+                                    continue;
+                                }
+                                let plan = Ctx {
+                                    func: &*func,
+                                    domtree,
+                                    pos,
+                                    insts,
+                                    block,
+                                    emit,
+                                    min_load: usize::MAX,
+                                    uses: &*us,
+                                    members: run.iter().map(|s| s.inst).collect(),
+                                    tloads: Vec::new(),
+                                    tree: FxHashSet::default(),
+                                    na,
+                                    ps_iso,
+                                    slot_derived: FxHashMap::default(),
+                                    acc_params: None,
+                                    cmp64: false,
+                                    used_acc_param: false,
+                                    memo: None,
+                                }
+                                .analyze_pair(&run);
+                                if let Some(pl) = plan {
+                                    chosen = Some((emit, pl));
+                                    break;
+                                }
+                            }
+                            if let Some((emit, (p, vt))) = chosen {
+                                let emit_inst = insts[emit];
+                                let mut cur = FuncCursor::new(func).at_inst(emit_inst);
+                                let (lo, hi) = emit_pair(&mut cur, vt, &p);
+                                let fl = wide_flags(run[0].flags);
+                                cur.ins().store(fl, lo, run[0].arg, run[0].imm as i32);
+                                cur.ins().store(fl, hi, run[0].arg, (run[0].imm + 16) as i32);
+                                for s in &run {
+                                    uses.as_mut().unwrap().remove(s.inst);
+                                    cur.func.layout.remove_inst(s.inst);
+                                    cur.func.dfg.clear_results(s.inst);
+                                }
+                                uses.as_mut().unwrap().note_apply(cur.func, &[]);
+                                round_changed += run.len();
+                                for s in &run {
+                                    taken.set(s.inst);
+                                }
+                                break 'outer;
+                            }
+                            run.clear();
+                        }
+                    }
+                }
+            }
             for &lanes in &[16 / esz, 8 / esz] {
                 if lanes < 2 || lanes > 16 {
                     continue;
@@ -3085,6 +3195,7 @@ fn try_block<'d>(
                                 tree: FxHashSet::default(),
                                 na,
                                 ps_iso,
+                                slot_derived: FxHashMap::default(),
                                 acc_params: None,
                                 cmp64: false,
                                 used_acc_param: false,
@@ -3274,9 +3385,146 @@ impl Ctx<'_> {
             (&e.0, &e.1)
         };
         if let (Some(ma), Some(mb)) = (mem_range(func, ps, na, ia), mem_range(func, ps, na, ib)) {
-            return !may_overlap(ma, mb, iso);
+            if !may_overlap(ma, mb, iso) {
+                return true;
+            }
+            if slp_widen2_on() {
+                use crate::loadfwd::Root;
+                let addr_of = |inst: Inst| -> Option<Value> {
+                    match func.dfg.insts[inst] {
+                        InstructionData::Load { arg, .. }
+                        | InstructionData::LoadNoOffset { arg, .. } => {
+                            Some(func.dfg.resolve_aliases(arg))
+                        }
+                        InstructionData::Store { args, .. }
+                        | InstructionData::StoreNoOffset { args, .. } => {
+                            Some(func.dfg.resolve_aliases(args[1]))
+                        }
+                        _ => None,
+                    }
+                };
+                match (ma.0, mb.0) {
+                    (Root::S(ss), Root::V(_)) => {
+                        if let Some(p) = addr_of(ib)
+                            && self.slot_disjoint_from_ptr(ss, p)
+                        {
+                            return true;
+                        }
+                    }
+                    (Root::V(_), Root::S(ss)) => {
+                        if let Some(p) = addr_of(ia)
+                            && self.slot_disjoint_from_ptr(ss, p)
+                        {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         false
+    }
+
+    /// True when local `StackSlot` `ss` never escapes (every value derived
+    /// from any `stack_addr ss` via `iadd`/`isub` or block-param edges is used
+    /// only as a load/store address, `icmp`, or further address arithmetic /
+    /// block-param edge) and `ptr` is not in that derived set.
+    fn slot_disjoint_from_ptr(&mut self, ss: StackSlot, ptr: Value) -> bool {
+        let ptr = self.func.dfg.resolve_aliases(ptr);
+        if !self.slot_derived.contains_key(&ss) {
+            let res = self.compute_slot_derived(ss);
+            self.slot_derived.insert(ss, res);
+        }
+        self.slot_derived
+            .get(&ss)
+            .and_then(|o| o.as_ref())
+            .is_some_and(|set| !set.contains(&ptr))
+    }
+
+    fn compute_slot_derived(&self, ss: StackSlot) -> Option<FxHashSet<Value>> {
+        let mut derived: FxHashSet<Value> = FxHashSet::default();
+        let mut work: Vec<Value> = Vec::new();
+        for b in self.func.layout.blocks() {
+            for i in self.func.layout.block_insts(b) {
+                if let InstructionData::StackAddr {
+                    opcode: Opcode::StackAddr,
+                    stack_slot,
+                    ..
+                } = self.func.dfg.insts[i]
+                    && stack_slot == ss
+                {
+                    let r = self.func.dfg.resolve_aliases(self.func.dfg.first_result(i));
+                    if derived.insert(r) {
+                        work.push(r);
+                    }
+                }
+            }
+        }
+        let mut steps = 0usize;
+        while let Some(v) = work.pop() {
+            steps += 1;
+            if steps > 512 {
+                return None;
+            }
+            for u in self.uses.iter(v.index()) {
+                match self.func.dfg.insts[u] {
+                    InstructionData::Load { arg, .. }
+                    | InstructionData::LoadNoOffset { arg, .. }
+                        if self.func.dfg.resolve_aliases(arg) == v => {}
+                    InstructionData::Store { args, .. }
+                    | InstructionData::StoreNoOffset { args, .. }
+                        if self.func.dfg.resolve_aliases(args[0]) != v
+                            && self.func.dfg.resolve_aliases(args[1]) == v => {}
+                    InstructionData::IntCompare { .. } => {}
+                    InstructionData::Binary {
+                        opcode: Opcode::Iadd,
+                        ..
+                    } => {
+                        let r = self.func.dfg.resolve_aliases(self.func.dfg.first_result(u));
+                        if derived.insert(r) {
+                            work.push(r);
+                        }
+                    }
+                    InstructionData::Binary {
+                        opcode: Opcode::Isub,
+                        args: [lhs, rhs],
+                    } if self.func.dfg.resolve_aliases(lhs) == v
+                        && self.func.dfg.resolve_aliases(rhs) != v =>
+                    {
+                        let r = self.func.dfg.resolve_aliases(self.func.dfg.first_result(u));
+                        if derived.insert(r) {
+                            work.push(r);
+                        }
+                    }
+                    InstructionData::Jump { .. } | InstructionData::Brif { .. } => {
+                        if let InstructionData::Brif { arg, .. } = self.func.dfg.insts[u]
+                            && self.func.dfg.resolve_aliases(arg) == v
+                        {
+                            return None;
+                        }
+                        for bc in self.func.dfg.insts[u].branch_destination(
+                            &self.func.dfg.jump_tables,
+                            &self.func.dfg.exception_tables,
+                        ) {
+                            let tb = bc.block(&self.func.dfg.value_lists);
+                            let params = self.func.dfg.block_params(tb);
+                            for (k, a) in bc.args(&self.func.dfg.value_lists).enumerate() {
+                                if let BlockArg::Value(av) = a
+                                    && self.func.dfg.resolve_aliases(av) == v
+                                {
+                                    let p = self.func.dfg.resolve_aliases(params[k]);
+                                    if derived.insert(p) {
+                                        work.push(p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(derived)
     }
 
     /// Validate one candidate store group; returns the packed tree, its
@@ -3437,6 +3685,331 @@ impl Ctx<'_> {
         }
         let lanes = vals.len() as u32;
         Some((p, run[0].ty.by(lanes)?, extracts))
+    }
+
+    /// `PLIRON_SLP_WIDEN2`: pack a 32-byte (`2 * lanes`) operand tree whose
+    /// leaves include at least one half-width widening (`uextend`/`sextend` of
+    /// `i8->i16`, `i16->i32`, `i32->i64` into one 128-bit narrow vector).
+    fn pack_pair(&mut self, vals: &[Value], depth: usize) -> Option<(PairPack, bool)> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let vals: Vec<Value> = vals
+            .iter()
+            .map(|&v| self.func.dfg.resolve_aliases(v))
+            .collect();
+        let half = vals.len() / 2;
+        if vals.iter().all(|&v| v == vals[0]) && self.avail(vals[0]) {
+            return Some((PairPack::Splat(vals[0]), false));
+        }
+        if let (Some(lo), Some(hi)) = (
+            pack_vconst(self.func, &vals[..half]),
+            pack_vconst(self.func, &vals[half..]),
+        ) {
+            return Some((PairPack::VConstPair(lo, hi), false));
+        }
+        let snap = (self.tloads.len(), self.tree.clone(), self.min_load);
+        let reset = |s: &mut Self| {
+            s.tloads.truncate(snap.0);
+            s.tree = snap.1.clone();
+            s.min_load = snap.2;
+        };
+        // Two contiguous 128-bit vector loads.
+        if let Some(lp) = self.pack_pair_loads(&vals) {
+            return Some((lp, false));
+        }
+        reset(self);
+        // Half-width widening (`uextend`/`sextend`) from one 128-bit narrow vector.
+        if let Some(wp) = self.pack_pair_widen(&vals, depth) {
+            return Some((wp, true));
+        }
+        reset(self);
+        // Isomorphic lane-wise op applied across both halves.
+        let mut insts = Vec::with_capacity(vals.len());
+        let (mut op, mut ty) = (None, None);
+        for &v in &vals {
+            let (inst, _) = self.inst_in_block(v)?;
+            let o = self.func.dfg.insts[inst].opcode();
+            let t = self.func.dfg.value_type(v);
+            match (op, ty) {
+                (None, None) if vecable(o) => {
+                    op = Some(o);
+                    ty = Some(t);
+                }
+                (Some(o0), Some(t0)) if o0 == o && t0 == t => {}
+                _ => {
+                    reset(self);
+                    return None;
+                }
+            }
+            insts.push(inst);
+        }
+        let op = op?;
+        let nargs = self.func.dfg.inst_args(insts[0]).len();
+        let mut args = Vec::with_capacity(nargs);
+        let mut any_widen = false;
+        for j in 0..nargs {
+            let col: Vec<Value> = insts
+                .iter()
+                .map(|&i| self.func.dfg.resolve_aliases(self.func.dfg.inst_args(i)[j]))
+                .collect();
+            let Some((ap, w)) = self.pack_pair(&col, depth + 1) else {
+                reset(self);
+                return None;
+            };
+            any_widen |= w;
+            args.push(ap);
+        }
+        self.tree.extend(insts.iter().copied());
+        Some((PairPack::Op { op, args }, any_widen))
+    }
+
+    fn pack_pair_loads(&mut self, vals: &[Value]) -> Option<PairPack> {
+        let n = vals.len();
+        let mut first = None;
+        let mut esz = 0i64;
+        let mut flags = None;
+        for (i, &v) in vals.iter().enumerate() {
+            let (inst, ipos, arg, imm_off, fl, ty, extra) = self.load_lane(v)?;
+            let e = i64::from(ty.bytes());
+            match (esz, flags) {
+                (0, None) => {
+                    esz = e;
+                    flags = Some(fl);
+                }
+                _ if esz == e && flags == Some(fl) => {}
+                _ => return None,
+            }
+            let (key, koff) = lin(self.func, arg)?;
+            let off = koff + imm_off;
+            match first {
+                None => first = Some((arg, imm_off, key.clone(), off)),
+                Some((_, _, ref k0, o0)) if *k0 == key && off == o0 + i as i64 * esz => {}
+                _ => return None,
+            }
+            self.tloads.push((inst, ipos, (key, off), e));
+            self.tree.extend(extra);
+            self.min_load = self.min_load.min(ipos);
+        }
+        if esz * n as i64 != 32 {
+            return None;
+        }
+        let (arg, imm, _, _) = first?;
+        i32::try_from(imm).ok()?;
+        i32::try_from(imm.checked_add(16)?).ok()?;
+        if !self.avail(arg) {
+            return None;
+        }
+        Some(PairPack::LoadPair {
+            base: arg,
+            off: imm,
+            flags: flags?,
+        })
+    }
+
+    fn pack_pair_widen(&mut self, vals: &[Value], depth: usize) -> Option<PairPack> {
+        let dst_ty = self.func.dfg.value_type(vals[0]);
+        if !dst_ty.is_int() || dst_ty.is_vector() || !matches!(dst_ty.bytes(), 2 | 4 | 8) {
+            return None;
+        }
+        let mut insts = Vec::with_capacity(vals.len());
+        let mut srcs = Vec::with_capacity(vals.len());
+        let mut signed = None;
+        let mut src_ty = None;
+        for &v in vals {
+            if self.func.dfg.value_type(v) != dst_ty {
+                return None;
+            }
+            let (inst, _) = self.inst_in_block(v)?;
+            let InstructionData::Unary {
+                opcode: op @ (Opcode::Uextend | Opcode::Sextend),
+                arg,
+            } = self.func.dfg.insts[inst]
+            else {
+                return None;
+            };
+            let is_signed = op == Opcode::Sextend;
+            let a = self.func.dfg.resolve_aliases(arg);
+            let st = self.func.dfg.value_type(a);
+            if st.is_vector() || !st.is_int() || st.bits() * 2 != dst_ty.bits() {
+                return None;
+            }
+            match (signed, src_ty) {
+                (None, None) => {
+                    signed = Some(is_signed);
+                    src_ty = Some(st);
+                }
+                (Some(s0), Some(t0)) if s0 == is_signed && t0 == st => {}
+                _ => return None,
+            }
+            insts.push(inst);
+            srcs.push(a);
+        }
+        let narrow_vt = src_ty?.by(vals.len() as u32)?;
+        if narrow_vt.bytes() != 16 {
+            return None;
+        }
+        let inner = self.pack(&srcs, depth + 1)?;
+        let (_, ngathers) = pack_ops_gathers(&inner);
+        if ngathers > 0 {
+            return None;
+        }
+        self.tree.extend(insts.iter().copied());
+        Some(PairPack::Widen {
+            inner,
+            narrow_vt,
+            signed: signed?,
+        })
+    }
+
+    fn analyze_pair(mut self, run: &[&StoreInfo]) -> Option<(PairPack, Type)> {
+        let vals: Vec<Value> = run
+            .iter()
+            .map(|s| self.func.dfg.resolve_aliases(s.val))
+            .collect();
+        // Require every stored value to be consumed only by the group stores.
+        for &v in &vals {
+            if self.uses.iter(v.index()).any(|u| !self.members.contains(&u)) {
+                return None;
+            }
+        }
+        if !self.avail(run[0].arg) {
+            return None;
+        }
+        let (p, has_widen) = self.pack_pair(&vals, 0)?;
+        if !has_widen {
+            return None;
+        }
+        let first_pos = run.iter().map(|s| s.pos).min().unwrap();
+        let last_pos = run.iter().map(|s| s.pos).max().unwrap();
+        for pp in first_pos + 1..last_pos {
+            let i = self.insts[pp];
+            if self.members.contains(&i) || !side_effecting(self.func, i) {
+                continue;
+            }
+            if self.tloads.iter().any(|&(t, ..)| t == i) {
+                continue;
+            }
+            let Some((il, isz, is_store)) = self.inst_lin(i) else {
+                return None;
+            };
+            for s in run {
+                let sl: Lin = (s.key.clone(), s.off);
+                if !self.mem_disjoint(i, &il, isz, s.inst, &sl, i64::from(s.ty.bytes())) {
+                    return None;
+                }
+            }
+            if is_store && pp >= self.emit {
+                let tloads = self.tloads.clone();
+                for &(li, lp, ref la, le) in &tloads {
+                    if lp > pp && !self.mem_disjoint(i, &il, isz, li, la, le) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let empty_ext: FxHashSet<Inst> = FxHashSet::default();
+        let mut dead: Option<FxHashSet<Inst>> = None;
+        let tloads = self.tloads.clone();
+        for &(li, lp, ref la, le) in &tloads {
+            for s in run {
+                let se = i64::from(s.ty.bytes());
+                let sl: Lin = (s.key.clone(), s.off);
+                if self.mem_disjoint(li, la, le, s.inst, &sl, se) {
+                    continue;
+                }
+                if s.pos < lp {
+                    return None;
+                }
+                if lp > self.emit {
+                    let d = dead.get_or_insert_with(|| self.dead_tree(&empty_ext));
+                    if !d.contains(&li) {
+                        return None;
+                    }
+                }
+            }
+        }
+        if self.min_load != usize::MAX {
+            for pp in self.min_load + 1..self.emit {
+                let i = self.insts[pp];
+                if self.members.contains(&i) || !writer(self.func, i) {
+                    continue;
+                }
+                let Some((il, isz, true)) = self.inst_lin(i) else {
+                    return None;
+                };
+                for &(li, lp, ref la, le) in &tloads {
+                    if lp < pp && !self.mem_disjoint(i, &il, isz, li, la, le) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let half_lanes = (vals.len() / 2) as u32;
+        Some((p, run[0].ty.by(half_lanes)?))
+    }
+}
+
+/// `PLIRON_SLP_WIDEN2`: 32-byte (2-vector) packed store tree with half-width
+/// widening (`i8x16 -> 2x i16x8`, `i16x8 -> 2x i32x4`, `i32x4 -> 2x i64x2`).
+enum PairPack {
+    LoadPair {
+        base: Value,
+        off: i64,
+        flags: MemFlagsData,
+    },
+    Widen {
+        inner: Pack,
+        narrow_vt: Type,
+        signed: bool,
+    },
+    Splat(Value),
+    VConstPair(Vec<u8>, Vec<u8>),
+    Op {
+        op: Opcode,
+        args: Vec<PairPack>,
+    },
+}
+
+fn emit_pair(pos: &mut FuncCursor, vt: Type, p: &PairPack) -> (Value, Value) {
+    match p {
+        PairPack::LoadPair { base, off, flags } => {
+            let fl = wide_flags(*flags);
+            let lo = pos.ins().load(vt, fl, *base, *off as i32);
+            let hi = pos.ins().load(vt, fl, *base, (*off + 16) as i32);
+            (lo, hi)
+        }
+        PairPack::Widen {
+            inner,
+            narrow_vt,
+            signed,
+        } => {
+            let v = emit_pack(pos, *narrow_vt, inner, None);
+            if *signed {
+                (pos.ins().swiden_low(v), pos.ins().swiden_high(v))
+            } else {
+                (pos.ins().uwiden_low(v), pos.ins().uwiden_high(v))
+            }
+        }
+        PairPack::Splat(val) => {
+            let v = pos.ins().splat(vt, *val);
+            (v, v)
+        }
+        PairPack::VConstPair(lo_b, hi_b) => {
+            let lh = pos.func.dfg.constants.insert(lo_b.clone().into());
+            let hh = pos.func.dfg.constants.insert(hi_b.clone().into());
+            (pos.ins().vconst(vt, lh), pos.ins().vconst(vt, hh))
+        }
+        PairPack::Op { op, args } => {
+            let mut lo_args = SmallVec::<[Value; 3]>::with_capacity(args.len());
+            let mut hi_args = SmallVec::<[Value; 3]>::with_capacity(args.len());
+            for a in args {
+                let (l, h) = emit_pair(pos, vt, a);
+                lo_args.push(l);
+                hi_args.push(h);
+            }
+            (emit_op(pos, *op, &lo_args), emit_op(pos, *op, &hi_args))
+        }
     }
 }
 
@@ -6778,6 +7351,7 @@ fn acc_plan(
                 tree: FxHashSet::default(),
                 na,
                 ps_iso: &mut ps_iso,
+                slot_derived: FxHashMap::default(),
                 acc_params: is_sel.then_some(ps.as_slice()),
                 cmp64,
                 used_acc_param: false,
