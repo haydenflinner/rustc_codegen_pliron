@@ -667,10 +667,17 @@ pub struct RootSet {
     set: FxHashSet<Root>,
     v: Vec<bool>,
     s: Vec<bool>,
+    /// PLIRON (`PLIRON_LOADFWD_LOADADD`): maps each load-only dynamic-offset
+    /// `iadd` result `Root::V(res)` to its single underlying `cand` root `r`,
+    /// so stores through `r` still kill cached reads through `res`.
+    dyn_owner: FxHashMap<Root, Root>,
 }
 
 impl RootSet {
     pub fn new(set: FxHashSet<Root>) -> Self {
+        Self::with_dyn_owner(set, FxHashMap::default())
+    }
+    pub fn with_dyn_owner(set: FxHashSet<Root>, dyn_owner: FxHashMap<Root, Root>) -> Self {
         use cranelift_codegen::entity::EntityRef as _;
         let (mut v, mut s) = (Vec::new(), Vec::new());
         for r in &set {
@@ -683,7 +690,7 @@ impl RootSet {
             }
             t[i] = true;
         }
-        RootSet { set, v, s }
+        RootSet { set, v, s, dyn_owner }
     }
     #[inline]
     pub fn contains(&self, r: &Root) -> bool {
@@ -704,6 +711,11 @@ impl RootSet {
 /// Membership for [`may_write_iso`], which takes either kind of set.
 pub trait RootMember {
     fn has(&self, r: &Root) -> bool;
+    /// Whether `child` is a load-only dynamic-offset `iadd` derived from
+    /// `owner` (`PLIRON_LOADFWD_LOADADD`).
+    fn owns(&self, _child: &Root, _owner: &Root) -> bool {
+        false
+    }
 }
 
 impl RootMember for FxHashSet<Root> {
@@ -715,6 +727,9 @@ impl RootMember for FxHashSet<Root> {
 impl RootMember for RootSet {
     fn has(&self, r: &Root) -> bool {
         self.contains(r)
+    }
+    fn owns(&self, child: &Root, owner: &Root) -> bool {
+        !self.dyn_owner.is_empty() && self.dyn_owner.get(child) == Some(owner)
     }
 }
 
@@ -1660,9 +1675,16 @@ fn kill_inner(
     let r_is_shel = iso.contains(&r) || ncc.contains(&r);
     if r_is_shel {
         // Every entry with `r2 != r` is unconditionally sheltered by `r`
-        // itself; same-root entries survive iff disjoint.
+        // itself unless `r2` is a load-only dynamic-offset `iadd` derived
+        // from `r` (`PLIRON_LOADFWD_LOADADD`); same-root entries survive
+        // iff disjoint.
+        let has_dyn = !iso.dyn_owner.is_empty();
         av.retain(|&(r2, o2, t2), _| {
-            r2 != r || o2 >= hi || o >= o2.saturating_add(i64::from(t2.bytes()))
+            if r2 == r {
+                o2 >= hi || o >= o2.saturating_add(i64::from(t2.bytes()))
+            } else {
+                !has_dyn || iso.dyn_owner.get(&r2) != Some(&r)
+            }
         });
         return;
     }
@@ -1888,6 +1910,128 @@ fn lf_dump() -> bool {
     LF_DUMP.with(|c| c.get())
 }
 
+/// PLIRON (`PLIRON_LOADFWD_LOADADD=1`, opt-in): compute load-only dynamic-offset
+/// `iadd` results and their unique owning `cand` root. A value `res` is kept
+/// iff every use of `res` is a `Load` address operand, `Icmp`, or another kept
+/// `Iadd`, `res` is not itself a `noalias` stop name, and at most one `cand`
+/// root flows into `res`. Linear in instruction count.
+fn load_only_dyn_owners(
+    func: &Function,
+    noalias: &FxHashSet<Value>,
+    ps: &VMap<Value>,
+    cand: &FxHashSet<Root>,
+) -> FxHashMap<Root, Root> {
+    let mut iadd_uses: FxHashMap<Value, Vec<Value>> = FxHashMap::default();
+    let mut bad: FxHashSet<Value> = FxHashSet::default();
+    let mut iadd_insts: Vec<(Inst, Value, [Value; 2])> = Vec::new();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            let data = &func.dfg.insts[i];
+            let nargs = func.dfg.inst_args(i).len();
+            if let InstructionData::Binary {
+                opcode: Opcode::Iadd,
+                args,
+            } = *data
+            {
+                let res = func.dfg.resolve_aliases(func.dfg.first_result(i));
+                if noalias.contains(&res) {
+                    bad.insert(res);
+                } else {
+                    iadd_insts.push((i, res, args));
+                }
+            }
+            for (k, v) in func.dfg.inst_values(i).enumerate() {
+                let vr = func.dfg.resolve_aliases(v);
+                let ok_use = match *data {
+                    InstructionData::Load { .. } => k == 0,
+                    InstructionData::Binary {
+                        opcode: Opcode::Iadd,
+                        ..
+                    } if k < nargs => true,
+                    InstructionData::IntCompare { .. } => true,
+                    _ => false,
+                };
+                if !ok_use {
+                    bad.insert(vr);
+                } else if let InstructionData::Binary {
+                    opcode: Opcode::Iadd,
+                    ..
+                } = *data
+                    && k < nargs
+                {
+                    let res = func.dfg.resolve_aliases(func.dfg.first_result(i));
+                    iadd_uses.entry(vr).or_default().push(res);
+                }
+            }
+        }
+    }
+    // Propagate `bad` backwards from non-load uses through `Iadd` operands.
+    let mut work: Vec<Value> = bad.iter().copied().collect();
+    let mut rev_iadd: FxHashMap<Value, Vec<Value>> = FxHashMap::default();
+    for &(_, res, args) in &iadd_insts {
+        if !bad.contains(&res) {
+            let d = rev_iadd.entry(res).or_default();
+            for a in args {
+                d.push(func.dfg.resolve_aliases(a));
+            }
+        }
+    }
+    // Wait: backwards propagation means if `res` is bad, its `iadd` inputs
+    // become bad too. Build `child -> parent` map cleanly above via `iadd_uses`.
+    while let Some(v) = work.pop() {
+        if let Some(parents) = rev_iadd.remove(&v) {
+            for p in parents {
+                if bad.insert(p) {
+                    work.push(p);
+                }
+            }
+        }
+    }
+    // Forward owner propagation from `cand` roots into surviving `Iadd` results.
+    let mut owner: FxHashMap<Value, Option<Root>> = FxHashMap::default();
+    let mut q: Vec<(Value, Root)> = Vec::new();
+    let mut seed = |v: Value, r: Root, owner: &mut FxHashMap<Value, Option<Root>>, q: &mut Vec<(Value, Root)>| {
+        if bad.contains(&v) {
+            return;
+        }
+        match owner.get(&v) {
+            None => {
+                owner.insert(v, Some(r));
+                q.push((v, r));
+            }
+            Some(Some(old)) if *old == r => {}
+            Some(_) => {
+                owner.insert(v, None);
+            }
+        }
+    };
+    for &(_, res, args) in &iadd_insts {
+        if bad.contains(&res) {
+            continue;
+        }
+        for a in args {
+            let (r, _) = norm_root(func, ps, noalias, a);
+            if cand.contains(&r) {
+                seed(res, r, &mut owner, &mut q);
+            }
+        }
+    }
+    while let Some((v, r)) = q.pop() {
+        if owner.get(&v) != Some(&Some(r)) {
+            continue;
+        }
+        if let Some(users) = iadd_uses.get(&v) {
+            for &u in users {
+                seed(u, r, &mut owner, &mut q);
+            }
+        }
+    }
+    owner
+        .into_iter()
+        .filter_map(|(v, o)| o.map(|r| (Root::V(v), r)))
+        .collect()
+}
+
 pub fn isolated_escapes_x(
     func: &Function,
     noalias: &FxHashSet<Value>,
@@ -1909,13 +2053,64 @@ pub fn isolated_escapes_x(
     if crate::pass_enabled("PLIRON_FWD_SLOTS") {
         cand.extend(func.sized_stack_slots.keys().map(Root::S));
     }
+    isolated_escapes_dyn(func, noalias, ps, nocap, cand, trap_benign, false).0
+}
+
+fn isolated_escapes_with_dyn(
+    func: &Function,
+    noalias: &FxHashSet<Value>,
+    ps: &VMap<Value>,
+    nocap: &FxHashMap<(Inst, u32), u64>,
+    scoped: &FxHashSet<Value>,
+    trap_benign: bool,
+    loadadd: bool,
+) -> (
+    (
+        FxHashSet<Root>,
+        FxHashMap<Root, Vec<Block>>,
+        FxHashSet<Root>,
+    ),
+    FxHashMap<Root, Root>,
+) {
+    let mut cand: FxHashSet<Root> = noalias
+        .iter()
+        .filter(|&v| !scoped.contains(v))
+        .map(|&v| Root::V(v))
+        .collect();
+    if crate::pass_enabled("PLIRON_FWD_SLOTS") {
+        cand.extend(func.sized_stack_slots.keys().map(Root::S));
+    }
+    isolated_escapes_dyn(func, noalias, ps, nocap, cand, trap_benign, loadadd)
+}
+
+fn isolated_escapes_dyn(
+    func: &Function,
+    noalias: &FxHashSet<Value>,
+    ps: &VMap<Value>,
+    nocap: &FxHashMap<(Inst, u32), u64>,
+    cand: FxHashSet<Root>,
+    trap_benign: bool,
+    loadadd: bool,
+) -> (
+    (
+        FxHashSet<Root>,
+        FxHashMap<Root, Vec<Block>>,
+        FxHashSet<Root>,
+    ),
+    FxHashMap<Root, Root>,
+) {
     let mut escapes: FxHashMap<Root, Vec<Block>> = FxHashMap::default();
     // Escaped roots with at least one *unbounded* escape — every use we
     // can't prove leaves no lasting alias.
     let mut ncc_bad: FxHashSet<Root> = FxHashSet::default();
     if cand.is_empty() {
-        return (cand, escapes, ncc_bad);
+        return ((cand, escapes, ncc_bad), FxHashMap::default());
     }
+    let dyn_owner = if loadadd {
+        load_only_dyn_owners(func, noalias, ps, &cand)
+    } else {
+        FxHashMap::default()
+    };
     // `root` is deterministic for the whole scan; the same address value
     // shows up at many use sites (visitor bodies re-read one pointer at
     // every field), so memoize it rather than re-peeling each time.
@@ -2025,8 +2220,9 @@ pub fn isolated_escapes_x(
                         opcode: Opcode::Iadd,
                         ..
                     } => {
-                        let res = func.dfg.first_result(i);
+                        let res = func.dfg.resolve_aliases(func.dfg.first_result(i));
                         rt(func, res).0 == r
+                            || (loadadd && dyn_owner.get(&Root::V(res)) == Some(&r))
                     }
                     _ if data.opcode().is_call() => false,
                     _ => k >= nargs && fwd(k - nargs),
@@ -2068,7 +2264,7 @@ pub fn isolated_escapes_x(
         .into_iter()
         .filter(|r| !escapes.contains_key(r))
         .collect();
-    (iso, escapes, ncc)
+    ((iso, escapes, ncc), dyn_owner)
 }
 
 /// Function-local `captures(none)` for licm's `noalias` shelter — the
@@ -3577,10 +3773,11 @@ pub fn run_deref(
     // `assert!` message, so rustc keeps each in a slot and every use
     // reloads it; the slots escape only into the panic's arguments.
     let trap_benign = pliron_cfg::env_is("PLIRON_ESC_TRAP", "1");
-    let (iso, _escapes, ncc) = pliron_cfg::asite!("lf::iso", || {
-        isolated_escapes_x(func, noalias, ps, cfrozen, nocap, scoped_na, trap_benign)
+    let loadadd = pliron_cfg::env_is("PLIRON_LOADFWD_LOADADD", "1");
+    let ((iso, _escapes, ncc), dyn_owner) = pliron_cfg::asite!("lf::iso", || {
+        isolated_escapes_with_dyn(func, noalias, ps, nocap, scoped_na, trap_benign, loadadd)
     });
-    let (iso, ncc) = (RootSet::new(iso), RootSet::new(ncc));
+    let (iso, ncc) = (RootSet::with_dyn_owner(iso, dyn_owner), RootSet::new(ncc));
     // `PLIRON_LOADFWD_SLOTPROV=1`: consult `slotprov` for stack slots
     // whose only non-benign uses are dynamic-offset `load`/`store`s
     // (e.g. a vector scratch slot shared with a dynamic-index tail loop).
@@ -4091,8 +4288,10 @@ fn kill_st(
     // track): `st` must agree with the `out` availability sets or
     // `end_val`'s `St::In` lookup finds a loc `st` dropped.
     let shel = |x: &Root| iso.contains(x) || ncc.contains(x);
+    let has_dyn = !iso.dyn_owner.is_empty();
     st.retain(|&(r2, o2, t2), _| match (r, r2) {
         _ if r == r2 => o2 >= o.saturating_add(n) || o >= o2.saturating_add(i64::from(t2.bytes())),
+        _ if has_dyn && iso.dyn_owner.get(&r2) == Some(&r) => false,
         (Root::S(_), Root::S(_)) => true,
         _ => {
             shel(&r)
@@ -4130,6 +4329,9 @@ pub(crate) fn may_write_iso(
     ncc: &impl RootMember,
 ) -> bool {
     let shel = |x: &Root| iso.has(x) || ncc.has(x);
+    if iso.owns(&l.0, &w.0) {
+        return true;
+    }
     if w.0 != l.0 && (shel(&w.0) || shel(&l.0)) {
         return false;
     }
