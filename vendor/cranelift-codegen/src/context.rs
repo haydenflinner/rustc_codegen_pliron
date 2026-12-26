@@ -258,6 +258,7 @@ impl Context {
         ));
         if opt_level != OptLevel::None {
             self.latch_eq_shift();
+            self.latch_eq_inv();
             self.guard_hoist();
             self.cold_join_param_proj();
             self.join_shift_unpack();
@@ -1796,6 +1797,632 @@ impl Context {
                 let vn_e = block_uses.entry(v_next).or_insert(0);
                 *vn_e = vn_e.saturating_add(1).min(3);
                 cmps_by_x.remove(&x);
+            }
+        }
+    }
+
+    /// PLIRON (`PLIRON_LATCH_EQ_INV`, opt-in): shift a loop-header pre-bump
+    /// equality compare `icmp eq/ne(x, end)` to `icmp eq/ne(x ± K, end ± K)`
+    /// when `x` is bumped by constant `K` in the header, all other uses of
+    /// `x` in the header precede both the bump and the compare (e.g. a load
+    /// `[x]` before `x_next = iadd(x, K)`), `x` is dead on exit, and `end` is
+    /// loop-invariant (either a dominating value outside the loop, a constant,
+    /// or a loop-invariant header parameter whose only other uses are
+    /// self-passing back-edges). Modular `2^W` addition/subtraction by a
+    /// constant is a bijection so `Equal`/`NotEqual` are bit-exact with no
+    /// overflow assumptions, while `x` now dies at `x ± K` — exposing AArch64
+    /// post-index `ldr [x], #K` and eliminating the back-edge pointer copy.
+    fn latch_eq_inv(&mut self) {
+        use crate::cursor::{Cursor, FuncCursor};
+        use crate::ir::condcodes::IntCC;
+        use crate::ir::{
+            Block, BlockArg, BlockCall, Inst, InstBuilder, InstructionData, Opcode, Type, Value,
+            ValueDef,
+        };
+        use crate::{FxHashMap, FxHashSet};
+        use cranelift_entity::SecondaryMap;
+        use smallvec::SmallVec;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_LATCH_EQ_INV").as_deref() == Ok("1")) {
+            return;
+        }
+        if self.func.layout.num_blocks() == 0 {
+            return;
+        }
+        self.compute_cfg();
+        self.compute_domtree();
+        self.compute_loop_analysis();
+
+        let mut reducible_loop: SecondaryMap<crate::loop_analysis::Loop, bool> =
+            SecondaryMap::with_default(true);
+        for b in self.func.layout.blocks() {
+            if !self.domtree.is_reachable(b) {
+                continue;
+            }
+            let mut opt_lp = self.loop_analysis.innermost_loop(b);
+            while let Some(lp) = opt_lp {
+                let h = self.loop_analysis.loop_header(lp);
+                if b != h && !self.domtree.block_dominates(h, b) {
+                    reducible_loop[lp] = false;
+                }
+                opt_lp = self.loop_analysis.loop_parent(lp);
+            }
+        }
+
+        let mut global_uses: SecondaryMap<Value, u16> =
+            SecondaryMap::with_capacity(self.func.dfg.num_values());
+        let mut use_blocks: SecondaryMap<Value, SmallVec<[Block; 4]>> =
+            SecondaryMap::with_capacity(self.func.dfg.num_values());
+        for b in self.func.layout.blocks() {
+            if !self.domtree.is_reachable(b) {
+                continue;
+            }
+            for i in self.func.layout.block_insts(b) {
+                for v in self.func.dfg.inst_values(i) {
+                    let v = self.func.dfg.resolve_aliases(v);
+                    global_uses[v] = global_uses[v].saturating_add(1).min(65);
+                    if global_uses[v] <= 32 && !use_blocks[v].contains(&b) {
+                        use_blocks[v].push(b);
+                    }
+                }
+            }
+        }
+
+        let iconst_bits = |f: &crate::ir::Function, v: Value| -> Option<(Inst, u64)> {
+            let v = f.dfg.resolve_aliases(v);
+            let di = f.dfg.value_def(v).inst()?;
+            match f.dfg.insts[di] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => Some((di, imm.bits() as u64)),
+                _ => None,
+            }
+        };
+
+        let emit_shifted = |f: &mut crate::ir::Function,
+                            before: Inst,
+                            place_b: Block,
+                            val: Value,
+                            k_bits: u64,
+                            is_sub: bool,
+                            ty: Type,
+                            mask: u64,
+                            guses: &mut SecondaryMap<Value, u16>,
+                            ublks: &mut SecondaryMap<Value, SmallVec<[Block; 4]>>|
+         -> Value {
+            let val = f.dfg.resolve_aliases(val);
+            let delta = if is_sub {
+                0u64.wrapping_sub(k_bits)
+            } else {
+                k_bits
+            } & mask;
+            // Fold `iadd/isub(base, iconst c) ± k` when `val` is defined in
+            // `place_b` (so `base` is guaranteed to dominate `before`).
+            if let Some(di) = f.dfg.value_def(val).inst() {
+                match f.dfg.insts[di] {
+                    InstructionData::UnaryImm {
+                        opcode: Opcode::Iconst,
+                        imm,
+                    } => {
+                        let new_c = (imm.bits() as u64).wrapping_add(delta) & mask;
+                        return FuncCursor::new(f)
+                            .at_inst(before)
+                            .ins()
+                            .iconst(ty, new_c as i64);
+                    }
+                    InstructionData::Binary {
+                        opcode: op @ (Opcode::Iadd | Opcode::Isub),
+                        args: [a, b],
+                    } if f.layout.inst_block(di) == Some(place_b) => {
+                        let ra = f.dfg.resolve_aliases(a);
+                        let rb = f.dfg.resolve_aliases(b);
+                        let folded = if let Some((_, cb)) = iconst_bits(f, rb) {
+                            let new_off = if op == Opcode::Isub {
+                                delta.wrapping_sub(cb) & mask
+                            } else {
+                                cb.wrapping_add(delta) & mask
+                            };
+                            Some((ra, new_off))
+                        } else if op == Opcode::Iadd
+                            && let Some((_, ca)) = iconst_bits(f, ra)
+                        {
+                            Some((rb, ca.wrapping_add(delta) & mask))
+                        } else {
+                            None
+                        };
+                        if let Some((base, new_off)) = folded {
+                            if new_off == 0 {
+                                return base;
+                            }
+                            guses[base] = guses[base].saturating_add(1).min(65);
+                            if !ublks[base].contains(&place_b) {
+                                ublks[base].push(place_b);
+                            }
+                            let mut cur = FuncCursor::new(f).at_inst(before);
+                            let vc = cur.ins().iconst(ty, new_off as i64);
+                            return cur.ins().iadd(base, vc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            guses[val] = guses[val].saturating_add(1).min(65);
+            if !ublks[val].contains(&place_b) {
+                ublks[val].push(place_b);
+            }
+            let mut cur = FuncCursor::new(f).at_inst(before);
+            let vc = cur.ins().iconst(ty, k_bits as i64);
+            if is_sub {
+                cur.ins().isub(val, vc)
+            } else {
+                cur.ins().iadd(val, vc)
+            }
+        };
+
+        let mut mutated: FxHashSet<Value> = FxHashSet::default();
+        let blocks: Vec<Block> = self.func.layout.blocks().collect();
+        for b in blocks {
+            if !self.domtree.is_reachable(b) {
+                continue;
+            }
+            let Some(lp) = self.loop_analysis.innermost_loop(b) else {
+                continue;
+            };
+            if !reducible_loop[lp] || self.loop_analysis.loop_header(lp) != b {
+                continue;
+            }
+            let insts: Vec<Inst> = self.func.layout.block_insts(b).collect();
+            if insts.len() < 2 {
+                continue;
+            }
+            let mut uses_in_b: FxHashMap<Value, SmallVec<[usize; 4]>> = FxHashMap::default();
+            let mut pos_map: FxHashMap<Inst, usize> = FxHashMap::default();
+            for (idx, &inst) in insts.iter().enumerate() {
+                pos_map.insert(inst, idx);
+                for v in self.func.dfg.inst_values(inst) {
+                    let rv = self.func.dfg.resolve_aliases(v);
+                    uses_in_b.entry(rv).or_default().push(idx);
+                }
+            }
+            let term = *insts.last().unwrap();
+            let mut succs: SmallVec<[Block; 4]> = SmallVec::new();
+            for bc in self.func.dfg.insts[term]
+                .branch_destination(&self.func.dfg.jump_tables, &self.func.dfg.exception_tables)
+            {
+                let tb = bc.block(&self.func.dfg.value_lists);
+                if !succs.contains(&tb) {
+                    succs.push(tb);
+                }
+            }
+
+            // Collect candidate constant-step bumps `v_next = iadd/isub(x, K)`
+            // of header parameters `x` in `b`.
+            let mut bumps_by_x: FxHashMap<Value, (Inst, usize, Inst, u64, bool)> =
+                FxHashMap::default();
+            for (next_idx, &next_inst) in insts.iter().enumerate() {
+                if self.func.dfg.inst_results(next_inst).len() != 1 {
+                    continue;
+                }
+                let InstructionData::Binary {
+                    opcode: op @ (Opcode::Iadd | Opcode::Isub),
+                    args: [na, nb],
+                } = self.func.dfg.insts[next_inst]
+                else {
+                    continue;
+                };
+                let rna = self.func.dfg.resolve_aliases(na);
+                let rnb = self.func.dfg.resolve_aliases(nb);
+                if rna == rnb {
+                    continue;
+                }
+                let cand = if matches!(self.func.dfg.value_def(rna), ValueDef::Param(pb, _) if pb == b)
+                    && let Some((ki, kb)) = iconst_bits(&self.func, rnb)
+                {
+                    Some((rna, ki, kb, op == Opcode::Isub))
+                } else if op == Opcode::Iadd
+                    && matches!(self.func.dfg.value_def(rnb), ValueDef::Param(pb, _) if pb == b)
+                    && let Some((ki, kb)) = iconst_bits(&self.func, rna)
+                {
+                    Some((rnb, ki, kb, false))
+                } else {
+                    None
+                };
+                let Some((x, ki, kb, is_sub)) = cand else {
+                    continue;
+                };
+                let ty = self.func.dfg.value_type(x);
+                if !ty.is_int() || ty.is_vector() || ty.bits() > 64 {
+                    continue;
+                }
+                let mask = if ty.bits() == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << ty.bits()) - 1
+                };
+                if (kb & mask) == 0 {
+                    continue;
+                }
+                bumps_by_x
+                    .entry(x)
+                    .or_insert((next_inst, next_idx, ki, kb, is_sub));
+            }
+            if bumps_by_x.is_empty() {
+                continue;
+            }
+
+            let dead_on_exit = |f: &crate::ir::Function,
+                                dt: &crate::dominator_tree::DominatorTree,
+                                la: &crate::loop_analysis::LoopAnalysis,
+                                guses: &SecondaryMap<Value, u16>,
+                                ublks: &SecondaryMap<Value, SmallVec<[Block; 4]>>,
+                                x: Value,
+                                local_count: usize|
+             -> bool {
+                if (guses[x] as usize) == local_count || succs.is_empty() {
+                    return true;
+                }
+                if guses[x] > 32 {
+                    return false;
+                }
+                let ValueDef::Param(db, _) = f.dfg.value_def(x) else {
+                    return false;
+                };
+                for &ub in &ublks[x] {
+                    if ub == b {
+                        continue;
+                    }
+                    for &s in &succs {
+                        if s == db || !dt.block_dominates(db, s) {
+                            continue;
+                        }
+                        let mut separated = false;
+                        let mut opt_lp = la.innermost_loop(db);
+                        while let Some(l) = opt_lp {
+                            if reducible_loop[l]
+                                && la.is_in_loop(ub, l)
+                                && !la.is_in_loop(s, l)
+                            {
+                                separated = true;
+                                break;
+                            }
+                            opt_lp = la.loop_parent(l);
+                        }
+                        if !separated {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+
+            let mut moved_insts = false;
+            for (cmp_idx, &cmp_inst) in insts.iter().enumerate() {
+                if moved_insts {
+                    break;
+                }
+                let InstructionData::IntCompare {
+                    opcode: Opcode::Icmp,
+                    cond: cc @ (IntCC::Equal | IntCC::NotEqual),
+                    args: [ca, cb],
+                } = self.func.dfg.insts[cmp_inst]
+                else {
+                    continue;
+                };
+                let ra = self.func.dfg.resolve_aliases(ca);
+                let rb = self.func.dfg.resolve_aliases(cb);
+                if ra == rb {
+                    continue;
+                }
+                let pair = if bumps_by_x.contains_key(&ra) && !mutated.contains(&ra) && !mutated.contains(&rb) {
+                    Some((ra, rb))
+                } else if bumps_by_x.contains_key(&rb) && !mutated.contains(&rb) && !mutated.contains(&ra) {
+                    Some((rb, ra))
+                } else {
+                    None
+                };
+                let Some((x, end)) = pair else {
+                    continue;
+                };
+                let Some(&(next_inst, next_idx, k_inst, k_bits, is_sub)) = bumps_by_x.get(&x) else {
+                    continue;
+                };
+                if cmp_inst == next_inst {
+                    continue;
+                }
+                let Some(u_list) = uses_in_b.get(&x) else {
+                    continue;
+                };
+                // Every use of `x` in `b` other than `cmp_inst` and `next_inst`
+                // must precede both so `x` dies at `next_inst` once rewritten.
+                let cutoff = next_idx.min(cmp_idx);
+                let mut cmp_hits = 0usize;
+                let mut next_hits = 0usize;
+                let mut order_ok = true;
+                for &u in u_list {
+                    if u == cmp_idx {
+                        cmp_hits += 1;
+                    } else if u == next_idx {
+                        next_hits += 1;
+                    } else if u >= cutoff {
+                        order_ok = false;
+                        break;
+                    }
+                }
+                if !order_ok || cmp_hits != 1 || next_hits != 1 {
+                    continue;
+                }
+                if !dead_on_exit(
+                    &self.func,
+                    &self.domtree,
+                    &self.loop_analysis,
+                    &global_uses,
+                    &use_blocks,
+                    x,
+                    u_list.len(),
+                ) {
+                    continue;
+                }
+                let ty = self.func.dfg.value_type(x);
+                let mask = if ty.bits() == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << ty.bits()) - 1
+                };
+                let v_next = self.func.dfg.first_result(next_inst);
+
+                // Classify `end`: constant, dominating value outside `lp`, or
+                // loop-invariant header parameter of `b`.
+                enum EndPlan {
+                    Const(u64),
+                    Dom(Block),
+                    HeaderParam(usize, SmallVec<[Block; 4]>),
+                }
+                let plan = if let Some((_, c_bits)) = iconst_bits(&self.func, end) {
+                    Some(EndPlan::Const(c_bits))
+                } else {
+                    match self.func.dfg.value_def(end) {
+                        ValueDef::Param(pb, end_pidx) if pb == b => {
+                            let mut entry_preds: SmallVec<[Block; 4]> = SmallVec::new();
+                            let mut backedge_uses = 0usize;
+                            let mut ok = true;
+                            for pred in self.cfg.pred_iter(b) {
+                                let pb_src = pred.block;
+                                if !self.domtree.is_reachable(pb_src) {
+                                    continue;
+                                }
+                                let Some(pterm) = self.func.layout.last_inst(pb_src) else {
+                                    ok = false;
+                                    break;
+                                };
+                                if !matches!(
+                                    self.func.dfg.insts[pterm].opcode(),
+                                    Opcode::Jump | Opcode::Brif
+                                ) {
+                                    ok = false;
+                                    break;
+                                }
+                                let in_lp = self.loop_analysis.is_in_loop(pb_src, lp);
+                                for bc in self.func.dfg.insts[pterm].branch_destination(
+                                    &self.func.dfg.jump_tables,
+                                    &self.func.dfg.exception_tables,
+                                ) {
+                                    if bc.block(&self.func.dfg.value_lists) != b {
+                                        continue;
+                                    }
+                                    match bc.args(&self.func.dfg.value_lists).nth(end_pidx) {
+                                        Some(BlockArg::Value(v)) => {
+                                            if in_lp {
+                                                if self.func.dfg.resolve_aliases(v) != end {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                                backedge_uses += 1;
+                                            }
+                                        }
+                                        _ => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !ok {
+                                    break;
+                                }
+                                if !in_lp && !entry_preds.contains(&pb_src) {
+                                    entry_preds.push(pb_src);
+                                }
+                            }
+                            if ok
+                                && !entry_preds.is_empty()
+                                && (global_uses[end] as usize) == 1 + backedge_uses
+                            {
+                                Some(EndPlan::HeaderParam(end_pidx, entry_preds))
+                            } else {
+                                None
+                            }
+                        }
+                        def => {
+                            let end_b = match def {
+                                ValueDef::Param(pb, _) => Some(pb),
+                                ValueDef::Result(di, _) => self.func.layout.inst_block(di),
+                                ValueDef::Union(..) => None,
+                            };
+                            if let Some(end_b) = end_b
+                                && !self.loop_analysis.is_in_loop(end_b, lp)
+                                && self.domtree.block_dominates(end_b, b)
+                            {
+                                let mut entry_preds: SmallVec<[Block; 4]> = SmallVec::new();
+                                for pred in self.cfg.pred_iter(b) {
+                                    if self.domtree.is_reachable(pred.block)
+                                        && !self.loop_analysis.is_in_loop(pred.block, lp)
+                                        && !entry_preds.contains(&pred.block)
+                                    {
+                                        entry_preds.push(pred.block);
+                                    }
+                                }
+                                let place_b = if entry_preds.len() == 1
+                                    && self.domtree.block_dominates(end_b, entry_preds[0])
+                                {
+                                    Some(entry_preds[0])
+                                } else {
+                                    self.domtree.idom(b).filter(|&id| {
+                                        !self.loop_analysis.is_in_loop(id, lp)
+                                            && self.domtree.block_dominates(end_b, id)
+                                    })
+                                };
+                                place_b.and_then(|pb| {
+                                    let pterm = self.func.layout.last_inst(pb)?;
+                                    matches!(
+                                        self.func.dfg.insts[pterm].opcode(),
+                                        Opcode::Jump | Opcode::Brif | Opcode::BrTable
+                                    )
+                                    .then_some(EndPlan::Dom(pb))
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                };
+                let Some(plan) = plan else {
+                    continue;
+                };
+
+                if cmp_idx < next_idx {
+                    if let Some(&k_pos) = pos_map.get(&k_inst)
+                        && k_pos > cmp_idx
+                    {
+                        self.func.layout.remove_inst(k_inst);
+                        self.func.layout.insert_inst(k_inst, cmp_inst);
+                    }
+                    self.func.layout.remove_inst(next_inst);
+                    self.func.layout.insert_inst(next_inst, cmp_inst);
+                    moved_insts = true;
+                }
+
+                let new_rhs = match plan {
+                    EndPlan::Const(c_bits) => {
+                        let new_c = if is_sub {
+                            c_bits.wrapping_sub(k_bits) & mask
+                        } else {
+                            c_bits.wrapping_add(k_bits) & mask
+                        };
+                        FuncCursor::new(&mut self.func)
+                            .at_inst(cmp_inst)
+                            .ins()
+                            .iconst(ty, new_c as i64)
+                    }
+                    EndPlan::Dom(place_b) => {
+                        let pterm = self.func.layout.last_inst(place_b).unwrap();
+                        emit_shifted(
+                            &mut self.func,
+                            pterm,
+                            place_b,
+                            end,
+                            k_bits,
+                            is_sub,
+                            ty,
+                            mask,
+                            &mut global_uses,
+                            &mut use_blocks,
+                        )
+                    }
+                    EndPlan::HeaderParam(end_pidx, entry_preds) => {
+                        for pre in entry_preds {
+                            let pterm = self.func.layout.last_inst(pre).unwrap();
+                            match self.func.dfg.insts[pterm] {
+                                InstructionData::Jump {
+                                    opcode,
+                                    destination,
+                                } => {
+                                    if destination.block(&self.func.dfg.value_lists) == b {
+                                        let mut new_args: Vec<BlockArg> =
+                                            destination.args(&self.func.dfg.value_lists).collect();
+                                        if let BlockArg::Value(arg_in) = new_args[end_pidx] {
+                                            let shifted = emit_shifted(
+                                                &mut self.func,
+                                                pterm,
+                                                pre,
+                                                arg_in,
+                                                k_bits,
+                                                is_sub,
+                                                ty,
+                                                mask,
+                                                &mut global_uses,
+                                                &mut use_blocks,
+                                            );
+                                            new_args[end_pidx] = BlockArg::Value(shifted);
+                                            let nb = BlockCall::new(
+                                                b,
+                                                new_args.into_iter(),
+                                                &mut self.func.dfg.value_lists,
+                                            );
+                                            self.func.dfg.insts[pterm] = InstructionData::Jump {
+                                                opcode,
+                                                destination: nb,
+                                            };
+                                        }
+                                    }
+                                }
+                                InstructionData::Brif {
+                                    opcode,
+                                    arg,
+                                    mut blocks,
+                                } => {
+                                    let mut changed = false;
+                                    for slot in &mut blocks {
+                                        if slot.block(&self.func.dfg.value_lists) == b {
+                                            let mut new_args: Vec<BlockArg> =
+                                                slot.args(&self.func.dfg.value_lists).collect();
+                                            if let BlockArg::Value(arg_in) = new_args[end_pidx] {
+                                                let shifted = emit_shifted(
+                                                    &mut self.func,
+                                                    pterm,
+                                                    pre,
+                                                    arg_in,
+                                                    k_bits,
+                                                    is_sub,
+                                                    ty,
+                                                    mask,
+                                                    &mut global_uses,
+                                                    &mut use_blocks,
+                                                );
+                                                new_args[end_pidx] = BlockArg::Value(shifted);
+                                                *slot = BlockCall::new(
+                                                    b,
+                                                    new_args.into_iter(),
+                                                    &mut self.func.dfg.value_lists,
+                                                );
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                    if changed {
+                                        self.func.dfg.insts[pterm] = InstructionData::Brif {
+                                            opcode,
+                                            arg,
+                                            blocks,
+                                        };
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        end
+                    }
+                };
+
+                self.func.dfg.insts[cmp_inst] = InstructionData::IntCompare {
+                    opcode: Opcode::Icmp,
+                    cond: cc,
+                    args: [v_next, new_rhs],
+                };
+                mutated.insert(x);
+                mutated.insert(end);
+                mutated.insert(v_next);
+                bumps_by_x.remove(&x);
             }
         }
     }

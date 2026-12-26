@@ -6125,3 +6125,19 @@ updated in place or a single-use arm with a multi-use mask. Test
 (`PLIRON_A64_BITBIF=0` off): arrow exact `1.0827x -> 1.0709x` (`-1.65M`
 across `Sum`/`Min`/`Max` nullable lanes), 9/9 popular crates flat or better,
 checksums equal.
+
+### `PLIRON_LATCH_EQ_INV`: shift pre-bump header equality compares against loop-invariant bounds
+
+`context.rs` (`Context::latch_eq_inv`, called right after `latch_eq_shift`).
+`latch_eq_shift` only shifted `icmp eq/ne(x, C)` when `C` was an `iconst` and
+`x` had exactly 2 uses in the block. Pointer-scanning loops with a pre-bump
+bound (e.g. `end = start + 31*16; ldr q, [p]; p_next = p + 16; ...; p != end`
+in arrow's `aggregate_nullable_lanes`) have 3 uses of `p` (`ldr`, `iadd`,
+`icmp`) and a loop-invariant `end` (either a dominating value outside the loop
+or a loop-invariant header parameter), blocking AArch64 post-index fusion and
+forcing a back-edge pointer `mov`. Under `PLIRON_LATCH_EQ_INV=1` (keyed in
+`stepcache.rs::VENDOR_KNOBS`), when all other uses of `x` precede the bump and
+compare and `x` is dead on exit, `icmp eq/ne(x, end)` rewrites to
+`icmp eq/ne(x ± K, end ± K)` with `end ± K` computed outside the loop (folding
+into existing `base + C` offsets when present). Opt-in. Test
+`pliron-clif-opt/tests/latch_eq_inv.rs`.
