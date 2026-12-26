@@ -6513,3 +6513,23 @@ Test `pliron-clif-opt/tests/shrinkwrap_retcall.rs`.
   (`-7.38M`, `rust-json 1.0631x -> 0.9702x`, `-4.91M`; `pulldown-cmark -203k`);
   popular-8 x86-64 `zstd -3.34M` (`-0.55%`), `httparse -200k`, `ripgrep -18k`,
   8/8 checksums equal, 0 regressions.
+
+### `PLIRON_X64_SELCARRY_MEM`: sink exact-width loads into `adc_of_cmp`/`sbb_of_cmp`
+
+`isa/x64/lower.isle`, `isa/x64/lower/isle.rs` (opt-in `=1`; keyed in
+`stepcache.rs::VENDOR_KNOBS`).
+Adds `selcarry_cmp` so `adc_of_cmp` / `sbb_of_cmp` sink a `sinkable_load_exact`
+on either side of an unsigned compare directly into `x64_cmp_mem_reg`
+(`cmp %r, (%mem)`) or `x64_cmp` (`cmp (%mem), %r`), matching `emit_cmp` rules
+13 and 32. Eliminates `movl (%p), %t; cmpl %piv, %t` in branchless partition
+loops such as `rayon::slice::sort::recurse`. Test
+`pliron-clif-opt/tests/x64_selcarry_mem.rs`.
+
+### `PLIRON_X64_BOR_SHL_LEA`: multi-use `(x << s) | k` -> `lea k(r), dst`
+
+`isa/x64/lower.isle`, `isa/x64/lower/isle.rs` (opt-in `=1`; keyed in
+`stepcache.rs::VENDOR_KNOBS`).
+Lowers `(bor ty (ishl _ _ s) k)` (and symmetric) for `ty` in `{i32, i64}` when
+the shifted value is multi-use and `0 < k < (1 << (s & (bits - 1)))` fits in
+positive `i32`, emitting non-destructive `lea k(r), dst` instead of `mov + or`.
+Test `pliron-clif-opt/tests/x64_bor_shl_lea.rs`.

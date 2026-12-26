@@ -1578,6 +1578,35 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         )
     }
 
+    /// pliron (`PLIRON_X64_SELCARRY_MEM=1`, opt-in): sink an exact-width load
+    /// directly into `adc_of_cmp`/`sbb_of_cmp`'s `cmp`.
+    #[inline]
+    fn pliron_x64_selcarry_mem(&mut self) -> bool {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_SELCARRY_MEM").as_deref() == Ok("1"));
+        *ON
+    }
+
+    /// pliron (`PLIRON_X64_BOR_SHL_LEA=1`, opt-in): lower multi-use
+    /// `(x << s) | k` with disjoint bits (`0 < k < (1 << s)`) to `lea k(r)`.
+    #[inline]
+    fn pliron_x64_bor_shl_lea(&mut self) -> bool {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_BOR_SHL_LEA").as_deref() == Ok("1"));
+        *ON
+    }
+
+    #[inline]
+    fn pliron_bor_shl_lea_disp(&mut self, ty: Type, s: u8, k: u64) -> Option<i32> {
+        let bits = ty.bits();
+        let sh = u32::from(s) & (bits - 1);
+        if sh == 0 || k == 0 || k > i32::MAX as u64 {
+            return None;
+        }
+        let max_k = if sh >= 64 { u64::MAX } else { (1u64 << sh) - 1 };
+        (k <= max_k).then_some(k as i32)
+    }
+
     /// pliron (`PLIRON_X64_SELCARRY`, default on, `=0` off): is `y` exactly
     /// `x + 1`?
     /// `y = iadd x, 1`, or `x = iadd b, k` and `y = iadd b, k + 1` with

@@ -127,14 +127,33 @@
 ;; `asm_consumes_flags_returns_gpr` rather than `x64_{adc,sbb}_paired`:
 ;; those yield `ConsumesFlagsReturnsResultWithProducer`, which
 ;; `with_flags` only pairs with a *result-returning* producer.
+(decl pure pliron_x64_selcarry_mem () bool)
+(extern constructor pliron_x64_selcarry_mem pliron_x64_selcarry_mem)
+
+;; pliron (`PLIRON_X64_SELCARRY_MEM=1`, opt-in): sink an exact-width load on
+;; either side of `adc_of_cmp`/`sbb_of_cmp` into `cmp r/m, reg` or `cmp reg, r/m`,
+;; matching `emit_cmp` rules 13/32 (saves `mov (%p), %t` per compare in
+;; branchless partition loops such as `rayon::slice::sort`).
+(decl selcarry_cmp (Type Value Value) ProducesFlags)
+(rule 2 (selcarry_cmp ty @ (ty_int (fits_in_64 _)) l @ (sinkable_load_exact sl) r)
+      (if-let true (pliron_x64_selcarry_mem))
+      (if-let true (pliron_not_iconst r))
+      (x64_cmp_mem_reg ty (sink_load_to_gpr_mem sl) (put_in_gpr r)))
+(rule 1 (selcarry_cmp ty @ (ty_int (fits_in_64 _)) l r @ (sinkable_load_exact sl))
+      (if-let true (pliron_x64_selcarry_mem))
+      (if-let true (pliron_not_iconst l))
+      (x64_cmp ty (put_in_gpr l) (sink_load_to_gpr_mem_imm sl)))
+(rule 0 (selcarry_cmp ty l r)
+      (x64_cmp ty l r))
+
 (decl adc_of_cmp (Type Value Value Value u32) Reg)
 (rule (adc_of_cmp ty l r x k)
-      (with_flags_reg (x64_cmp ty l r)
+      (with_flags_reg (selcarry_cmp ty l r)
                       (asm_consumes_flags_returns_gpr
                         (x64_adc_raw $I64 x (RegMemImm.Imm k)))))
 (decl sbb_of_cmp (Type Value Value Value u32) Reg)
 (rule (sbb_of_cmp ty l r x k)
-      (with_flags_reg (x64_cmp ty l r)
+      (with_flags_reg (selcarry_cmp ty l r)
                       (asm_consumes_flags_returns_gpr
                         (x64_sbb_raw $I64 x (RegMemImm.Imm k)))))
 
@@ -881,6 +900,27 @@
 (rule 2 (pliron_strip_vbc (bitcast _ _ (bitcast _ _ x))) x)
 (rule 1 (pliron_strip_vbc (bitcast _ _ x)) x)
 (rule 0 (pliron_strip_vbc x) x)
+
+;; PLIRON (`PLIRON_X64_BOR_SHL_LEA=1`, opt-in; HD §2-1): `(x << s) | k` with
+;; `0 < k < (1 << s)` (fitting in positive `i32`) has disjoint bits, so it
+;; equals `(x << s) + k`. When the shifted value is multi-use (e.g. a slice
+;; index also read by a cold panic block), `or r, k` requires `mov + or`;
+;; `lea k(r), dst` is non-destructive and one instruction.
+(decl pure pliron_x64_bor_shl_lea () bool)
+(extern constructor pliron_x64_bor_shl_lea pliron_x64_bor_shl_lea)
+(decl pure partial pliron_bor_shl_lea_disp (Type u8 u64) i32)
+(extern constructor pliron_bor_shl_lea_disp pliron_bor_shl_lea_disp)
+
+(rule 9 (lower (bor ty @ (ty_32_or_64 _) shl_val @ (ishl _ _ (u8_from_iconst s)) (u64_from_iconst k)))
+      (if-let true (pliron_x64_bor_shl_lea))
+      (if-let true (value_has_multiple_uses shl_val))
+      (if-let disp (pliron_bor_shl_lea_disp ty s k))
+      (x64_lea ty (amode_to_synthetic_amode (Amode.ImmReg disp (put_in_gpr shl_val) (mem_flags_trusted_data)))))
+(rule 9 (lower (bor ty @ (ty_32_or_64 _) (u64_from_iconst k) shl_val @ (ishl _ _ (u8_from_iconst s))))
+      (if-let true (pliron_x64_bor_shl_lea))
+      (if-let true (value_has_multiple_uses shl_val))
+      (if-let disp (pliron_bor_shl_lea_disp ty s k))
+      (x64_lea ty (amode_to_synthetic_amode (Amode.ImmReg disp (put_in_gpr shl_val) (mem_flags_trusted_data)))))
 
 (rule 10 (lower (bor ty @ (multi_lane _ _) a b))
       (if-let true (pliron_x64_vrotr_pshufb))
