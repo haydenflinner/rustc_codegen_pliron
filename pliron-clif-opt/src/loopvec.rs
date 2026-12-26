@@ -417,6 +417,23 @@ struct Reduc {
     /// `PLIRON_VEC_LAST`: the parameter is the last iteration's `delta`
     /// (`ordered`; each vector group takes its last lane, `op` unused).
     last: bool,
+    /// `PLIRON_VEC_BITPACK`: `acc |= (pred as aty) << shift` where `pred` is
+    /// a lane bool and `shift` steps ±1 per iteration.
+    bitpack: Option<BitPack>,
+}
+
+/// Bit-packing OR reduction: `acc |= (pred as aty) << shift`, with `shift`
+/// stepping `dir` (+1 LSB-first or -1 MSB-first) per scalar iteration.
+struct BitPack {
+    /// True when `r.delta` is in `masks` (emits 0/-1 lanes directly); false
+    /// when it is in `bools` (needs `band 1; ineg` normalization).
+    is_mask: bool,
+    /// +1 for ascending (`s0 + t`), -1 for descending (`s0 - t`).
+    dir: i64,
+    /// Shift amount at scalar iteration `t = 0`.
+    shift0: Ins,
+    /// True when `dir == 1` and `shift(t) == iv(t)` directly (can reuse `ivv`).
+    is_iv: bool,
 }
 
 /// A conditional-update predicate, planned to evaluate per lane: `insts` are
@@ -478,7 +495,7 @@ impl Reduc {
     /// many accs — each `uaddw`-style add gets its own register so the
     /// dependency chain stays depth-1 instead of serial per group.
     fn split(&self) -> usize {
-        if self.ordered {
+        if self.ordered || self.bitpack.is_some() {
             return 1;
         }
         match &self.widen {
@@ -1705,6 +1722,7 @@ fn plan(
                 ordered: true,
                 post_mask: None,
                 last: true,
+                bitpack: None,
             });
             continue;
         }
@@ -2075,6 +2093,7 @@ fn plan(
             ordered,
             post_mask,
             last: false,
+            bitpack: None,
         });
     }
     if !other_ok {
@@ -2795,6 +2814,26 @@ fn plan(
             extra_ok.extend(cd.insts.iter().copied());
             extra_vec.extend(cd.insts.iter().copied());
         }
+        if bitpack_on()
+            && r.op == Opcode::Bor
+            && !r.ordered
+            && r.post_mask.is_none()
+            && bitpack_delta(
+                func,
+                &info,
+                &kinds,
+                &cnt,
+                &can_vec,
+                &masks,
+                &bools,
+                elem,
+                r,
+                &extra_ok,
+                cmp64,
+            )
+        {
+            continue;
+        }
         if r.aty != elem {
             if r.ordered {
                 // Ordered lanes fold scalarly at `aty`; a widened delta
@@ -2973,7 +3012,7 @@ fn plan(
             || !early.is_empty()
             // Widening reductions emit uwiden/swiden pairs — 128-bit
             // only (wider forms aren't representable in CLIF).
-            || reducs.iter().any(|r| r.widen.is_some())
+            || reducs.iter().any(|r| r.widen.is_some() || r.bitpack.is_some())
             // Lane reversal lowers via `vswizzle`: dword lanes at 256,
             // qword lanes only at 512 (vpermq ymm is imm8-only under
             // AVX2); byte/word lanes aren't permutable at all.
@@ -3070,6 +3109,17 @@ fn plan(
     let Some(vt) = elem.by(vf) else {
         why!(fname; "vec ty");
     };
+    for r in &reducs {
+        if r.bitpack.is_some() {
+            let max_u = (r.aty.bits() / vf) as usize;
+            if max_u == 0 {
+                why!(fname; "bitpack vf > aty bits");
+            }
+            if unroll > max_u {
+                unroll = max_u;
+            }
+        }
+    }
     for r in reducs.iter_mut() {
         r.vb = vb;
     }
@@ -3237,6 +3287,11 @@ fn plan(
                     {
                         for ba in bc.args(&func.dfg.value_lists) {
                             let BlockArg::Value(v) = ba else {
+                                // `TryCallRet` / `TryCallExn` are produced by `i` in `t`,
+                                // not external SSA values whose dominance could break.
+                                if xlcssa_on() {
+                                    continue;
+                                }
                                 return None;
                             };
                             let v = func.dfg.resolve_aliases(v);
@@ -5454,8 +5509,14 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
     // instruction cheaper than `add` + `cmp` + `b.lo`; the epilogue resume
     // index is just `end_v` since rem hits 0 exactly on exit. iv-stream
     // loops read `ivv` for the lane base, so they keep the count-up form.
-    let countdown =
-        p.step > 0 && !p.iv_stream && p.early.is_empty() && p.streams.iter().all(|s| !s.direct);
+    let countdown = p.step > 0
+        && !p.iv_stream
+        && p.early.is_empty()
+        && p.streams.iter().all(|s| !s.direct)
+        && !p
+            .reducs
+            .iter()
+            .any(|r| r.bitpack.as_ref().is_some_and(|bp| bp.is_iv));
     // Short trips first (`PLIRON_VEC_SHORT=0` off): a run of fewer than
     // one vector group never enters the vector loop, so it should not
     // pay for the dispatch either — the range-overlap tests, the trip
@@ -5630,7 +5691,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
     // (end - iv0 = nm*step -> 0) for the countdown latch.
     let mut v_arg_vals = vec![if countdown { off } else { p.iv0 }, end, nmv];
     for (r, &sp) in p.reducs.iter().zip(&splits) {
-        let n = if r.ordered { 1 } else { unroll * sp };
+        let n = if r.ordered || r.bitpack.is_some() { 1 } else { unroll * sp };
         for _ in 0..n {
             if r.ordered {
                 // The scalar acc enters the vector loop directly — lanes
@@ -5717,6 +5778,32 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
             .iconst(iv_ty, a.coeff * unroll as i64 * p.vf * p.step);
         aff_bstep.push(pos.ins().splat(p.vt, bk));
     }
+    // Bit-packing reductions: hoist per-group bit-weight `vconst`s and
+    // initial shift counters into `cb` (dominates `vb`).
+    let bp_w = p.vf * unroll as i64;
+    let mut bp_wconsts: Vec<Vec<Value>> = Vec::with_capacity(p.reducs.len());
+    let mut bp_aligned: Vec<bool> = Vec::with_capacity(p.reducs.len());
+    for r in &p.reducs {
+        if let Some(bp) = &r.bitpack {
+            let m_elem = p.elem.as_int();
+            bp_wconsts.push(emit_bitpack_wconsts(&mut pos, m_elem, p.vf as usize, unroll, bp.dir));
+            let s0_expr = if bp.dir > 0 {
+                bp.shift0.clone()
+            } else {
+                Ins::Sub(Box::new(bp.shift0.clone()), Box::new(Ins::K(bp_w - 1)))
+            };
+            let al = trip_eval(pos.func, &s0_expr)
+                .is_some_and(|k| (k as u64) % (bp_w as u64) == 0);
+            bp_aligned.push(al);
+            if !bp.is_iv {
+                let s0 = emit(&mut pos, types::I32, &s0_expr);
+                v_arg_vals.push(s0);
+            }
+        } else {
+            bp_wconsts.push(Vec::new());
+            bp_aligned.push(false);
+        }
+    }
     let h_args: Vec<BlockArg> = p.entry_args.iter().map(|&v| BlockArg::Value(v)).collect();
     match vb0 {
         // `vb0` runs the first iteration's lane test and enters `vh` at
@@ -5735,7 +5822,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
         .iter()
         .zip(&splits)
         .map(|(r, &sp)| {
-            let n = if r.ordered { 1 } else { unroll * sp };
+            let n = if r.ordered || r.bitpack.is_some() { 1 } else { unroll * sp };
             (0..n)
                 .map(|_| {
                     pos.func
@@ -5757,6 +5844,17 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
         .iv_affines
         .iter()
         .map(|_| pos.func.dfg.append_block_param(vh, p.vt))
+        .collect();
+    // Carried bit-pack shift counters (for bitpacks whose shift is not `ivv`).
+    let bp_shifts: Vec<Option<Value>> = p
+        .reducs
+        .iter()
+        .map(|r| {
+            r.bitpack
+                .as_ref()
+                .is_some_and(|bp| !bp.is_iv)
+                .then(|| pos.func.dfg.append_block_param(vh, types::I32))
+        })
         .collect();
     let mut pos = FuncCursor::new(pos.func).at_bottom(vh);
     let c = if countdown {
@@ -6029,6 +6127,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
     let mut splats: FxHashMap<Value, Value> = FxHashMap::default();
     let mut smemo: FxHashMap<Value, Value> = FxHashMap::default();
     let mut back_accs: Vec<Vec<Value>> = p.reducs.iter().map(|_| Vec::new()).collect();
+    let mut bp_masks: Vec<Vec<Value>> = p.reducs.iter().map(|_| Vec::with_capacity(unroll)).collect();
     // Ordered reductions thread one scalar acc through all groups in order.
     let mut ord_accs: Vec<Value> = p
         .reducs
@@ -6333,6 +6432,29 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
                 let m = emit_mask(pos, p, vmap, splats, smemo, addrs, cd);
                 pos.ins().band(v, m)
             };
+            if let Some(bp) = &r.bitpack {
+                let mut v = emit_val(
+                    &mut pos,
+                    p,
+                    &mut vmap,
+                    &mut splats,
+                    &mut smemo,
+                    &addrs,
+                    r.delta,
+                    0,
+                );
+                if !bp.is_mask {
+                    let m_elem = p.elem.as_int();
+                    let m_vt = m_elem.by(p.vf as u32).unwrap();
+                    let one = pos.ins().iconst(m_elem, 1);
+                    let ones = pos.ins().splat(m_vt, one);
+                    v = pos.ins().band(v, ones);
+                    v = pos.ins().ineg(v);
+                }
+                v = mask(&mut pos, &mut vmap, &mut splats, &mut smemo, &addrs, v);
+                bp_masks[k].push(v);
+                continue;
+            }
             let sp = splits[k];
             let accs = &vaccs[k][g * sp..(g + 1) * sp];
             // A widening iadd reduction chains the widened halves onto the
@@ -6440,6 +6562,32 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
         }
     }
     let mut pos = FuncCursor::new(pos.func).at_bottom(*vbs.last().unwrap());
+    // Finish bit-packing reductions once across all unroll groups: pack
+    // `W = vf * unroll` mask bits into `r.vty()`, shift into position by
+    // the iteration's base shift, and OR into the single vector acc.
+    for (k, r) in p.reducs.iter().enumerate() {
+        let Some(bp) = &r.bitpack else { continue };
+        let m_elem = p.elem.as_int();
+        let t = pack_masks_to_vec(
+            &mut pos,
+            &bp_masks[k],
+            m_elem,
+            r.aty,
+            bp.dir,
+            &bp_wconsts[k],
+        );
+        let s_cur = if bp.is_iv { ivv } else { bp_shifts[k].unwrap() };
+        let t_sh = if bp_aligned[k] {
+            pos.ins().ishl(t, s_cur)
+        } else {
+            let shl = pos.ins().ishl(t, s_cur);
+            let neg_s = pos.ins().ineg(s_cur);
+            let shr = pos.ins().ushr(t, neg_s);
+            pos.ins().bor(shl, shr)
+        };
+        let next_acc = pos.ins().bor(vaccs[k][0], t_sh);
+        back_accs[k].push(next_acc);
+    }
     // Group each stream's stores consecutively (stable within a stream):
     // the lo/hi interleave produced by program order measurably stalls
     // store drain on converging streams (the `slice::reverse` swap loop),
@@ -6479,6 +6627,14 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
     // outer iteration.
     for (ai, _) in p.iv_affines.iter().enumerate() {
         back.push(pos.ins().iadd(wparams[ai], aff_bstep[ai]));
+    }
+    // Step the carried bit-pack shift counters: dir*vf*unroll per iteration.
+    for (k, r) in p.reducs.iter().enumerate() {
+        if let Some(bp) = &r.bitpack
+            && let Some(sp) = bp_shifts[k]
+        {
+            back.push(pos.ins().iadd_imm_s(sp, bp.dir * bp_w));
+        }
     }
     let bargs: Vec<BlockArg> = back.iter().map(|&v| BlockArg::Value(v)).collect();
     let latch = pos.ins().jump(vh, &bargs);
@@ -6982,6 +7138,24 @@ pub fn run(
         ) else {
             continue;
         };
+        // `PLIRON_VEC_XLCSSA=1` (opt-in): a post-tested constant-trip loop
+        // whose counting exit reaches a dedicated exit block `xb` (no params)
+        // can still fail `exit_bare` when a later block uses an in-body
+        // reduction/latch value (preventing cloning `xb`). When the trip is
+        // an exact multiple of `vf * unroll` and `xb` dominates every outside
+        // use of in-body values, LCSSA-closing `xb` turns those uses into
+        // `xb` block params so `XARGS` below splits the edge and the vector
+        // loop consumes all `iters` with zero scalar epilogue.
+        if p.post_tested
+            && p.exit_bare.is_none()
+            && xargs_on()
+            && xlcssa_on()
+            && trip_eval(func, &p.iters)
+                .is_some_and(|t| t > 0 && t % (p.vf * p.unroll as i64) == 0)
+            && edge_args(func, p.exit_edge).is_empty()
+        {
+            let _ = lcssa_close_exit(func, &cfg, &dt, &p);
+        }
         // `PLIRON_VEC_XARGS=1` (opt-in): a post-tested loop whose counting
         // exit passes args (an inner loop jumping back to its outer loop's
         // header) gets no exit-skip, so its vector count leaves the last
@@ -7724,4 +7898,512 @@ fn shortunroll_on() -> bool {
     static ON: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_SHORTUNROLL", "1"));
     *ON
+}
+
+fn bitpack_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_BITPACK", "1"));
+    *ON
+}
+
+fn xlcssa_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_XLCSSA", "1"));
+    *ON
+}
+
+/// LCSSA-close a dedicated arg-free exit block `xb` of a post-tested loop:
+/// every in-body value used outside `p.body` becomes a block parameter of
+/// `xb` passed on `p.exit_edge`, provided `xb` is the sole predecessor target
+/// of `p.exit_edge`, dominates all outside uses, and every such value is
+/// reconstructible at exit (latch arg or non-`Other` header param).
+fn lcssa_close_exit(
+    func: &mut Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    p: &Plan,
+) -> bool {
+    let xb = edge_dest(func, p.exit_edge);
+    if !func.dfg.block_params(xb).is_empty() {
+        return false;
+    }
+    let mut preds = cfg.pred_iter(xb);
+    let Some(first_pred) = preds.next() else {
+        return false;
+    };
+    if first_pred.inst != p.exit_edge.inst || preds.next().is_some() {
+        return false;
+    }
+    let same_dest_slots = func.dfg.insts[p.exit_edge.inst]
+        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+        .iter()
+        .filter(|bc| bc.block(&func.dfg.value_lists) == xb)
+        .count();
+    if same_dest_slots != 1 {
+        return false;
+    }
+    // Reconstructible in-body values at exit: latch args and non-Other header params.
+    let mut latch_args: FxHashSet<Value> = FxHashSet::default();
+    for &b in &p.body {
+        let Some(t) = func.layout.last_inst(b) else {
+            continue;
+        };
+        for bc in func.dfg.insts[t]
+            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+        {
+            if bc.block(&func.dfg.value_lists) != p.h {
+                continue;
+            }
+            for ba in bc.args(&func.dfg.value_lists) {
+                if let BlockArg::Value(v) = ba {
+                    latch_args.insert(func.dfg.resolve_aliases(v));
+                }
+            }
+        }
+    }
+    let can_reconstruct = |v: Value| match func.dfg.value_def(v) {
+        ValueDef::Param(b, j) if b == p.h => !matches!(p.kinds[j], Param::Other),
+        ValueDef::Result(di, _) => func
+            .layout
+            .inst_block(di)
+            .is_some_and(|db| p.body.contains(&db))
+            && latch_args.contains(&v),
+        _ => false,
+    };
+    let mut live_out: Vec<Value> = Vec::new();
+    let mut live_set: FxHashSet<Value> = FxHashSet::default();
+    let mut raw_to_res: FxHashMap<Value, Value> = FxHashMap::default();
+    let mut touched_insts: Vec<Inst> = Vec::new();
+    for b in func.layout.blocks() {
+        if p.body.contains(&b) {
+            continue;
+        }
+        for i in func.layout.block_insts(b) {
+            let mut inst_uses = false;
+            let mut check_val = |raw: Value| -> bool {
+                let r = func.dfg.resolve_aliases(raw);
+                let Some(db) = def_block(func, r) else {
+                    return true;
+                };
+                if !p.body.contains(&db) {
+                    return true;
+                }
+                if !dt.block_dominates(xb, b) || !can_reconstruct(r) {
+                    return false;
+                }
+                if live_set.insert(r) {
+                    live_out.push(r);
+                }
+                raw_to_res.insert(raw, r);
+                inst_uses = true;
+                true
+            };
+            for &a in func.dfg.inst_args(i) {
+                if !check_val(a) {
+                    return false;
+                }
+            }
+            for bc in func.dfg.insts[i]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                for ba in bc.args(&func.dfg.value_lists) {
+                    if let BlockArg::Value(v) = ba
+                        && !check_val(v)
+                    {
+                        return false;
+                    }
+                }
+            }
+            if inst_uses {
+                touched_insts.push(i);
+            }
+        }
+    }
+    if live_out.is_empty() {
+        return false;
+    }
+    let mut res_to_param: FxHashMap<Value, Value> = FxHashMap::default();
+    for &v in &live_out {
+        let ty = func.dfg.value_type(v);
+        let vp = func.dfg.append_block_param(xb, ty);
+        res_to_param.insert(v, vp);
+    }
+    {
+        let dfg = &mut func.dfg;
+        let bc = &mut dfg.insts[p.exit_edge.inst]
+            .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
+            [p.exit_edge.slot];
+        let args: Vec<BlockArg> = live_out.iter().map(|&v| BlockArg::Value(v)).collect();
+        *bc = BlockCall::new(xb, args, &mut dfg.value_lists);
+    }
+    for i in touched_insts {
+        let mut data = func.dfg.insts[i];
+        let dfg = &mut func.dfg;
+        data.map_values(
+            &mut dfg.value_lists,
+            &mut dfg.jump_tables,
+            &mut dfg.exception_tables,
+            |raw| {
+                raw_to_res
+                    .get(&raw)
+                    .and_then(|r| res_to_param.get(r))
+                    .copied()
+                    .unwrap_or(raw)
+            },
+        );
+        func.dfg.insts[i] = data;
+    }
+    true
+}
+
+/// Match `acc |= (pred as aty) << shift` where `pred` is a lane bool and
+/// `shift` is affine in the loop iteration with stride ±1. Sets `r.delta` to
+/// `pred` and `r.bitpack = Some(..)` on success.
+#[allow(clippy::too_many_arguments)]
+fn bitpack_delta(
+    func: &Function,
+    info: &Info,
+    kinds: &[Param],
+    cnt: &Count,
+    can_vec: &FxHashSet<Value>,
+    masks: &FxHashSet<Value>,
+    bools: &FxHashSet<Value>,
+    elem: Type,
+    r: &mut Reduc,
+    extra_ok: &FxHashSet<Inst>,
+    cmp64: bool,
+) -> bool {
+    if !r.aty.is_int() || !matches!(r.aty.bits(), 16 | 32 | 64) {
+        return false;
+    }
+    // 64-bit integer compares have no cheap baseline SSE2 lowering.
+    if !cmp64 && elem == types::I64 {
+        return false;
+    }
+    let vf128 = 128 / elem.bits();
+    if r.aty.bits() < elem.bits() || r.aty.bits() < vf128 {
+        return false;
+    }
+    let d = func.dfg.resolve_aliases(r.delta);
+    let ValueDef::Result(shi, _) = func.dfg.value_def(d) else {
+        return false;
+    };
+    if !func
+        .layout
+        .inst_block(shi)
+        .is_some_and(|b| info.body.contains(&b))
+    {
+        return false;
+    }
+    let InstructionData::Binary {
+        opcode: Opcode::Ishl,
+        args: [val_arg, sh_arg],
+    } = func.dfg.insts[shi]
+    else {
+        return false;
+    };
+    let mut bp_insts: Vec<Inst> = vec![shi];
+    let mut pred = func.dfg.resolve_aliases(val_arg);
+    while !masks.contains(&pred) {
+        let ValueDef::Result(i, _) = func.dfg.value_def(pred) else {
+            break;
+        };
+        if !func
+            .layout
+            .inst_block(i)
+            .is_some_and(|b| info.body.contains(&b))
+        {
+            break;
+        }
+        match func.dfg.insts[i] {
+            InstructionData::Unary {
+                opcode: Opcode::Ireduce | Opcode::Uextend | Opcode::Sextend,
+                arg,
+            } => {
+                bp_insts.push(i);
+                pred = func.dfg.resolve_aliases(arg);
+            }
+            InstructionData::Binary {
+                opcode: Opcode::Band,
+                args: [a, b],
+            } => {
+                let (a, b) = (func.dfg.resolve_aliases(a), func.dfg.resolve_aliases(b));
+                if iconst(func, b) == Some(1) && masks.contains(&a) {
+                    bp_insts.push(i);
+                    pred = a;
+                } else if iconst(func, a) == Some(1) && masks.contains(&b) {
+                    bp_insts.push(i);
+                    pred = b;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let is_mask = masks.contains(&pred);
+    if !is_mask && !(elem.is_int() && (bools.contains(&pred) || matches!(iconst(func, pred), Some(0 | 1)))) {
+        return false;
+    }
+    // Check shift operand: strip integer casts inside the loop body (all
+    // Cranelift integer types are >= 8 bits, preserving bits 0..6), then
+    // prove `shift` steps ±1 per scalar iteration.
+    let mut sh_base = func.dfg.resolve_aliases(sh_arg);
+    for _ in 0..4 {
+        let ValueDef::Result(i, _) = func.dfg.value_def(sh_base) else {
+            break;
+        };
+        if !func
+            .layout
+            .inst_block(i)
+            .is_some_and(|b| info.body.contains(&b))
+        {
+            break;
+        }
+        match func.dfg.insts[i] {
+            InstructionData::Unary {
+                opcode: Opcode::Ireduce | Opcode::Uextend | Opcode::Sextend,
+                arg,
+            } => {
+                sh_base = func.dfg.resolve_aliases(arg);
+            }
+            _ => break,
+        }
+    }
+    let Some((coeff, off)) = affine(func, info, kinds, cnt, sh_base, 0) else {
+        return false;
+    };
+    let Some(dir) = coeff.checked_mul(cnt.step) else {
+        return false;
+    };
+    if dir != 1 && dir != -1 {
+        return false;
+    }
+    // Verify in one linear pass over `info.body` that:
+    // 1. `bp_insts` results (`ishl`, `uextend`, ...) are only read within `ok`;
+    // 2. any in-body reader of `pred`'s bool tree is in `ok` or itself
+    //    produces a `bools` value (when `!can_vec.contains(&pred)`).
+    let mut ok: FxHashSet<Inst> = FxHashSet::default();
+    ok.insert(r.upd);
+    ok.extend(r.aux.iter().copied());
+    ok.extend(bp_insts.iter().copied());
+    ok.extend(extra_ok.iter().copied());
+    let bp_vals: FxHashSet<Value> = bp_insts
+        .iter()
+        .map(|&i| func.dfg.resolve_aliases(func.dfg.first_result(i)))
+        .collect();
+    let mut bool_tree: FxHashSet<Value> = FxHashSet::default();
+    if !can_vec.contains(&pred) {
+        bool_tree.insert(pred);
+        let mut todo = vec![pred];
+        while let Some(v) = todo.pop() {
+            let ValueDef::Result(i, _) = func.dfg.value_def(v) else {
+                continue;
+            };
+            for &a in func.dfg.inst_args(i) {
+                let a = func.dfg.resolve_aliases(a);
+                if bools.contains(&a) && bool_tree.insert(a) {
+                    todo.push(a);
+                }
+            }
+        }
+    }
+    for &b in &info.body {
+        for i in func.layout.block_insts(b) {
+            if ok.contains(&i) {
+                continue;
+            }
+            let args = func.dfg.inst_args(i);
+            if args.iter().any(|&a| bp_vals.contains(&func.dfg.resolve_aliases(a))) {
+                return false;
+            }
+            if !bool_tree.is_empty()
+                && args.iter().any(|&a| bool_tree.contains(&func.dfg.resolve_aliases(a)))
+            {
+                let rs = func.dfg.inst_results(i);
+                if rs.is_empty()
+                    || !rs
+                        .iter()
+                        .all(|&rr| bools.contains(&func.dfg.resolve_aliases(rr)))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    let is_iv = dir == 1
+        && coeff == 1
+        && ins_eval(func, &off) == Some(0)
+        && func.dfg.resolve_aliases(sh_base) == cnt.iv;
+    let shift0 = Ins::Add(
+        Box::new(Ins::Mul(
+            Box::new(Ins::K(coeff)),
+            Box::new(Ins::Val(cnt.iv0)),
+        )),
+        Box::new(off),
+    );
+    r.delta = pred;
+    r.bitpack = Some(BitPack {
+        is_mask,
+        dir,
+        shift0,
+        is_iv,
+    });
+    true
+}
+
+fn make_bitpack_vconst(pos: &mut FuncCursor, elem: Type, vf: usize, bits: &[u32]) -> Value {
+    let eb = elem.bytes() as usize;
+    let vt = elem.by(vf as u32).unwrap();
+    let mut bytes = Vec::with_capacity(vt.bytes() as usize);
+    for &b in bits {
+        let w = 1u64 << b;
+        bytes.extend_from_slice(&w.to_le_bytes()[..eb]);
+    }
+    let c = pos.func.dfg.constants.insert(bytes.into());
+    pos.ins().vconst(vt, c)
+}
+
+/// Hoist the bit-weight `vconst` vectors needed by `pack_masks_to_vec` into `cb`.
+fn emit_bitpack_wconsts(
+    pos: &mut FuncCursor,
+    m_elem: Type,
+    vf: usize,
+    unroll: usize,
+    dir: i64,
+) -> Vec<Value> {
+    let m_bits = m_elem.bits() as usize;
+    let w = vf * unroll;
+    if w <= m_bits {
+        (0..unroll)
+            .map(|g| {
+                let bits: Vec<u32> = (0..vf)
+                    .map(|l| {
+                        let p = g * vf + l;
+                        (if dir > 0 { p } else { w - 1 - p }) as u32
+                    })
+                    .collect();
+                make_bitpack_vconst(pos, m_elem, vf, &bits)
+            })
+            .collect()
+    } else if vf <= m_bits {
+        // Chunked (`i16x8` with unroll=4): every chunk reuses the same `cg` masks.
+        let cg = m_bits / vf;
+        let cw = cg * vf;
+        (0..cg)
+            .map(|g| {
+                let bits: Vec<u32> = (0..vf)
+                    .map(|l| {
+                        let p = g * vf + l;
+                        (if dir > 0 { p } else { cw - 1 - p }) as u32
+                    })
+                    .collect();
+                make_bitpack_vconst(pos, m_elem, vf, &bits)
+            })
+            .collect()
+    } else {
+        // `i8x16`: both 8-byte halves share [0..8] or [7..=0].
+        let bits: Vec<u32> = (0..vf)
+            .map(|l| {
+                let k = l % m_bits;
+                (if dir > 0 { k } else { m_bits - 1 - k }) as u32
+            })
+            .collect();
+        vec![make_bitpack_vconst(pos, m_elem, vf, &bits)]
+    }
+}
+
+fn or_tree(pos: &mut FuncCursor, mut vs: Vec<Value>) -> Value {
+    debug_assert!(!vs.is_empty());
+    while vs.len() > 1 {
+        let mut next = Vec::with_capacity(vs.len().div_ceil(2));
+        let mut it = vs.into_iter();
+        while let Some(a) = it.next() {
+            if let Some(b) = it.next() {
+                next.push(pos.ins().bor(a, b));
+            } else {
+                next.push(a);
+            }
+        }
+        vs = next;
+    }
+    vs[0]
+}
+
+fn widen_or_to(pos: &mut FuncCursor, mut v: Value, mut cur_bits: u32, target_bits: u32) -> Value {
+    while cur_bits < target_bits {
+        let lo = pos.ins().uwiden_low(v);
+        let hi = pos.ins().uwiden_high(v);
+        v = pos.ins().bor(lo, hi);
+        cur_bits *= 2;
+    }
+    v
+}
+
+/// Pack `unroll` mask vectors (each `m_elem x vf`, lanes 0/-1) into a single
+/// `aty`-lane vector whose lane-OR holds the `vf * unroll` bits in `0..W`.
+fn pack_masks_to_vec(
+    pos: &mut FuncCursor,
+    ms: &[Value],
+    m_elem: Type,
+    aty: Type,
+    dir: i64,
+    wconsts: &[Value],
+) -> Value {
+    let m_bits = m_elem.bits() as usize;
+    let vf = 128 / m_bits;
+    let unroll = ms.len();
+    let w = vf * unroll;
+    if w <= m_bits {
+        let masked: Vec<Value> = ms
+            .iter()
+            .zip(wconsts)
+            .map(|(&m, &wc)| pos.ins().band(m, wc))
+            .collect();
+        let v = or_tree(pos, masked);
+        widen_or_to(pos, v, m_elem.bits(), aty.bits())
+    } else if vf <= m_bits {
+        let cg = m_bits / vf;
+        let nc = unroll / cg;
+        let mut chunks = Vec::with_capacity(nc);
+        for c in 0..nc {
+            let masked: Vec<Value> = (0..cg)
+                .map(|g| pos.ins().band(ms[c * cg + g], wconsts[g]))
+                .collect();
+            let v = or_tree(pos, masked);
+            let mut vw = widen_or_to(pos, v, m_elem.bits(), aty.bits());
+            let c_shift = if dir > 0 { c * m_bits } else { (nc - 1 - c) * m_bits };
+            if c_shift > 0 {
+                let sh = pos.ins().iconst(types::I32, c_shift as i64);
+                vw = pos.ins().ishl(vw, sh);
+            }
+            chunks.push(vw);
+        }
+        or_tree(pos, chunks)
+    } else {
+        // `i8x16`: each group holds 16 bits across its low and high 8 bytes.
+        let mask8 = wconsts[0];
+        let mut groups = Vec::with_capacity(unroll);
+        for (g, &m) in ms.iter().enumerate() {
+            let b = pos.ins().band(m, mask8);
+            let lo16 = pos.ins().uwiden_low(b);
+            let hi16 = pos.ins().uwiden_high(b);
+            let sh8 = pos.ins().iconst(types::I32, 8);
+            let g16 = if dir > 0 {
+                let hi_sh = pos.ins().ishl(hi16, sh8);
+                pos.ins().bor(lo16, hi_sh)
+            } else {
+                let lo_sh = pos.ins().ishl(lo16, sh8);
+                pos.ins().bor(lo_sh, hi16)
+            };
+            let mut vw = widen_or_to(pos, g16, 16, aty.bits());
+            let g_shift = if dir > 0 { g * 16 } else { (unroll - 1 - g) * 16 };
+            if g_shift > 0 {
+                let sh = pos.ins().iconst(types::I32, g_shift as i64);
+                vw = pos.ins().ishl(vw, sh);
+            }
+            groups.push(vw);
+        }
+        or_tree(pos, groups)
+    }
 }
