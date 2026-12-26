@@ -932,6 +932,18 @@ exact callgrind (`big-vps`, total summary) `1.0415x -> 1.0385x`
 `iadd`; `=0` off, `=1` all ops, `=uextadd`). 10/10 popular crates clean,
 checksums exact (`-7.84M` net).
 
+★x64 2026-12-26 (`docs/history/2026-12-26-sha2-x64.md`): `sha2` x86-64 exact
+callgrind (`big-vps`, `2x - 1x`) `1.1269x -> 0.9932x` (`102.73M -> 90.52M` vs
+LLVM `91.14M`, `-12.22M`, **`-0.62M` below LLVM**; `sha256` at `1.0004x` and
+`sha512::x86_avx2::compress` closed from `1.4206x` to below parity) with seven
+general default-on transforms: `PLIRON_SIMD_VHALVES` (`x86_vconcat128` /
+`x86_vextract128` incl. uniform-constant halves), `PLIRON_INLINE_LOOPENG_WARMLEAF`,
+`PLIRON_EXTRACTLANE_LOAD`, `PLIRON_PUNROLL_ROT`, `PLIRON_X64_LOADSINK_USE`,
+`PLIRON_SELKNOWN2`, and `PLIRON_VRP_COUPLED_IV` (all `=0` off; 9/9 x86-64
+popular crates flat or better with `image -1.05M`, `zstd -0.85M`, `csv -0.60M`,
+`ripgrep 1.0000x`, `rayon 1.0000x`, all checksums equal; `smoke`+`std` 8,581 fns
+0 bad under `PLIRON_VERIFY=full`).
+
 ★ 2026-12-26 (`docs/history/2026-12-26-crypto-sha2-blake3.md`): `sha2` exact
 callgrind `1.2601x -> 0.9849x` (`273.86M -> 214.04M` vs LLVM `217.33M`,
 `-59.82M` insns, **`-3.29M` below LLVM**: `sha512::soft::unroll::compress`
