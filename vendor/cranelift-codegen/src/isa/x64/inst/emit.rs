@@ -2771,6 +2771,13 @@ fn emit_lea<S>(
 ) where
     S: asm::CodeSink,
 {
+    // PLIRON (`PLIRON_X64_ALU_ZF_FLAGS`): preserve EFLAGS when emitting an
+    // intervening add-shaped `lea` between a flag producer and a matching
+    // `test` that `flagdup` will elide.
+    if crate::machinst::vcode::PLIRON_KEEP_LEA.with(|c| c.get()) {
+        lea(*dst.as_ref(), addr, sink);
+        return;
+    }
     match addr {
         // If `base == dst` then this is `add dst, $imm`, so encode that
         // instead.

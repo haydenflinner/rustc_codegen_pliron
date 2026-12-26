@@ -520,6 +520,23 @@ pub trait MachInst: Clone + Debug {
         None
     }
 
+    /// PLIRON (`PLIRON_X64_ALU_ZF_FLAGS`): exact mask of condition-code bits
+    /// this instruction reads, or `None` if unknown/unclassified (conservatively
+    /// treated as reading all bits). Used when eliding a `Cmp` against a
+    /// `FlagKind::SetsPartialCmp` producer.
+    fn flag_reads_exact(&self) -> Option<u8> {
+        None
+    }
+
+    /// PLIRON (`PLIRON_X64_ALU_ZF_FLAGS`): if `self` is a flag-clobbering
+    /// add/sub (or `lea` that `emit_lea` would shrink to `add`) on an allocated
+    /// physical register that can be emitted as a flag-preserving `lea` without
+    /// changing its data effect, return `(dst_preg, lea_inst)`. The emitter
+    /// sets `PLIRON_KEEP_LEA` around `lea_inst` so `emit_lea` keeps it as `lea`.
+    fn flag_clobber_add_to_lea(&self) -> Option<(PReg, Self)> {
+        None
+    }
+
     /// PLIRON XZRFOLD: whether this instruction is a single-instruction
     /// integer-zero materialization whose result register the emission
     /// sweep may drop once every read of it has been rewritten to the
@@ -762,6 +779,19 @@ pub enum FlagKind {
     /// leaves the condition flags equal to `Cmp { key, a, b }` on exit,
     /// but must NEVER itself be elided as a duplicate compare.
     SetsCmp { key: u64, a: PReg, b: PReg },
+    /// Side-effecting instruction (e.g. x64 `add`/`sub`, or `lea` shrunk to
+    /// `add` by `emit_lea`) that leaves ONLY the condition-code bits in
+    /// `valid_mask` (e.g. `ZF | SF | PF`) equal to `Cmp { key, a, b }`,
+    /// while other flags (`CF`, `OF`) differ from `Cmp`. Must NEVER itself be
+    /// elided; a subsequent `Cmp` may only be elided against it when every
+    /// reachable flag reader before the remaining flags are overwritten reads
+    /// strictly within `valid_mask`.
+    SetsPartialCmp {
+        key: u64,
+        a: PReg,
+        b: PReg,
+        valid_mask: u8,
+    },
     /// Provably does not write condition flags (moves, loads, lea,
     /// cmov, setcc, nops, ...). It may still rewrite a compare's
     /// operand pregs, which the emitter checks separately.

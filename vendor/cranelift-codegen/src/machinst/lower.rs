@@ -2173,8 +2173,12 @@ fn compute_use_states(
 }
 
 /// PLIRON: is the `pos`'th arg of `inst` the variable operand of an
-/// `iadd x, iconst`? x64 lowers that add as `lea k(..)` and folds an
-/// `iadd` behind `x` into it, so `x` itself needs no register there.
+/// `iadd x, iconst` whose `x` is an `i64` two-register sum that x64's
+/// `to_amode_add` -> `amode_imm_reg_iadd_i64` actually folds into `lea k(a, b)`?
+/// Restricting to `i64`, `i32`-fitting `K`, and non-`iconst` addends of `x`
+/// guarantees `x` needs no register at `inst` (without it, `x = iadd(a, c1)`
+/// cannot fold `c1 + K` under multi-use `pliron_iadd_su_iconst` and instead
+/// materializes `c1` into a register).
 fn arg_is_lea_base(f: &Function, inst: Inst, pos: usize) -> bool {
     use crate::ir::InstructionData::*;
     let Binary { opcode: Opcode::Iadd, args } = f.dfg.insts[inst] else {
@@ -2183,11 +2187,33 @@ fn arg_is_lea_base(f: &Function, inst: Inst, pos: usize) -> bool {
     if pos > 1 {
         return false;
     }
+    let val = f.dfg.resolve_aliases(args[pos]);
+    if f.dfg.value_type(val) != crate::ir::types::I64 {
+        return false;
+    }
     let other = f.dfg.resolve_aliases(args[1 - pos]);
-    matches!(
+    let is_imm32 = matches!(
         f.dfg.value_def(other).inst().map(|d| &f.dfg.insts[d]),
-        Some(UnaryImm { opcode: Opcode::Iconst, .. })
-    )
+        Some(UnaryImm { opcode: Opcode::Iconst, imm })
+            if i32::try_from(imm.bits()).is_ok()
+    );
+    if !is_imm32 {
+        return false;
+    }
+    let Some(vi) = f.dfg.value_def(val).inst() else {
+        return false;
+    };
+    let Binary { opcode: Opcode::Iadd, args: vargs } = f.dfg.insts[vi] else {
+        return false;
+    };
+    let is_const = |v: Value| {
+        let v = f.dfg.resolve_aliases(v);
+        matches!(
+            f.dfg.value_def(v).inst().map(|d| &f.dfg.insts[d]),
+            Some(UnaryImm { opcode: Opcode::Iconst, .. })
+        )
+    };
+    !is_const(vargs[0]) && !is_const(vargs[1])
 }
 
 /// PLIRON: is the `pos`'th arg of `inst` a load/store address operand —

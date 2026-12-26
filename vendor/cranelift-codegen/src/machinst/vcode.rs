@@ -151,6 +151,9 @@ std::thread_local! {
     /// emitted outside shrink-wrapping's save region (0 = full, 1 = frame
     /// record only, 2 = bare jump).
     pub(crate) static PLIRON_SW_RETCALL_MODE: core::cell::Cell<u8> = core::cell::Cell::new(0);
+    /// PLIRON (`PLIRON_X64_ALU_ZF_FLAGS`): while true, x64 `emit_lea` emits a
+    /// real flag-preserving `lea` instead of shrinking `dst == base` to `add`.
+    pub(crate) static PLIRON_KEEP_LEA: core::cell::Cell<bool> = core::cell::Cell::new(false);
 }
 
 pub struct VCode<I: VCodeInst> {
@@ -3177,7 +3180,13 @@ impl<I: VCodeInst> VCode<I> {
                 .unwrap_or(u64::MAX)
         });
         let flagdup_local_n = std::cell::Cell::new(0u64);
-        let flag_state = std::cell::Cell::new(None::<(u64, PReg, PReg)>);
+        // PLIRON (`PLIRON_X64_ALU_ZF_FLAGS=1`, opt-in): track partial-flag
+        // equivalence (`SetsPartialCmp`, e.g. x64 `add`/`sub` setting ZF/SF/PF
+        // identically to `test r, r`) and keep intervening `lea`s from
+        // shrinking to flag-clobbering `add` when a matching `test` ahead can
+        // be elided safely for its flag consumers.
+        let alu_zf_flags = std::env::var("PLIRON_X64_ALU_ZF_FLAGS").as_deref() == Ok("1");
+        let flag_state = std::cell::Cell::new(None::<(u64, PReg, PReg, u8)>);
         // PLIRON FLAGX (`PLIRON_FLAGX=1` opt-in): propagate the tracked
         // compare — plus the flag bits a conditional predecessor's edge
         // proves — across a single-predecessor block boundary, and
@@ -4210,13 +4219,22 @@ impl<I: VCodeInst> VCode<I> {
                 if flagdup {
                     match inst.flag_kind() {
                         FlagKind::Cmp { key, a, b } | FlagKind::SetsCmp { key, a, b } => {
-                            flag_state.set(Some((key, a, b)));
+                            flag_state.set(Some((key, a, b, 0xff)));
                             // A new compare overwrites every flag:
                             // prior edge polarity is stale.
                             flag_known.set((0, 0));
                         }
+                        FlagKind::SetsPartialCmp {
+                            key,
+                            a,
+                            b,
+                            valid_mask,
+                        } if alu_zf_flags => {
+                            flag_state.set(Some((key, a, b, valid_mask)));
+                            flag_known.set((0, 0));
+                        }
                         FlagKind::Neutral => {}
-                        FlagKind::Other => {
+                        FlagKind::Other | FlagKind::SetsPartialCmp { .. } => {
                             flag_state.set(None);
                             flag_known.set((0, 0));
                         }
@@ -4286,7 +4304,7 @@ impl<I: VCodeInst> VCode<I> {
                     None
                 };
                 if let Some((st, fb)) = entry {
-                    flag_state.set(st);
+                    flag_state.set(st.map(|(k, a, b)| (k, a, b, 0xff)));
                     if let Some(fb) = fb {
                         let l = MachLabel::from_block(block);
                         if fb.taken == l {
@@ -6248,6 +6266,79 @@ impl<I: VCodeInst> VCode<I> {
                     false
                 };
 
+                // PLIRON (`PLIRON_X64_ALU_ZF_FLAGS`): verify that eliding the
+                // `Cmp` at `pos` against a `SetsPartialCmp` producer with
+                // `valid_mask` cannot be observed by any later flag reader
+                // before all bits outside `valid_mask` (e.g. CF/OF) are
+                // overwritten.
+                let partial_flags_safe_after =
+                    |pos: usize, valid_mask: u8, this_insts: &[I], applied_ref: &[bool]| -> bool {
+                        if valid_mask == 0xff {
+                            return true;
+                        }
+                        let valid_all = match items[pos] {
+                            InstOrEdit::Inst(i) => this_insts[i.index()].cond_flag_effect().valid,
+                            InstOrEdit::Edit(_) => return false,
+                        };
+                        if valid_all == 0 {
+                            return false;
+                        }
+                        let mut dirty = valid_all & !valid_mask;
+                        if dirty == 0 {
+                            return true;
+                        }
+                        for j in (pos + 1)..items.len() {
+                            if twoaddr_suppressed.get(j).copied().unwrap_or(false)
+                                || mirror_dead.contains(&j)
+                            {
+                                continue;
+                            }
+                            match items[j] {
+                                InstOrEdit::Edit(_) => {}
+                                InstOrEdit::Inst(jx) => {
+                                    if squashed[jx.index()] || Some(jx) == skip_jmp {
+                                        continue;
+                                    }
+                                    if !applied_ref[jx.index()] {
+                                        return false;
+                                    }
+                                    let inst = &this_insts[jx.index()];
+                                    if inst.is_term() == MachTerminator::Ret {
+                                        return true;
+                                    }
+                                    let Some(reads) = inst.flag_reads_exact() else {
+                                        return false;
+                                    };
+                                    if (reads & dirty) != 0 {
+                                        return false;
+                                    }
+                                    // A conditional branch terminator whose
+                                    // condition reads only valid bits ends the
+                                    // block cleanly (`flagx` does not propagate
+                                    // partial `flag_state` across blocks).
+                                    if inst.cond_br_targets().is_some()
+                                        && ((j + 1)..items.len())
+                                            .all(|m| matches!(items[m], InstOrEdit::Edit(_)))
+                                    {
+                                        return true;
+                                    }
+                                    if inst.uncond_br_target().is_some() {
+                                        return false;
+                                    }
+                                    let ef = inst.cond_flag_effect();
+                                    if ef.unknown {
+                                        return false;
+                                    }
+                                    dirty &= !ef.writes;
+                                    if dirty == 0 {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                        false
+                    };
+
                 let has_matching_flagdup_cmp_ahead =
                     |pos: usize,
                      this_insts: &[I],
@@ -6257,7 +6348,7 @@ impl<I: VCodeInst> VCode<I> {
                         if !flagdup || !flagdup_fn_ok {
                             return false;
                         }
-                        let Some((key, a, b)) = flag_state.get() else {
+                        let Some((key, a, b, valid_mask)) = flag_state.get() else {
                             return false;
                         };
                         let mut scanned = 0usize;
@@ -6296,7 +6387,13 @@ impl<I: VCodeInst> VCode<I> {
                                             a: a2,
                                             b: b2,
                                         } => {
-                                            return (k2, a2, b2) == (key, a, b);
+                                            return (k2, a2, b2) == (key, a, b)
+                                                && partial_flags_safe_after(
+                                                    j,
+                                                    valid_mask,
+                                                    this_insts,
+                                                    applied_ref,
+                                                );
                                         }
                                         FlagKind::Neutral => {
                                             if preg_ops_ref[jx.index()].1.iter().any(|d| {
@@ -6310,12 +6407,20 @@ impl<I: VCodeInst> VCode<I> {
                                                 return false;
                                             }
                                         }
-                                        FlagKind::Other | FlagKind::SetsCmp { .. } => {
-                                            if !(zero_flags
+                                        FlagKind::Other
+                                        | FlagKind::SetsCmp { .. }
+                                        | FlagKind::SetsPartialCmp { .. } => {
+                                            let can_preserve = (zero_flags
                                                 && this_insts[jx.index()]
                                                     .flag_clobber_zero_to_mov()
                                                     .is_some_and(|(d2, _)| d2 != a && d2 != b))
-                                            {
+                                                || (alu_zf_flags
+                                                    && this_insts[jx.index()]
+                                                        .flag_clobber_add_to_lea()
+                                                        .is_some_and(|(d2, _)| {
+                                                            d2 != a && d2 != b
+                                                        }));
+                                            if !can_preserve {
                                                 return false;
                                             }
                                         }
@@ -6562,7 +6667,12 @@ impl<I: VCodeInst> VCode<I> {
                             // propagation reads — and note a flag
                             // conditional branch for edge polarity.
                             if flagx {
-                                inst_entry.set(flag_state.get());
+                                inst_entry.set(
+                                    flag_state
+                                        .get()
+                                        .filter(|s| s.3 == 0xff)
+                                        .map(|(k, a, b, _)| (k, a, b)),
+                                );
                                 term_br.set(self.insts[iix.index()].flag_branch());
                             }
 
@@ -6645,7 +6755,14 @@ impl<I: VCodeInst> VCode<I> {
                                         };
                                         if flagdup_forms & form_bit != 0
                                             && flagdup_fn_ok
-                                            && flag_state.get() == Some((key, a, b))
+                                            && let Some((sk, sa, sb, vm)) = flag_state.get()
+                                            && (sk, sa, sb) == (key, a, b)
+                                            && partial_flags_safe_after(
+                                                k,
+                                                vm,
+                                                &self.insts,
+                                                &applied,
+                                            )
                                         {
                                             let n = FLAGDUP_COUNT.fetch_add(
                                                 1,
@@ -6672,7 +6789,7 @@ impl<I: VCodeInst> VCode<I> {
                                         }
                                     }
                                     FlagKind::Neutral => {
-                                        if let Some((_, a, b)) = flag_state.get() {
+                                        if let Some((_, a, b, _)) = flag_state.get() {
                                             if preg_ops[iix.index()].1.iter().any(
                                                 |d| {
                                                     matches!(
@@ -6687,7 +6804,9 @@ impl<I: VCodeInst> VCode<I> {
                                             }
                                         }
                                     }
-                                    FlagKind::Other | FlagKind::SetsCmp { .. } => {}
+                                    FlagKind::Other
+                                    | FlagKind::SetsCmp { .. }
+                                    | FlagKind::SetsPartialCmp { .. } => {}
                                 }
                             }
                             // PLIRON FLAGX: a `cmov`-class inst whose
@@ -6716,11 +6835,12 @@ impl<I: VCodeInst> VCode<I> {
                             }
                             if !dead_mov && !dead_cmp {
                                 let mut alt_zero: Option<I> = None;
+                                let mut keep_lea = false;
                                 if zero_flags {
                                     if let Some((dst_p, mov_z)) =
                                         self.insts[iix.index()].flag_clobber_zero_to_mov()
                                     {
-                                        if let Some((_, a, b)) = flag_state.get()
+                                        if let Some((_, a, b, _)) = flag_state.get()
                                             && dst_p != a
                                             && dst_p != b
                                             && has_matching_flagdup_cmp_ahead(
@@ -6745,8 +6865,31 @@ impl<I: VCodeInst> VCode<I> {
                                         alt_zero = Some(xor_z);
                                     }
                                 }
+                                if alt_zero.is_none() && alu_zf_flags {
+                                    if let Some((dst_p, lea_inst)) =
+                                        self.insts[iix.index()].flag_clobber_add_to_lea()
+                                        && let Some((_, a, b, _)) = flag_state.get()
+                                        && dst_p != a
+                                        && dst_p != b
+                                        && has_matching_flagdup_cmp_ahead(
+                                            k,
+                                            &self.insts,
+                                            &preg_ops,
+                                            &applied,
+                                        )
+                                    {
+                                        alt_zero = Some(lea_inst);
+                                        keep_lea = true;
+                                    }
+                                }
                                 if let Some(ref z) = alt_zero {
+                                    if keep_lea {
+                                        PLIRON_KEEP_LEA.with(|c| c.set(true));
+                                    }
                                     do_emit(z, &mut disasm, &mut buffer, &mut state);
+                                    if keep_lea {
+                                        PLIRON_KEEP_LEA.with(|c| c.set(false));
+                                    }
                                 } else {
                                     let sw_rc = self.insts[iix.index()].is_term()
                                         == MachTerminator::RetCall
@@ -6798,7 +6941,7 @@ impl<I: VCodeInst> VCode<I> {
                         // PLIRON FLAGDUP: the edit's destination may
                         // rewrite a tracked compare operand; a stack
                         // (non-reg) destination cannot.
-                        if let (Some((_, a, b)), Some(preg)) =
+                        if let (Some((_, a, b, _)), Some(preg)) =
                             (flag_state.get(), to.as_reg())
                         {
                             if preg == a || preg == b {
@@ -6870,7 +7013,7 @@ impl<I: VCodeInst> VCode<I> {
                                         // rewrite a tracked compare
                                         // operand (the first was handled
                                         // at the `Edit::Move` arm top).
-                                        if let (Some((_, a, b)), Some(preg)) =
+                                        if let (Some((_, a, b, _)), Some(preg)) =
                                             (flag_state.get(), t2.as_reg())
                                         {
                                             if preg == a || preg == b {

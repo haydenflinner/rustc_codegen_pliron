@@ -6484,3 +6484,24 @@ clamp or overflow repair. Test `pliron-clif-opt/tests/x64_fcvt_inrange.rs`.
   forwarded to a `return_call` at the exact same ABI argument position and
   prefix signature.
 Test `pliron-clif-opt/tests/shrinkwrap_retcall.rs`.
+
+### `PLIRON_X64_ALU_ZF_FLAGS` and `PLIRON_X64_SUAMODE_LEA` refinement
+
+`machinst/mod.rs` (`FlagKind::SetsPartialCmp`, `MachInst::flag_reads_exact`,
+`MachInst::flag_clobber_add_to_lea`), `machinst/vcode.rs` (`PLIRON_KEEP_LEA`,
+`partial_flags_safe_after`, `has_matching_flagdup_cmp_ahead`),
+`isa/x64/inst/{mod,emit}.rs`, `machinst/lower.rs` (`arg_is_lea_base`):
+- `PLIRON_X64_ALU_ZF_FLAGS`: classifies 32/64-bit register-dest x64 ALU ops
+  (and `emit_lea`-shrunk self-base `lea`s) as `FlagKind::SetsPartialCmp`
+  establishing `ZF | SF | PF` identically to `test r, r` (never `CF`/`OF`),
+  verifies via `partial_flags_safe_after` that every reachable flag reader
+  before `CF`/`OF` are overwritten reads only valid bits (blocking `jl`/`jg`/
+  `jle`/`jb`/`ja`/`cmovl`/`adc`), and suppresses `emit_lea`'s shrink-to-`add`
+  (via `PLIRON_KEEP_LEA`) on intervening add-shaped `lea`s (e.g. pointer
+  increments) when preserving EFLAGS lets `FLAGDUP` elide a matching `test`
+  ahead. Test `pliron-clif-opt/tests/x64_alu_zf_flags.rs`.
+- `arg_is_lea_base` (`PLIRON_X64_SUAMODE_LEA`): restricts the non-reg-use
+  waiver for `iadd x, iconst` to `i64` two-register sums (`x = iadd a, b`,
+  neither `iconst`) with an `i32`-fitting displacement, matching the exact
+  shape x64 folds into `lea K(a, b)` without materializing an inner constant
+  into a register. Test `pliron-clif-opt/tests/x64_suamode_lea.rs`.

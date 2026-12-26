@@ -1977,13 +1977,163 @@ impl MachInst for Inst {
                 // A `lea` that `emit_lea` shrinks to `add` writes
                 // flags (the cmp3 miscompile: `leal 2(%rdx),%edx` emits
                 // `addl $2,%edx` between the two `cmpb`s of an
-                // equal-key dedup candidate).
+                // equal-key dedup candidate). When `PLIRON_KEEP_LEA` is
+                // active, `emit_lea` keeps the real flag-preserving `lea`.
+                // Otherwise it emits `addl`/`addq`, setting ZF/SF/PF
+                // identically to `testl`/`testq dst, dst`.
                 I::leal_rm(i) if lea_encodes_as_add(i.r32.as_ref().to_reg(), &i.m32) => {
-                    FlagKind::Other
+                    if crate::machinst::vcode::PLIRON_KEEP_LEA.with(|c| c.get()) {
+                        FlagKind::Neutral
+                    } else {
+                        let p = preg(i.r32.as_ref().to_reg().to_reg());
+                        FlagKind::SetsPartialCmp {
+                            key: 0x0a,
+                            a: p,
+                            b: p,
+                            valid_mask: XF_ZF | XF_SF | XF_PF,
+                        }
+                    }
                 }
                 I::leaq_rm(i) if lea_encodes_as_add(i.r64.as_ref().to_reg(), &i.m64) => {
-                    FlagKind::Other
+                    if crate::machinst::vcode::PLIRON_KEEP_LEA.with(|c| c.get()) {
+                        FlagKind::Neutral
+                    } else {
+                        let p = preg(i.r64.as_ref().to_reg().to_reg());
+                        FlagKind::SetsPartialCmp {
+                            key: 0x09,
+                            a: p,
+                            b: p,
+                            valid_mask: XF_ZF | XF_SF | XF_PF,
+                        }
+                    }
                 }
+                // Direct 64/32-bit register-dest ALU ops set ZF/SF/PF
+                // identically to `testq`/`testl dst, dst` (CF/OF differ
+                // for add/sub, so only `XF_ZF | XF_SF | XF_PF` is valid).
+                I::addq_rm(i) => {
+                    let p = preg(i.r64.as_ref().write.to_reg().to_reg());
+                    FlagKind::SetsPartialCmp { key: 0x09, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                }
+                I::subq_rm(i) => {
+                    let p = preg(i.r64.as_ref().write.to_reg().to_reg());
+                    FlagKind::SetsPartialCmp { key: 0x09, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                }
+                I::andq_rm(i) => {
+                    let p = preg(i.r64.as_ref().write.to_reg().to_reg());
+                    FlagKind::SetsPartialCmp { key: 0x09, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                }
+                I::orq_rm(i) => {
+                    let p = preg(i.r64.as_ref().write.to_reg().to_reg());
+                    FlagKind::SetsPartialCmp { key: 0x09, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                }
+                I::xorq_rm(i) => {
+                    let p = preg(i.r64.as_ref().write.to_reg().to_reg());
+                    FlagKind::SetsPartialCmp { key: 0x09, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                }
+                I::addl_rm(i) => {
+                    let p = preg(i.r32.as_ref().write.to_reg().to_reg());
+                    FlagKind::SetsPartialCmp { key: 0x0a, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                }
+                I::subl_rm(i) => {
+                    let p = preg(i.r32.as_ref().write.to_reg().to_reg());
+                    FlagKind::SetsPartialCmp { key: 0x0a, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                }
+                I::andl_rm(i) => {
+                    let p = preg(i.r32.as_ref().write.to_reg().to_reg());
+                    FlagKind::SetsPartialCmp { key: 0x0a, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                }
+                I::orl_rm(i) => {
+                    let p = preg(i.r32.as_ref().write.to_reg().to_reg());
+                    FlagKind::SetsPartialCmp { key: 0x0a, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                }
+                I::xorl_rm(i) => {
+                    let p = preg(i.r32.as_ref().write.to_reg().to_reg());
+                    FlagKind::SetsPartialCmp { key: 0x0a, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                }
+                I::addq_mi_sxb(i) => match &i.rm64 {
+                    asm::GprMem::Gpr(g) => {
+                        let p = preg(g.write.to_reg().to_reg());
+                        FlagKind::SetsPartialCmp { key: 0x09, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                    }
+                    _ => FlagKind::Other,
+                },
+                I::addq_mi_sxl(i) => match &i.rm64 {
+                    asm::GprMem::Gpr(g) => {
+                        let p = preg(g.write.to_reg().to_reg());
+                        FlagKind::SetsPartialCmp { key: 0x09, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                    }
+                    _ => FlagKind::Other,
+                },
+                I::subq_mi_sxb(i) => match &i.rm64 {
+                    asm::GprMem::Gpr(g) => {
+                        let p = preg(g.write.to_reg().to_reg());
+                        FlagKind::SetsPartialCmp { key: 0x09, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                    }
+                    _ => FlagKind::Other,
+                },
+                I::subq_mi_sxl(i) => match &i.rm64 {
+                    asm::GprMem::Gpr(g) => {
+                        let p = preg(g.write.to_reg().to_reg());
+                        FlagKind::SetsPartialCmp { key: 0x09, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                    }
+                    _ => FlagKind::Other,
+                },
+                I::addl_mi_sxb(i) => match &i.rm32 {
+                    asm::GprMem::Gpr(g) => {
+                        let p = preg(g.write.to_reg().to_reg());
+                        FlagKind::SetsPartialCmp { key: 0x0a, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                    }
+                    _ => FlagKind::Other,
+                },
+                I::addl_mi(i) => match &i.rm32 {
+                    asm::GprMem::Gpr(g) => {
+                        let p = preg(g.write.to_reg().to_reg());
+                        FlagKind::SetsPartialCmp { key: 0x0a, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                    }
+                    _ => FlagKind::Other,
+                },
+                I::subl_mi_sxb(i) => match &i.rm32 {
+                    asm::GprMem::Gpr(g) => {
+                        let p = preg(g.write.to_reg().to_reg());
+                        FlagKind::SetsPartialCmp { key: 0x0a, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                    }
+                    _ => FlagKind::Other,
+                },
+                I::subl_mi(i) => match &i.rm32 {
+                    asm::GprMem::Gpr(g) => {
+                        let p = preg(g.write.to_reg().to_reg());
+                        FlagKind::SetsPartialCmp { key: 0x0a, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                    }
+                    _ => FlagKind::Other,
+                },
+                I::addq_mr(i) => match &i.rm64 {
+                    asm::GprMem::Gpr(g) => {
+                        let p = preg(g.write.to_reg().to_reg());
+                        FlagKind::SetsPartialCmp { key: 0x09, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                    }
+                    _ => FlagKind::Other,
+                },
+                I::subq_mr(i) => match &i.rm64 {
+                    asm::GprMem::Gpr(g) => {
+                        let p = preg(g.write.to_reg().to_reg());
+                        FlagKind::SetsPartialCmp { key: 0x09, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                    }
+                    _ => FlagKind::Other,
+                },
+                I::addl_mr(i) => match &i.rm32 {
+                    asm::GprMem::Gpr(g) => {
+                        let p = preg(g.write.to_reg().to_reg());
+                        FlagKind::SetsPartialCmp { key: 0x0a, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                    }
+                    _ => FlagKind::Other,
+                },
+                I::subl_mr(i) => match &i.rm32 {
+                    asm::GprMem::Gpr(g) => {
+                        let p = preg(g.write.to_reg().to_reg());
+                        FlagKind::SetsPartialCmp { key: 0x0a, a: p, b: p, valid_mask: XF_ZF | XF_SF | XF_PF }
+                    }
+                    _ => FlagKind::Other,
+                },
                 _ => {
                     if flag_preserving_mnemonic(&inst.mnemonic()) {
                         FlagKind::Neutral
@@ -2405,6 +2555,127 @@ impl MachInst for Inst {
                     Inst::imm(OperandSize::Size32, 0, dst.to_writable_reg()),
                 ))
             }
+            _ => None,
+        }
+    }
+
+    fn flag_reads_exact(&self) -> Option<u8> {
+        match self {
+            Inst::JmpCond { cc, .. } => Some(cc_flag_need(*cc)),
+            Inst::JmpCondOr { cc1, cc2, .. } => Some(cc_flag_need(*cc1) | cc_flag_need(*cc2)),
+            Inst::JmpKnown { .. }
+            | Inst::Rets { .. }
+            | Inst::XmmZeros { .. }
+            | Inst::GprZeros { .. }
+            | Inst::DummyUse { .. }
+            | Inst::Unwind { .. }
+            | Inst::SequencePoint
+            | Inst::LabelAddress { .. }
+            | Inst::LoadExtName { .. } => Some(0),
+            Inst::External { inst } => {
+                let mn = inst.mnemonic();
+                let mn = mn.as_ref();
+                if let Some(rest) = mn.strip_prefix("cmov") {
+                    let (cc, sz) = rest.split_at(rest.len().checked_sub(1)?);
+                    if "wlq".contains(sz) {
+                        return Some(cc_flag_need(cc_by_name(cc)?));
+                    }
+                    return None;
+                }
+                if let Some(cc) = mn.strip_prefix("set") {
+                    return Some(cc_flag_need(cc_by_name(cc)?));
+                }
+                let ef = twoaddr::cond_flag_effect(self);
+                if !ef.unknown && ef.reads == 0 {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn flag_clobber_add_to_lea(&self) -> Option<(PReg, Inst)> {
+        use asm::inst::Inst as I;
+        let Inst::External { inst } = self else {
+            return None;
+        };
+        let lea_disp = |bits: u8, dst: Reg, disp: i32| -> Option<(PReg, Inst)> {
+            let rr = dst.to_real_reg()?;
+            let amode = asm::Amode::ImmReg {
+                base: Gpr::unwrap_new(dst),
+                simm32: asm::AmodeOffsetPlusKnownOffset {
+                    simm32: disp.into(),
+                    offset: None,
+                },
+                trap: None,
+            };
+            let wdst = Writable::from_reg(dst);
+            let lea_inst: asm::Inst<external::CraneliftRegisters> = if bits == 32 {
+                asm::inst::leal_rm::new(wdst, amode).into()
+            } else {
+                asm::inst::leaq_rm::new(wdst, amode).into()
+            };
+            Some((PReg::from(rr), Inst::External { inst: lea_inst }))
+        };
+        match inst {
+            I::leal_rm(i) if lea_encodes_as_add(i.r32.as_ref().to_reg(), &i.m32) => {
+                let rr = i.r32.as_ref().to_reg().to_reg().to_real_reg()?;
+                Some((PReg::from(rr), self.clone()))
+            }
+            I::leaq_rm(i) if lea_encodes_as_add(i.r64.as_ref().to_reg(), &i.m64) => {
+                let rr = i.r64.as_ref().to_reg().to_reg().to_real_reg()?;
+                Some((PReg::from(rr), self.clone()))
+            }
+            I::addq_mi_sxb(i) => match &i.rm64 {
+                asm::GprMem::Gpr(g) => {
+                    lea_disp(64, g.write.to_reg().to_reg(), i32::from(i.imm8.value()))
+                }
+                _ => None,
+            },
+            I::addq_mi_sxl(i) => match &i.rm64 {
+                asm::GprMem::Gpr(g) => lea_disp(64, g.write.to_reg().to_reg(), i.imm32.value()),
+                _ => None,
+            },
+            I::subq_mi_sxb(i) => match &i.rm64 {
+                asm::GprMem::Gpr(g) => {
+                    lea_disp(64, g.write.to_reg().to_reg(), -i32::from(i.imm8.value()))
+                }
+                _ => None,
+            },
+            I::subq_mi_sxl(i) => match &i.rm64 {
+                asm::GprMem::Gpr(g) => {
+                    lea_disp(64, g.write.to_reg().to_reg(), i.imm32.value().checked_neg()?)
+                }
+                _ => None,
+            },
+            I::addl_mi_sxb(i) => match &i.rm32 {
+                asm::GprMem::Gpr(g) => {
+                    lea_disp(32, g.write.to_reg().to_reg(), i32::from(i.imm8.value()))
+                }
+                _ => None,
+            },
+            I::addl_mi(i) => match &i.rm32 {
+                asm::GprMem::Gpr(g) => {
+                    lea_disp(32, g.write.to_reg().to_reg(), i.imm32.value().cast_signed())
+                }
+                _ => None,
+            },
+            I::subl_mi_sxb(i) => match &i.rm32 {
+                asm::GprMem::Gpr(g) => {
+                    lea_disp(32, g.write.to_reg().to_reg(), -i32::from(i.imm8.value()))
+                }
+                _ => None,
+            },
+            I::subl_mi(i) => match &i.rm32 {
+                asm::GprMem::Gpr(g) => lea_disp(
+                    32,
+                    g.write.to_reg().to_reg(),
+                    i.imm32.value().cast_signed().checked_neg()?,
+                ),
+                _ => None,
+            },
             _ => None,
         }
     }
