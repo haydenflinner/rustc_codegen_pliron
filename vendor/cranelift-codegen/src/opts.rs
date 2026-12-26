@@ -564,12 +564,13 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         }
     }
 
-    /// PLIRON (`PLIRON_SHIFT_NEG=1`, opt-in): fold modulo-width shift-count
-    /// arithmetic `(K - y) -> -y`, `((K - a) - b) -> -(a + b)`, `(K + y) -> y`
-    /// on wrapping shifts/rotates whenever `K` is a non-zero multiple of `ty.bits()`.
+    /// PLIRON (`PLIRON_SHIFT_NEG`, default on since 2026-12-26, `=0` off): fold
+    /// modulo-width shift-count arithmetic `(K - y) -> -y`,
+    /// `((K - a) - b) -> -(a + b)`, `(K + y) -> y` on wrapping shifts/rotates
+    /// whenever `K` is a non-zero multiple of `ty.bits()`.
     fn pliron_shift_neg_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_SHIFT_NEG").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_SHIFT_NEG").as_deref() != Ok("0"))
     }
 
     fn pliron_shift_neg_k_ok(&mut self, ty: Type, k: u64) -> bool {

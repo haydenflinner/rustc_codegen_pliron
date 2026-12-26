@@ -6347,7 +6347,7 @@ their tied `arg0` on behalf of three-address `Iadd`/`Bxor`. Test
 ### `PLIRON_SHIFT_NEG`: modulo-width shift-count negation in the egraph
 
 `opts/pliron.isle`, `opts.rs` (`pliron_shift_neg_on`, `pliron_shift_neg_k_ok`;
-opt-in `=1`, keyed in `stepcache.rs::VENDOR_KNOBS`). CLIF wrapping shifts and
+default on since 2026-12-26, `=0` off, keyed in `stepcache.rs::VENDOR_KNOBS`). CLIF wrapping shifts and
 rotates (`ishl`/`ushr`/`sshr`/`rotl`/`rotr`) on scalar integer type `ty` of
 width `W <= 64` mask their shift amount mod `W`, and every scalar integer shift
 amount type has modulus `2^aty.bits >= 256` divisible by `W`. For any non-zero
