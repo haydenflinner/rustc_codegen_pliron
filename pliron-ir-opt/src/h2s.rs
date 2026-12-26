@@ -55,8 +55,8 @@ use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
 use pliron_llvm::attributes::ICmpPredicateAttr;
 use pliron_llvm::ops::{
-    AllocaOp, BitcastOp, CallIntrinsicOp, CallOp, FreezeOp, GetElementPtrOp, ICmpOp, LoadOp,
-    PtrToIntOp, ReturnOp, StoreOp,
+    AllocaOp, BitcastOp, CallIntrinsicOp, CallOp, CondBrOp, ExtractValueOp, FreezeOp,
+    GetElementPtrOp, ICmpOp, InsertValueOp, LoadOp, PtrToIntOp, ReturnOp, StoreOp,
 };
 use pliron_llvm::types::{ArrayType, FuncType, PointerType, VoidType};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -249,10 +249,99 @@ fn analyze_alloc(
     exact_base.insert(alloc_val);
     derived.insert(alloc_val);
 
-    // Track pending block params to avoid O(n^2) re-checking.
+    // Track pending block params so dead-null-arm checks are independent of
+    // use-list iteration order.
     let mut queued_bps: FxHashSet<Value> = FxHashSet::default();
+    let mut pending_bps: Vec<(Value, usize, usize)> = Vec::new(); // (bp, sbi, arg_idx)
+    // Blocks provably unreachable once `alloc_op` is replaced by a non-null
+    // `alloca` (only the unique target of a `cond_br` on `exact_base == 0`
+    // or `exact_base != 0`, and blocks it dominates).
+    let mut dead_roots: FxHashSet<usize> = FxHashSet::default();
+    let is_dead_blk = |cfg: &FnCfg, dead_roots: &FxHashSet<usize>, bi: usize| -> bool {
+        dead_roots
+            .iter()
+            .any(|&r| cfg.dom.dominates(cfg.blocks[r], cfg.blocks[bi]))
+    };
+    let record_dead_arm =
+        |dead_roots: &mut FxHashSet<usize>, cmp_op: Ptr<Operation>, is_eq: bool| {
+        if cmp_op.deref(ctx).get_num_results() != 1 {
+            return;
+        }
+        let cr = cmp_op.deref(ctx).get_result(ctx, 0);
+        for u in cr.uses_iter(ctx) {
+            let cu = u.user_op();
+            if u.find_index(ctx) != 0 || !Operation::is_op::<CondBrOp>(cu, ctx) {
+                continue;
+            }
+            // If `is_eq` (`p == 0`), the true arm (succ 0) is dead.
+            // If `!is_eq` (`p != 0`), the false arm (succ 1) is dead.
+            let dead_slot = if is_eq { 0 } else { 1 };
+            let Some(dest) = cu.deref(ctx).successors(ctx).nth(dead_slot) else {
+                continue;
+            };
+            let Some(&dbi) = cfg.blk_idx.get(&dest) else {
+                continue;
+            };
+            // Only provably dead if `dest`'s sole predecessor is `cu`
+            // (and not a duplicate arm of the same `cond_br`).
+            if cfg.preds[dbi].len() == 1 && cfg.preds[dbi][0].1 == cu {
+                dead_roots.insert(dbi);
+            }
+        }
+    };
+    // Track exact-base values stored into aggregates via `insert_value`:
+    // agg_val -> index path carrying an `exact_base` value.
+    let mut agg_fields: FxHashMap<Value, Vec<u32>> = FxHashMap::default();
+    let mut agg_work: Vec<Value> = Vec::new();
+    let mut agg_seen: FxHashSet<Value> = FxHashSet::default();
 
-    while let Some(v) = work.pop() {
+    while !work.is_empty() || !pending_bps.is_empty() {
+        let Some(v) = work.pop() else {
+            // Re-try deferred block params once all currently known `null_cmps`
+            // (and their provably-dead OOM arms) have been recorded.
+            let mut next_pending = Vec::new();
+            let mut progress = false;
+            for (bp, sbi, k) in std::mem::take(&mut pending_bps) {
+                if exact_base.contains(&bp) {
+                    continue;
+                }
+                let mut all_ok = true;
+                for &(pbi, term, slot) in &cfg.preds[sbi] {
+                    if !cfg.dom.contains(cfg.blocks[pbi])
+                        || is_dead_blk(cfg, &dead_roots, pbi)
+                    {
+                        continue;
+                    }
+                    let pdyn = Operation::get_op_dyn(term, ctx);
+                    let Some(pbr) = op_cast::<dyn BranchOpInterface>(&*pdyn) else {
+                        return None;
+                    };
+                    let pargs = pbr.successor_operands(ctx, slot);
+                    let Some(&pa) = pargs.get(k) else {
+                        return None;
+                    };
+                    if !exact_base.contains(&pa) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    exact_base.insert(bp);
+                    if derived.insert(bp) {
+                        work.push(bp);
+                    }
+                    progress = true;
+                } else {
+                    next_pending.push((bp, sbi, k));
+                }
+            }
+            if !progress {
+                // At least one live predecessor passes a non-exact_base value.
+                return None;
+            }
+            pending_bps = next_pending;
+            continue;
+        };
         let is_exact = exact_base.contains(&v);
         for uref in v.uses_iter(ctx) {
             let u = uref.user_op();
@@ -346,6 +435,7 @@ fn analyze_alloc(
                 let is_eq = null_cmp_kind(ctx, st, u, v)?;
                 if null_cmp_set.insert(u) {
                     null_cmps.push((u, is_eq));
+                    record_dead_arm(&mut dead_roots, u, is_eq);
                 }
                 if use_op_set.insert(u) {
                     use_ops.push(u);
@@ -367,6 +457,7 @@ fn analyze_alloc(
                     let is_eq = null_cmp_kind(ctx, st, iu, iv)?;
                     if null_cmp_set.insert(iu) {
                         null_cmps.push((iu, is_eq));
+                        record_dead_arm(&mut dead_roots, iu, is_eq);
                     }
                     if use_op_set.insert(iu) {
                         use_ops.push(iu);
@@ -377,6 +468,76 @@ fn analyze_alloc(
                 }
                 if use_op_set.insert(u) {
                     use_ops.push(u);
+                }
+                continue;
+            }
+
+            // Track `exact_base` inserted into an aggregate when every use of
+            // the aggregate is either another `insert_value` (at a disjoint
+            // index path) or `extract_value`.
+            if let Some(ins) = Operation::get_op::<InsertValueOp>(u, ctx) {
+                if !is_exact || idx != 1 || u.deref(ctx).get_num_results() != 1 {
+                    return None;
+                }
+                let path = ins.indices(ctx);
+                let agg_r = u.deref(ctx).get_result(ctx, 0);
+                agg_fields.insert(agg_r, path);
+                if agg_seen.insert(agg_r) {
+                    agg_work.push(agg_r);
+                }
+                if use_op_set.insert(u) {
+                    use_ops.push(u);
+                }
+                // Walk aggregate uses inline so extracted fields join `work`
+                // and `exact_base` before checking `preds` of any block params!
+                while let Some(av) = agg_work.pop() {
+                    let apath = agg_fields[&av].clone();
+                    for ause in av.uses_iter(ctx) {
+                        let au = ause.user_op();
+                        let aidx = ause.find_index(ctx);
+                        if !cfg.op_pos.contains_key(&au) {
+                            return None;
+                        }
+                        if let Some(ex) = Operation::get_op::<ExtractValueOp>(au, ctx) {
+                            if aidx != 0 || au.deref(ctx).get_num_results() != 1 {
+                                return None;
+                            }
+                            let epath = ex.indices(ctx);
+                            if epath == apath {
+                                let ev = au.deref(ctx).get_result(ctx, 0);
+                                if !is_ptr_ty(ctx, ev) {
+                                    return None;
+                                }
+                                exact_base.insert(ev);
+                                if derived.insert(ev) {
+                                    work.push(ev);
+                                }
+                                if use_op_set.insert(au) {
+                                    use_ops.push(au);
+                                }
+                            } else if epath.starts_with(&apath) || apath.starts_with(&epath) {
+                                // Partial overlap on nested aggregate: refuse.
+                                return None;
+                            }
+                        } else if let Some(ins2) = Operation::get_op::<InsertValueOp>(au, ctx) {
+                            if aidx != 0 || au.deref(ctx).get_num_results() != 1 {
+                                return None;
+                            }
+                            let p2 = ins2.indices(ctx);
+                            // Reject overwriting or partially overlapping our field.
+                            if p2.starts_with(&apath) || apath.starts_with(&p2) {
+                                return None;
+                            }
+                            let ar2 = au.deref(ctx).get_result(ctx, 0);
+                            agg_fields.insert(ar2, apath.clone());
+                            if agg_seen.insert(ar2) {
+                                agg_work.push(ar2);
+                            }
+                        } else {
+                            // Aggregate escapes!
+                            return None;
+                        }
+                    }
                 }
                 continue;
             }
@@ -440,23 +601,9 @@ fn analyze_alloc(
                         if cfg.preds[sbi].is_empty() {
                             return None;
                         }
-                        // Verify every reachable incoming edge supplies an exact_base value.
-                        for &(pbi, term, slot) in &cfg.preds[sbi] {
-                            if !cfg.dom.contains(cfg.blocks[pbi]) {
-                                continue;
-                            }
-                            let pdyn = Operation::get_op_dyn(term, ctx);
-                            let pbr = op_cast::<dyn BranchOpInterface>(&*pdyn)?;
-                            let pargs = pbr.successor_operands(ctx, slot);
-                            let &pa = pargs.get(k)?;
-                            if !exact_base.contains(&pa) {
-                                return None;
-                            }
-                        }
-                        exact_base.insert(bp);
-                        if derived.insert(bp) {
-                            work.push(bp);
-                        }
+                        // Defer verification until all `null_cmps` on current
+                        // `work` items have recorded their provably-dead arms.
+                        pending_bps.push((bp, sbi, k));
                     }
                 }
                 if matched_any {
@@ -540,14 +687,17 @@ fn analyze_alloc(
             false
         }
     };
-    if !alloc_blk_stops {
+        if !alloc_blk_stops {
         for &si in &cfg.succs[abi] {
-            if seen_nf.insert(si) {
+            if !is_dead_blk(cfg, &dead_roots, si) && seen_nf.insert(si) {
                 wl.push(si);
             }
         }
     }
     while let Some(bi) = wl.pop() {
+        if is_dead_blk(cfg, &dead_roots, bi) {
+            continue;
+        }
         if bi == abi {
             // Re-entered `alloc_op`'s block without crossing a matched dealloc!
             return None;
@@ -566,7 +716,7 @@ fn analyze_alloc(
             }
         }
         for &si in &cfg.succs[bi] {
-            if seen_nf.insert(si) {
+            if !is_dead_blk(cfg, &dead_roots, si) && seen_nf.insert(si) {
                 wl.push(si);
             }
         }
@@ -1300,6 +1450,102 @@ mod tests {
         ops_into(&ctx, blocks(&ctx, f)[0], &mut eops);
         st.consts.insert(eops[2].deref(&ctx).get_result(&ctx, 0), ConstVal::Undef);
         assert_eq!(run_with_limits(&mut ctx, &mut st, 4096, 64), 0);
+    }
+
+    #[test]
+    fn promotes_through_null_check_phi_and_insert_extract_value() {
+        let src = format!(
+            r#"builtin.module @m {{
+^block_0_0():
+{DECLS}
+  llvm.func @t: llvm.func <builtin.integer i32 (builtin.integer i32) variadic = false> [] {{
+  ^entry(x: builtin.integer i32):
+    sz = llvm.constant <builtin.integer <16: i64>> : builtin.integer i64;
+    al = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+    zero = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+    nul = llvm.undef : llvm.ptr (0);
+    ud = llvm.undef : llvm.struct <{{ llvm.ptr (0), builtin.integer i64 }} : Unpacked>;
+    p = llvm.call @__rust_alloc (sz, al) : llvm.func <llvm.ptr (0) (builtin.integer i64, builtin.integer i64) variadic = false>;
+    pi = llvm.ptrtoint p to builtin.integer i64;
+    is_null = llvm.icmp pi <EQ> zero : builtin.integer i1;
+    llvm.cond_br if is_null ^oom() else ^ok()
+  ^oom():
+    llvm.br ^merge(nul)
+  ^ok():
+    llvm.br ^merge(p)
+  ^merge(q: llvm.ptr (0)):
+    s0 = llvm.insert_value ud[0], q : llvm.struct <{{ llvm.ptr (0), builtin.integer i64 }} : Unpacked>;
+    s1 = llvm.insert_value s0[1], sz : llvm.struct <{{ llvm.ptr (0), builtin.integer i64 }} : Unpacked>;
+    e0 = llvm.extract_value s1[0] : llvm.ptr (0);
+    llvm.store *e0 <- x;
+    r = llvm.load e0 : builtin.integer i32;
+    _d = llvm.call @__rust_dealloc (e0, sz, al) : llvm.func <llvm.void (llvm.ptr (0), builtin.integer i64, builtin.integer i64) variadic = false>;
+    llvm.return r
+  }}
+}}"#
+        );
+        let (mut ctx, mut st, f) = load_fn(&src, &[(0, 16), (1, 4), (2, 0)]);
+        assert_eq!(run_with_limits(&mut ctx, &mut st, 4096, 64), 1);
+        assert_eq!(count_calls(&ctx, &st, f, "__rust_alloc"), 0);
+        assert_eq!(count_calls(&ctx, &st, f, "__rust_dealloc"), 0);
+    }
+
+    #[test]
+    fn rejects_phi_with_non_dead_null_pred() {
+        let src = format!(
+            r#"builtin.module @m {{
+^block_0_0():
+{DECLS}
+  llvm.func @t: llvm.func <builtin.integer i32 (builtin.integer i1, builtin.integer i32) variadic = false> [] {{
+  ^entry(flag: builtin.integer i1, x: builtin.integer i32):
+    sz = llvm.constant <builtin.integer <16: i64>> : builtin.integer i64;
+    al = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+    zero = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+    nul = llvm.undef : llvm.ptr (0);
+    p = llvm.call @__rust_alloc (sz, al) : llvm.func <llvm.ptr (0) (builtin.integer i64, builtin.integer i64) variadic = false>;
+    llvm.cond_br if flag ^oom() else ^chk()
+  ^chk():
+    pi = llvm.ptrtoint p to builtin.integer i64;
+    is_null = llvm.icmp pi <EQ> zero : builtin.integer i1;
+    llvm.cond_br if is_null ^oom() else ^ok()
+  ^oom():
+    llvm.br ^merge(nul)
+  ^ok():
+    llvm.br ^merge(p)
+  ^merge(q: llvm.ptr (0)):
+    llvm.store *q <- x;
+    r = llvm.load q : builtin.integer i32;
+    _d = llvm.call @__rust_dealloc (q, sz, al) : llvm.func <llvm.void (llvm.ptr (0), builtin.integer i64, builtin.integer i64) variadic = false>;
+    llvm.return r
+  }}
+}}"#
+        );
+        let (mut ctx, mut st, f) = load_fn(&src, &[(0, 16), (1, 4), (2, 0)]);
+        assert_eq!(run_with_limits(&mut ctx, &mut st, 4096, 64), 0);
+        assert_eq!(count_calls(&ctx, &st, f, "__rust_alloc"), 1);
+    }
+
+    #[test]
+    fn rejects_insert_value_aggregate_escape() {
+        let src = format!(
+            r#"builtin.module @m {{
+^block_0_0():
+{DECLS}
+  llvm.func @t: llvm.func <llvm.struct <{{ llvm.ptr (0), builtin.integer i64 }} : Unpacked> () variadic = false> [] {{
+  ^entry():
+    sz = llvm.constant <builtin.integer <16: i64>> : builtin.integer i64;
+    al = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+    ud = llvm.undef : llvm.struct <{{ llvm.ptr (0), builtin.integer i64 }} : Unpacked>;
+    p = llvm.call @__rust_alloc (sz, al) : llvm.func <llvm.ptr (0) (builtin.integer i64, builtin.integer i64) variadic = false>;
+    s0 = llvm.insert_value ud[0], p : llvm.struct <{{ llvm.ptr (0), builtin.integer i64 }} : Unpacked>;
+    _d = llvm.call @__rust_dealloc (p, sz, al) : llvm.func <llvm.void (llvm.ptr (0), builtin.integer i64, builtin.integer i64) variadic = false>;
+    llvm.return s0
+  }}
+}}"#
+        );
+        let (mut ctx, mut st, f) = load_fn(&src, &[(0, 16), (1, 4)]);
+        assert_eq!(run_with_limits(&mut ctx, &mut st, 4096, 64), 0);
+        assert_eq!(count_calls(&ctx, &st, f, "__rust_alloc"), 1);
     }
 
     #[test]
