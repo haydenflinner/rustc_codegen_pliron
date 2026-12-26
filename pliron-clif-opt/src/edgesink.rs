@@ -232,11 +232,239 @@ fn apply(func: &mut Function, b: Block, edge: usize, set: &[Inst]) -> bool {
 
 /// Phase 2: edge sinking leaves shared producers behind — `band acc,
 /// mask` feeding `bor`s now living in several edge blocks all hang off
+fn push_load_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_EDGESINK_PUSHLOAD", "1"));
+    *ON
+}
+
+fn clobbers_mem(op: Opcode) -> bool {
+    op.can_store() || op.is_call() || op.other_side_effects()
+}
+
+fn is_plain_notrap_load(func: &Function, i: Inst) -> bool {
+    let InstructionData::Load { opcode, flags, .. } = func.dfg.insts[i] else {
+        return false;
+    };
+    matches!(
+        opcode,
+        Opcode::Load
+            | Opcode::Uload8
+            | Opcode::Sload8
+            | Opcode::Uload16
+            | Opcode::Sload16
+            | Opcode::Uload32
+            | Opcode::Sload32
+    ) && func.dfg.mem_flags[flags].notrap()
+        && !func.dfg.mem_flags[flags].volatile()
+}
+
+/// True iff every CFG path from `b` to `lca` (without revisiting `b`) is free
+/// of memory-clobbering instructions and cannot revisit `lca` in a cycle
+/// without passing through `b`.
+fn path_store_free(
+    cfg: &ControlFlowGraph,
+    has_clobber: &FxHashSet<Block>,
+    b: Block,
+    lca: Block,
+    cache: &mut FxHashMap<(Block, Block), bool>,
+    budget: &mut usize,
+) -> bool {
+    if let Some(&res) = cache.get(&(b, lca)) {
+        return res;
+    }
+    let mut visited: FxHashSet<Block> = FxHashSet::default();
+    let mut wl: Vec<Block> = Vec::new();
+    for p in cfg.pred_iter(lca) {
+        if p.block == lca {
+            cache.insert((b, lca), false);
+            return false;
+        }
+        if p.block != b && visited.insert(p.block) {
+            wl.push(p.block);
+        }
+    }
+    while let Some(x) = wl.pop() {
+        if *budget == 0 || x == lca || has_clobber.contains(&x) {
+            cache.insert((b, lca), false);
+            return false;
+        }
+        *budget -= 1;
+        for p in cfg.pred_iter(x) {
+            if p.block == lca {
+                cache.insert((b, lca), false);
+                return false;
+            }
+            if p.block != b && visited.insert(p.block) {
+                wl.push(p.block);
+            }
+        }
+    }
+    cache.insert((b, lca), true);
+    true
+}
+
+/// Sink plain `notrap` non-volatile loads from high-load dominating blocks `b`
+/// (`>= MIN_BLOCK_LOADS` plain loads in `b`) to the dominator-tree LCA of
+/// their use blocks (`PLIRON_EDGESINK_PUSHLOAD=1`). High-load blocks (such as
+/// CubeCL metadata-loading kernel prologues) exceed register capacity and spill
+/// loads used only in later blocks; small blocks stay untouched so adjacent
+/// `ldp` pairs are preserved.
+/// Never duplicates loads (1 load -> 1 load), never sinks into a deeper loop,
+/// and requires all CFG paths from the load to the head of `lca` to be free of
+/// stores, calls, and other side effects.
+const MIN_BLOCK_LOADS: usize = 6;
+
+fn push_loads_to_lca(
+    func: &mut Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    la: &LoopAnalysis,
+    use_in: &mut FxHashMap<Value, FxHashSet<Block>>,
+) -> usize {
+    let mut has_clobber: FxHashSet<Block> = FxHashSet::default();
+    let mut last_clobber: FxHashMap<Block, usize> = FxHashMap::default();
+    for b in func.layout.blocks() {
+        for (idx, i) in func.layout.block_insts(b).enumerate() {
+            if clobbers_mem(func.dfg.insts[i].opcode()) {
+                has_clobber.insert(b);
+                last_clobber.insert(b, idx);
+            }
+        }
+    }
+    // Preserve relative order of loads sunk into the same `lca` by inserting
+    // before `lca`'s original first instruction (keeps adjacent offsets paired).
+    let mut anchors: FxHashMap<Block, Option<Inst>> = FxHashMap::default();
+    let mut path_cache: FxHashMap<(Block, Block), bool> = FxHashMap::default();
+    let mut budget: usize = 4096;
+    let mut moved = 0;
+
+    let rpo: Vec<Block> = dt.cfg_postorder().iter().rev().copied().collect();
+    for b in rpo {
+        let my_loop = la.innermost_loop(b);
+        let b_last_clobber = last_clobber.get(&b).copied();
+        let insts: Vec<Inst> = func.layout.block_insts(b).collect();
+        let plain_loads = insts
+            .iter()
+            .filter(|&&i| is_plain_notrap_load(func, i))
+            .count();
+        if plain_loads < MIN_BLOCK_LOADS {
+            continue;
+        }
+        for (idx, i) in insts.into_iter().enumerate() {
+            if b_last_clobber.is_some_and(|c| idx < c) {
+                continue;
+            }
+            if !is_plain_notrap_load(func, i) || func.dfg.inst_results(i).len() != 1 {
+                continue;
+            }
+            let vr = func.dfg.first_result(i);
+            let v = func.dfg.resolve_aliases(vr);
+            if v != vr {
+                continue;
+            }
+            let Some(ub) = use_in.get(&v) else {
+                continue;
+            };
+            if ub.is_empty() || ub.contains(&b) {
+                continue;
+            }
+            let ubs: Vec<Block> = ub.iter().copied().collect();
+            if !ubs
+                .iter()
+                .all(|&u| u != b && dt.try_dominates(b, u, &func.layout))
+            {
+                continue;
+            }
+            // Lowest common dominator of all use blocks.
+            let mut lca = ubs[0];
+            let mut ok = true;
+            for &u in &ubs[1..] {
+                while !dt.try_dominates(lca, u, &func.layout) {
+                    let Some(p) = dt.idom(lca) else {
+                        ok = false;
+                        break;
+                    };
+                    lca = p;
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            // Lift `lca` out of any deeper loop so the load never runs more often.
+            while lca != b && la.innermost_loop(lca) != my_loop {
+                let Some(p) = dt.idom(lca) else {
+                    ok = false;
+                    break;
+                };
+                lca = p;
+            }
+            if !ok
+                || lca == b
+                || la.innermost_loop(lca) != my_loop
+                || !dt.try_dominates(b, lca, &func.layout)
+            {
+                continue;
+            }
+            // Operands must strictly dominate `lca` (not defined inside `lca`).
+            let ops_ok = func.dfg.inst_args(i).iter().all(|w| {
+                match func.dfg.resolved_value_def(*w) {
+                    ValueDef::Result(d, _) => func
+                        .layout
+                        .inst_block(d)
+                        .is_some_and(|db| db != lca && dt.try_dominates(db, lca, &func.layout)),
+                    ValueDef::Param(pb, _) => {
+                        pb == lca || dt.try_dominates(pb, lca, &func.layout)
+                    }
+                    _ => false,
+                }
+            });
+            if !ops_ok {
+                continue;
+            }
+            if !path_store_free(cfg, &has_clobber, b, lca, &mut path_cache, &mut budget) {
+                continue;
+            }
+            let anchor = *anchors
+                .entry(lca)
+                .or_insert_with(|| func.layout.first_inst(lca));
+            func.layout.remove_inst(i);
+            match anchor {
+                Some(a) => func.layout.insert_inst(i, a),
+                None => func.layout.append_inst(i, lca),
+            }
+            for w in func.dfg.inst_args(i).to_vec() {
+                let wr = func.dfg.resolve_aliases(w);
+                use_in.entry(wr).or_default().insert(lca);
+                let still_used = func.layout.block_insts(b).any(|ui| {
+                    func.dfg
+                        .inst_values(ui)
+                        .any(|x| func.dfg.resolve_aliases(x) == wr)
+                });
+                if !still_used {
+                    use_in.entry(wr).or_default().remove(&b);
+                }
+            }
+            moved += 1;
+        }
+    }
+    moved
+}
+
 /// the hot block. Clone such a def into each block that uses it when
 /// every use sits in a strictly-dominated block at the same loop
 /// depth (never sink into a deeper loop — that trades the def's one
 /// execution for per-iteration work).
-fn push_to_use_blocks(func: &mut Function, dt: &DominatorTree, la: &LoopAnalysis) -> usize {
+fn push_to_use_blocks(
+    func: &mut Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    la: &LoopAnalysis,
+    push_loads: bool,
+) -> usize {
     // value -> use blocks; `inst_values` covers terminator edge args,
     // attributing them to the pred block (a `b`-edge arg makes `b` a
     // use block, which the `ub.contains(&b)` test then rejects).
@@ -347,6 +575,9 @@ fn push_to_use_blocks(func: &mut Function, dt: &DominatorTree, la: &LoopAnalysis
             pushed += 1;
         }
     }
+    if push_loads {
+        pushed += push_loads_to_lca(func, cfg, dt, la, &mut use_in);
+    }
     pushed
 }
 
@@ -357,6 +588,11 @@ pub fn run(func: &mut Function) -> usize {
 /// `run`; `noback` (`PLIRON_EDGESINK_NOBACK=1`) keeps the `brif` phase off
 /// loop back edges.
 pub fn run_with(func: &mut Function, noback: bool) -> usize {
+    run_with_opts(func, noback, push_load_on())
+}
+
+/// `run_with`, with explicit control over `PLIRON_EDGESINK_PUSHLOAD` for tests.
+pub fn run_with_opts(func: &mut Function, noback: bool, push_loads: bool) -> usize {
     let uses = use_counts(func);
     let mut changed = 0;
     // A load on the edge saves work only when the edge leaves a loop
@@ -423,13 +659,12 @@ pub fn run_with(func: &mut Function, noback: bool) -> usize {
     let (cfg, dt, la) = analyses(func);
     let sunk = exit_sink(func, &cfg, &dt, &la);
     // Exit sinking splits edges: the push phase needs the new blocks.
-    let (dt, la) = if sunk > 0 {
-        let (_, dt, la) = analyses(func);
-        (dt, la)
+    let (cfg, dt, la) = if sunk > 0 {
+        analyses(func)
     } else {
-        (dt, la)
+        (cfg, dt, la)
     };
-    changed + sunk + push_to_use_blocks(func, &dt, &la)
+    changed + sunk + push_to_use_blocks(func, &cfg, &dt, &la, push_loads)
 }
 
 fn analyses(func: &Function) -> (ControlFlowGraph, DominatorTree, LoopAnalysis) {
