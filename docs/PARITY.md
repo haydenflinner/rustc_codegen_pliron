@@ -816,7 +816,7 @@ column; instructions take the minimum over rounds.
 | csv | 1.093x | 0.984x | 1.097x (**1.036x**‡‡) |
 | sha2 | 1.511x | 1.016x | 1.250x |
 | httparse | 1.173x (**1.016x**✦) | 0.943x (**0.768x**✦) | 1.187x (**1.028x**✦) |
-| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, 1.0809x♭, 1.077x‡‡, 1.033x§§, **1.028x**¶¶) |
+| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, 1.0809x♭, 1.077x‡‡, 1.033x§§, **1.029x**¶¶) |
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
 (1.082x), exact **1.142x** (1.177x). Only image's code moved (exact
@@ -846,11 +846,14 @@ on rebased main, all 10 popular crates flat or better: `ripgrep`
 `gate.py` 200/200 passed).
 
 ¶¶ 2026-12-26 (`docs/history/2026-12-26-tokio-wave2.md`): `tokio` exact
-callgrind `1.0334x -> 1.0281x` (`284.24M -> 282.78M`, `-1.46M`; `zstd`
+callgrind `1.0334x -> 1.0286x` (`284.24M -> 282.91M`, `-1.33M`; `zstd`
 `1.1222x -> 1.1212x`, `-0.28M`; `sha2` `-0.01M`, `image` `-0.01M`, 5 flat,
 `ripgrep` `0.9825x -> 0.9826x`, `+0.03M`) with `PLIRON_A64_BIT_UBFX`,
-`PLIRON_A64_BIT_TST`, `PLIRON_TAILCC_RET_UEXT`, `PLIRON_SHARE_UEXT`, and
-`PLIRON_LOADSINK_RET` (all default on, `=0` off). `PollFn`/`chan::Rx`
+`PLIRON_A64_BIT_TST`, `PLIRON_SHARE_UEXT`, and `PLIRON_LOADSINK_RET` (all
+default on, `=0` off). `PLIRON_TAILCC_RET_UEXT` was reverted after
+`gate.py` exposed that AArch64 `get_ext_mode` only honors `uext` on
+`CallConv::AppleAarch64` (not `CallConv::Tail`/`SystemV`), while
+`PLIRON_NARROWEXT` bit `2048` trusts it unconditionally. `PollFn`/`chan::Rx`
 `sturb` round-trips remain open as overlap with `loadfwd`.
 
 \* 2026-12-25 (`docs/history/2026-12-25-image-nfold.md`): that tap loop

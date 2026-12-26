@@ -43,10 +43,9 @@ pub struct PassConfig {
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
     // 2026-12-26 (`docs/history/2026-12-26-tokio-wave2.md`): tokio exact
-    // callgrind 1.0334x -> 1.0281x (284.24M -> 282.78M, -1.46M), zstd
+    // callgrind 1.0334x -> 1.0286x (284.24M -> 282.91M, -1.33M), zstd
     // 1.1222x -> 1.1212x (-0.28M), sha2 -0.01M, image -0.01M, 5 flat,
     // ripgrep 0.9825x -> 0.9826x (+0.03M). Off switches: `=0`.
-    "PLIRON_TAILCC_RET_UEXT",
     "PLIRON_SHARE_UEXT",
     "PLIRON_LOADSINK_RET",
     // 2026-12-26 (`docs/history/2026-12-26-tokio-wave1.md`): tokio exact
