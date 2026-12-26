@@ -3891,7 +3891,7 @@ fn loopvec_wc(p: &Pipe) -> loopvec::WideCaps {
 
 fn s_loopvec(p: &mut Pipe, an: &mut Analysis) -> usize {
     let wc = loopvec_wc(p);
-    let k = loopvec::run(
+    let mut k = loopvec::run(
         &mut p.clctx.func,
         an,
         p.fname,
@@ -3903,6 +3903,57 @@ fn s_loopvec(p: &mut Pipe, an: &mut Analysis) -> usize {
         p.prof,
         wc,
     );
+    // `PLIRON_SELKNOWN_VEC_PROBE=1` (opt-in): on x86-64 (where
+    // `SELKNOWN_VEC` is scoped off globally because folding exit `select`s on
+    // non-vectorizable loops like lz4 `compress_internal` perturbs
+    // `indvars`/`ivrefold`), speculatively fold exit `select`s on a clone and
+    // commit ONLY when `loopvec` actually vectorizes a loop. Non-vectorizable
+    // loops stay bit-for-bit untouched.
+    if p.target.is_x64()
+        && p.simd
+        && pliron_cfg::env_is("PLIRON_SELKNOWN_VEC_PROBE", "1")
+        && pliron_cfg::env_is("PLIRON_SELKNOWN_VEC", "1")
+        && !pliron_cfg::env_is("PLIRON_SELKNOWN_VEC_X64", "1")
+        && p.clctx.func.dfg.num_blocks() <= 2000
+    {
+        let prev_tgt = crate::edgeknown::SK_VEC_TGT.with(|c| c.replace(true));
+        let hdrs = crate::edgeknown::lane_loop_headers(&p.clctx.func);
+        crate::edgeknown::SK_VEC_TGT.with(|c| c.set(prev_tgt));
+        if !hdrs.is_empty() {
+            let mut cand = p.clctx.func.clone();
+            crate::edgeknown::SK_VEC_TGT.with(|c| c.set(true));
+            let sk = crate::edgeknown::selects(&mut cand);
+            crate::edgeknown::SK_VEC_TGT.with(|c| c.set(prev_tgt));
+            if sk > 0 {
+                crate::jumpthread::remove_dead_insts(&mut cand, true);
+                let cfg = ControlFlowGraph::with_function(&cand);
+                crate::jumpthread::remove_dead_webs(&mut cand, &cfg, Some(&hdrs));
+                let mut cand_an = Analysis::default();
+                if pliron_cfg::pass_enabled("PLIRON_MINTRIP")
+                    && crate::mintrip::run(&mut cand, &mut cand_an) > 0
+                {
+                    cand_an.invalidate(&cand);
+                }
+                let ck = loopvec::run(
+                    &mut cand,
+                    &mut cand_an,
+                    p.fname,
+                    p.noalias,
+                    p.tcfg,
+                    p.simd,
+                    p.target.is_x64(),
+                    p.cmp64,
+                    p.prof,
+                    wc,
+                );
+                if ck > 0 {
+                    p.clctx.func = cand;
+                    an.invalidate(&p.clctx.func);
+                    k += ck;
+                }
+            }
+        }
+    }
     // loopvec emits `base + iv*esize` addressing fresh each iteration;
     // a second indvars round turns them into stepped pointers.
     if k > 0 && p.flags.indvars && config().enabled("PLIRON_INDUCT2") && bisect("indvars2") {

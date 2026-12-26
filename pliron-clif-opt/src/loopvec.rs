@@ -2450,6 +2450,22 @@ fn plan(
     } else {
         (Vec::new(), vec![None; streams.len()], false)
     };
+    // `PLIRON_VEC_ILV_SSE2_GUARD` (opt-in `=1`): on baseline x86-64 (SSE2
+    // without SSSE3), arbitrary `shuffle`s emitted for narrow (`eb < 4`) or
+    // `s >= 3` interleave groups (e.g. `RGB`/`RGBA` `ld3`/`st3`/`ld4`/`st4`,
+    // including `f32x4` `st3`) lower to the 60-insn software helper
+    // `__cranelift_x86_pshufb` (+75.6M on `image` when `SELKNOWN_VEC` is on).
+    // 2-field 4-byte/8-byte groups (`fft_f64`'s `f64x2` `s == 2, eb == 8`)
+    // use native SSE2 `punpck*`/`pshufd` and stay enabled.
+    if wc.sse2_only
+        && !igroups.is_empty()
+        && igroups
+            .iter()
+            .any(|g| g.s > 2 || g.fields.iter().any(|&(si, _)| streams[si].eb < 4))
+        && pliron_cfg::env_is("PLIRON_VEC_ILV_SSE2_GUARD", "1")
+    {
+        why!(fname; "sse2-only interleave group (pshufb libcall)");
+    }
     // Disjointness: for every (load,store) and (store,store) pair on distinct
     // streams, prove non-overlap on roots or emit a runtime range check.
     // Same-stream pairs are per-iteration same-address — safe in groups.
