@@ -5915,5 +5915,8 @@ again in the same block (e.g. `while (x &= x - 1) != 0`), emit `blsr` or
 `produces_flags_opportunistic_def` so the separate value def is skipped and
 no redundant `test` (or dead `lea -1`) is emitted. Narrow `i8`/`i16` forms
 are excluded because widened `andl`/`blsrl` can reflect dirty upper bits in
-ZF. Single-use `band` values stay on `is_nonzero_band` (`test`/`bt`). Test
-`pliron-clif-opt/tests/x64_andzf.rs`. Opt-in (`PLIRON_X64_ANDZF=1`).
+ZF. Single-use `band` values stay on `is_nonzero_band` (`test`/`bt`). Test `pliron-clif-opt/tests/x64_andzf.rs`. Default on since 2026-12-25
+(`PLIRON_X64_ANDZF=0` off): `hd_parity_loop`/`hd_popcnt_kernighan`
+baseline 201.56 -> 145.69 (-55.87), x86-64-v3 173.63 -> 89.81 (-83.82);
+`appbench-ext` `lz4_roundtrip` 1.062588x -> 1.062560x, `chacha_arx`
+0.980048x -> 0.979965x; `std` corpus 5,427 fns 0 bad.
