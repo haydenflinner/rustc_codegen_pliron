@@ -95,13 +95,14 @@ impl Iterator for EgraphBlockIter<'_> {
 /// nodes. During the pass, Union nodes may exist, and instructions in
 /// the layout may refer to results of instructions that are not
 /// placed in the layout.
-/// PLIRON (`PLIRON_SUBSUME_USES=1`, opt-in): propagate `orig_use_count` across
-/// egraph `subsume` and new-node GVN deduplication so multi-use values cannot
-/// drop to `0` uses and be misclassified by `pliron_eclass_single_use`.
+/// PLIRON (`PLIRON_SUBSUME_USES`, default on, `=0` off): propagate
+/// `orig_use_count` across egraph `subsume` and new-node GVN deduplication so
+/// multi-use values cannot drop to `0` uses and be misclassified by
+/// `pliron_eclass_single_use`.
 #[inline]
 fn pliron_subsume_uses_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_SUBSUME_USES").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("PLIRON_SUBSUME_USES").as_deref() != Ok("0"))
 }
 
 pub struct EgraphPass<'a> {

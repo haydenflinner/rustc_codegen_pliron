@@ -6211,8 +6211,11 @@ subsumed sums (such as SHA-512's round `t1` used in both `a' = t1 + t2` and
 `e' = d + t1`, and message-schedule words `w[r]`) then passed
 `pliron_eclass_single_use` (`0 <= 1`) and `PLIRON_ADD_REASSOC_DOM` duplicated
 their entire addition sub-DAG into every consumer (+267 `add`s and +212 stack
-spills/reloads per SHA-512 block). Under `PLIRON_SUBSUME_USES=1` (opt-in,
-keyed in `stepcache.rs::VENDOR_KNOBS`), `subsume` propagates
-`orig_use_count[orig_value]` onto `subsuming_value` and new-node GVN hits bump
-`orig_use_count[orig_result]` to at least `2`. Test
-`pliron-clif-opt/tests/subsume_uses.rs`.
+spills/reloads per SHA-512 block). Under `PLIRON_SUBSUME_USES` (default on
+since 2026-12-26, `=0` off; keyed in `stepcache.rs::VENDOR_KNOBS`), `subsume`
+propagates `orig_use_count[orig_value]` onto `subsuming_value` and new-node
+GVN hits bump `orig_use_count[orig_result]` to at least `2`. Test
+`pliron-clif-opt/tests/subsume_uses.rs`. Validated: `sha2` exact
+`1.2601x -> 1.0777x` (`-39.65M` insns), 9/9 popular crates flat or better
+(`csv` `-0.55%`, `zstd` `-0.25%`), checksums equal, smoke+std 8,581 fns 0 bad
+under `PLIRON_VERIFY=full`.

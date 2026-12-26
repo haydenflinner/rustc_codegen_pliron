@@ -81,9 +81,6 @@ fn count_iadds(func: &Function) -> usize {
 
 #[test]
 fn multi_use_subsumed_add_not_duplicated() {
-    if std::env::var_os("PLIRON_SUBSUME_USES").is_none() {
-        unsafe { std::env::set_var("PLIRON_SUBSUME_USES", "1") };
-    }
     let func = build_multi_use_subsumed_add();
     let mut b = settings::builder();
     b.set("opt_level", "speed").unwrap();
