@@ -73,6 +73,53 @@ fn rkill(v: &mut Ranges, o: i64, w: i64) -> usize {
     n - v.len()
 }
 
+/// Subtract `[o, o+w)` from every overlapping entry in sorted/deduped `v`,
+/// keeping `v` sorted/deduped. Returns `(changed, new_len - old_len)` (signed).
+/// When subtracting would grow `v` by more than `room`, falls back to `rkill`.
+fn rsub(v: &mut Ranges, o: i64, w: i64, room: usize) -> (bool, isize) {
+    if w <= 0 {
+        return (false, 0);
+    }
+    let (wo, we) = (o as i128, o as i128 + w as i128);
+    let mut out = Ranges::new();
+    let mut changed = false;
+    let mut extra = 0usize;
+    for &(o2, w2) in v.iter() {
+        let (lo, hi) = (o2 as i128, o2 as i128 + w2 as i128);
+        if hi <= wo || lo >= we {
+            out.push((o2, w2));
+            continue;
+        }
+        changed = true;
+        if lo < wo {
+            out.push((o2, (wo - lo) as i64));
+        }
+        if hi > we {
+            if lo < wo {
+                extra += 1;
+            }
+            out.push((we as i64, (hi - we) as i64));
+        }
+    }
+    if !changed {
+        return (false, 0);
+    }
+    if extra > room {
+        let k = rkill(v, o, w);
+        return (k > 0, -(k as isize));
+    }
+    out.sort_unstable();
+    out.dedup();
+    let delta = out.len() as isize - v.len() as isize;
+    *v = out;
+    (true, delta)
+}
+
+/// `PLIRON_DSE_PARTIAL=1` (opt-in): subtract partial writes from wider
+/// backward read demands instead of only dropping wholly covered entries.
+static PARTIAL: pliron_cfg::EnvMemo<bool> =
+    pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_DSE_PARTIAL", "1"));
+
 /// `a ∩= b` on per-root range maps (entry-wise set intersection).
 fn isect(a: &mut PMap<Root, Ranges>, b: &PMap<Root, Ranges>) {
     a.intersect_with(b, |v, bv| {
@@ -183,20 +230,31 @@ impl Demands {
                 .any(|&(o2, w2)| o_ < o2 as i128 + w2 as i128 && (o2 as i128) < e_)
         };
         // Same-root ranges need the byte check; a non-isolated `r` also
-        // may-aliases any demand on another non-isolated root.
-        let hit = self.locs.get(&r).is_some_and(overlap)
-            || (!iso.contains(&r) && self.locs.keys().any(|r2| *r2 != r && !iso.contains(r2)));
-        if hit || self.roots.contains_key(&r) {
+        // may-aliases any demand on another non-isolated root unless `cov`
+        // proves every path overwrites `[o, o+w)` before any such read.
+        let covered = self.cov.get(&r).is_some_and(|v| {
+            v.iter()
+                .any(|&(o2, w2)| o2 <= o && e_ <= o2 as i128 + w2 as i128)
+        });
+        if self.locs.get(&r).is_some_and(overlap) || self.roots.contains_key(&r) {
             return true;
         }
-        ((self.top_non_iso && !iso.contains(&r)) || (self.top_non_stack && matches!(r, Root::V(_))))
-            && !self
-                .cov
-                .get(&r)
-                .is_some_and(|v| {
-                    v.iter()
-                        .any(|&(o2, w2)| o2 <= o && e_ <= o2 as i128 + w2 as i128)
-                })
+        if !*PARTIAL {
+            let other_hit =
+                !iso.contains(&r) && self.locs.keys().any(|r2| *r2 != r && !iso.contains(r2));
+            if other_hit {
+                return true;
+            }
+            return ((self.top_non_iso && !iso.contains(&r))
+                || (self.top_non_stack && matches!(r, Root::V(_))))
+                && !covered;
+        }
+        let other_hit =
+            !iso.contains(&r) && self.locs.keys().any(|r2| *r2 != r && !iso.contains(r2));
+        (other_hit
+            || (self.top_non_iso && !iso.contains(&r))
+            || (self.top_non_stack && matches!(r, Root::V(_))))
+            && !covered
     }
 
     /// A write of `[o, o+w)` on `r` satisfies the demands it provably
@@ -206,9 +264,15 @@ impl Demands {
     fn written(&mut self, r: Root, o: i64, w: i64) {
         if let Some(v) = self.locs.get(&r) {
             let mut v = v.clone();
-            let k = rkill(&mut v, o, w);
-            if k > 0 {
-                self.nlocs -= k;
+            let (changed, delta) = if *PARTIAL {
+                let room = MAX_LOCS.saturating_sub(self.nlocs);
+                rsub(&mut v, o, w, room)
+            } else {
+                let k = rkill(&mut v, o, w);
+                (k > 0, -(k as isize))
+            };
+            if changed {
+                self.nlocs = (self.nlocs as isize + delta).max(0) as usize;
                 if v.is_empty() {
                     self.locs.remove(&r);
                 } else {
@@ -241,6 +305,16 @@ impl Demands {
             }
             None => {}
         }
+    }
+
+    /// A read of a non-isolated root `r` may observe any other non-isolated
+    /// root, so earlier coverage of those roots cannot satisfy it.
+    fn clear_cov_may_alias(&mut self, r: Root, iso: &FxHashSet<Root>) {
+        if !*PARTIAL || iso.contains(&r) || self.cov.is_empty() {
+            return;
+        }
+        self.cov.retain(|k, _| *k == r || iso.contains(k));
+        self.ncov = self.cov.sum();
     }
 
     /// Add a read of `[o, o+w)` on `r`.
@@ -632,8 +706,12 @@ fn decode(
 fn transfer(ops: &[Op], d: &mut Demands, iso: &FxHashSet<Root>, mut dead: Option<&mut Vec<Inst>>) {
     for op in ops.iter().rev() {
         match *op {
-            Op::Read((r, o, w)) => d.demand(r, o, w),
+            Op::Read((r, o, w)) => {
+                d.clear_cov_may_alias(r, iso);
+                d.demand(r, o, w);
+            }
             Op::ReadRoot(r) => {
+                d.clear_cov_may_alias(r, iso);
                 d.roots.insert(r, ());
             }
             Op::ReadAll => d.read_barrier(iso),
