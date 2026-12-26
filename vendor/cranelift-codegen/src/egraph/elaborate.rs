@@ -236,6 +236,20 @@ pub(crate) fn fconst_cost(func: &Function, inst: Inst) -> usize {
 
 /// `PLIRON_ELABKEEP_C2` / `PLIRON_ELABKEEP_FC`: a constant whose remat
 /// costs two or more instructions keeps the pipeline's hoist.
+/// PLIRON: `PLIRON_REMAT_SADDR_IDX=1` (opt-in): a frame address
+/// (`stack_addr`) whose consumer is an `iadd` with a non-constant other
+/// operand (`slot + (i << 3)`, an indexed base) is priced like a
+/// two-instruction constant by the loop rules of `maybe_remat_arg`: it is
+/// not rematerialized into a deeper loop even when that loop calls. A
+/// hoisted base folds into the access (`ldr x, [x26, x0, lsl #3]`); a
+/// clone costs `add x2, sp, #off` (two instructions past 4 KiB) and the
+/// `add` that forms the address, every trip (zstd's `compress_block`
+/// histogram: `mov; add; add` per byte).
+pub(crate) fn remat_saddr_idx_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_REMAT_SADDR_IDX").as_deref() == Ok("1"))
+}
+
 pub(crate) fn keep_c2(func: &Function, inst: Inst) -> bool {
     (elab_keep_c2_on() && const_cost(func, inst) >= 2) || (elab_keep_fc_on() && fconst_cost(func, inst) >= 2)
 }
@@ -1213,6 +1227,7 @@ impl<'a> Elaborator<'a> {
         before: Inst,
         arg: &mut ElaboratedValue,
         stats: &mut Stats,
+        idx_add: bool,
     ) -> bool {
         // TODO (#7313): we may want to consider recursive
         // rematerialization as well. We could process the arguments of
@@ -1237,11 +1252,9 @@ impl<'a> Elaborator<'a> {
             // two or more instructions (a bit-test mask's `movz`+`movk`)
             // costs more per iteration rematerialized than reloaded, so
             // the loop rules apply to it even in a calling loop.
-            let expensive_const = func
-                .dfg
-                .value_def(arg.value)
-                .inst()
-                .is_some_and(|d| keep_c2(func, d));
+            let expensive_const = func.dfg.value_def(arg.value).inst().is_some_and(|d| {
+                keep_c2(func, d) || (idx_add && func.dfg.insts[d].opcode() == Opcode::StackAddr)
+            });
             let callful = !expensive_const
                 && loop_analysis
                     .innermost_loop(insert_block)
@@ -1567,6 +1580,18 @@ impl<'a> Elaborator<'a> {
                     // the rematerializing instruction for this block
                     // yet, create one.
                     let mut remat_arg = false;
+                    // `PLIRON_REMAT_SADDR_IDX`: `inst` adds two computed
+                    // values (an indexed address).
+                    let idx_add = remat_saddr_idx_on()
+                        && self.func.dfg.insts[inst].opcode() == Opcode::Iadd
+                        && arg_values.len() == 2
+                        && arg_values.iter().all(|a| {
+                            self.func
+                                .dfg
+                                .value_def(a.value)
+                                .inst()
+                                .is_some_and(|d| self.func.dfg.insts[d].opcode() != Opcode::Iconst)
+                        });
                     for arg_value in arg_values.iter_mut() {
                         if Self::maybe_remat_arg(
                             &self.remat_values,
@@ -1578,6 +1603,7 @@ impl<'a> Elaborator<'a> {
                             before,
                             arg_value,
                             &mut self.stats,
+                            idx_add,
                         ) {
                             remat_arg = true;
                         }
@@ -1728,6 +1754,7 @@ impl<'a> Elaborator<'a> {
                     inst,
                     &mut new_arg,
                     &mut self.stats,
+                    false,
                 );
                 trace!("   -> rewrote arg to {:?}", new_arg);
                 *arg = new_arg.value;

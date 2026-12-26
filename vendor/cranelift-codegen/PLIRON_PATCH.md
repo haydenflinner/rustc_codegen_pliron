@@ -5886,3 +5886,18 @@ data or address register; the address and operand must survive a retry). The
 `a64atomfree` (`-Ctarget-feature=-lse` on an aarch64 host).
 Default on since 2026-12-25 (`PLIRON_A64_ATOMFREE=0` off): tokio exact
 1.1737x -> 1.1113x, the other popular crates equal.
+
+## Indexed frame bases stay hoisted (2026-12-25, `PLIRON_REMAT_SADDR_IDX`)
+
+`src/egraph/elaborate.rs` (`remat_saddr_idx_on`, `maybe_remat_arg`'s new
+`idx_add` argument, computed at the pure-instruction call site). A
+`stack_addr` (rematerialized per use block by `PLIRON_REMAT_SADDR`) whose
+consumer is an `iadd` of two computed values (`slot + (i << 3)`) is priced
+like a two-instruction constant by the loop rules: it is not cloned into a
+deeper loop even when that loop calls (`PLIRON_REMATCALL`'s exception). A
+hoisted base lets the access add the index to a register; a clone costs the
+frame `add` (two instructions past 4 KiB) every trip. zstd's
+`compress_block` histogram loop (845k trips, a call in each) ran `mov x16,
+#0x4080; add x2, sp, x16; add x0, x2, x0, lsl #3` per byte. Direct loads
+and stores of a slot are untouched (they fold `[sp, #off]`). Test
+`pliron-clif-opt/tests/aarch64_remat_saddr_idx.rs`.

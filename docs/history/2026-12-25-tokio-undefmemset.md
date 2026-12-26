@@ -375,3 +375,43 @@ Measured on the way and not taken:
   win: the culprit wrapper is lean 8 or under. Capping the caller's size
   did not help (the size is the scan's, early), nor did denying a far slot
   address the rematerialization weight discount (zstd 328.83M either way).
+
+## 16. Indexed frame bases stay hoisted (`PLIRON_REMAT_SADDR_IDX`)
+
+Found while chasing the `PLIRON_INLINE_LEAN=16` zstd loss (§15). The
+histogram loop in `compress_block` (`counts[byte] += 1` after a call per
+sequence, 845k trips) keeps its base `sp + 0x4080` in x26 at the default
+and folds it: `ldr x0, [x26, x30, lsl #3]`. With one more wrapper inlined
+the base is rebuilt every trip: `mov x16, #0x4080; add x2, sp, x16; add x0,
+x2, x0, lsl #3`. The CLIF shows why: after `slotmerge` every use block has
+its own `stack_addr`, and the late egraph merges them (18 -> 3 at the
+default) but rematerializes a frame address into each block that uses it
+(`PLIRON_REMAT_SADDR`, since 2026-10-27). The elaborator refuses to clone a
+remat value into a deeper loop, except a loop that calls
+(`PLIRON_REMATCALL`: one cheap op next to a call beats the value's trip
+across it). That exception was written for one-instruction values; a frame
+address that is an indexed base costs the frame `add` (two instructions past
+4 KiB) plus the address `add`, every trip. Which side of the exception the
+loop landed on followed the egraph's merge order: the default build merged
+the copy into the hoisted one, the LEAN build did not.
+
+`PLIRON_REMAT_SADDR=0` (all frame addresses kept): zstd -0.83M, csv -0.26M,
+regex -197k, compression -121k, but protobuf +476k, pulldown +176k,
+blind-sig +100k. Not a default.
+
+`PLIRON_REMAT_SADDR_IDX=1`: a `stack_addr` whose consumer is an `iadd` of
+two computed values is priced like a two-instruction constant by the loop
+rules (`keep_c2`'s path), so it stays hoisted. zstd 328.01M -> **326.89M**
+(1.1245x -> 1.1207x): `compress_block` -1.13M, one other function +8k. The
+other seven popular crates equal (tokio +0.01M). Held-out: compression
+-63.8k, blake3 +6.1k (`compress_chunks_parallel`, `compress_parents_parallel`:
+their stack arrays' bases now hold callee-saved registers across short
+loops, one more `stp`/`ldp` a call; accepted), blind-sig +27k (allocator
+rows: `alloc_slot`, `nontrivial_free`), the rest within 1.4k. Test
+`aarch64_remat_saddr_idx.rs` (fails with the knob off: `add x20, sp, #16`
+in the loop).
+
+With it, `LEAN=16` (plus a cold-site exclusion, `PLIRON_INLINE_LEAN_WARM`,
+measured and not committed: tokio -3.41M) still costs zstd +0.54M: a
+vectorized fill loop in `MatchGenerator::add_data` loses its 16-way unroll
+(512 B a trip -> 64 B) once the function grows, and `compress_block` +0.28M.

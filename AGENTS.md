@@ -1118,6 +1118,17 @@ time, memory, code size, stack frames) in ~20 min and writes
   blind-sig -29k, regex -5.1k, the rest within 20 instructions. macOS
   targets have LSE and do not change. Stanza `a64atomfree`;
   `docs/history/2026-12-25-tokio-undefmemset.md` §15.
+- `PLIRON_REMAT_SADDR_IDX=1` (opt-in, 2026-12-25; vendored elaborator)
+  — a frame address used as an indexed base (`slot + (i << 3)`) is not
+  rematerialized into a loop that calls (`PLIRON_REMATCALL`'s exception),
+  so the base stays in a register: zstd's `compress_block` histogram
+  rebuilt `sp + 0x4080` per byte (`mov; add; add`). zstd exact 1.1245x ->
+  1.1207x (-1.12M); the other popular crates equal; held-out compression
+  -63.8k, blake3 +6.1k (accepted: two short functions save one more
+  callee-saved pair), the rest within noise. x86-64 not measured (a
+  rematerialized base folds there: `[rsp + i*8 + off]`). Test
+  `aarch64_remat_saddr_idx.rs`; `docs/history/2026-12-25-tokio-undefmemset.md`
+  §16.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
   measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is
   default on for aarch64 as `_A64` since 2026-12-25, see above). `NFOLD_EARLY`
