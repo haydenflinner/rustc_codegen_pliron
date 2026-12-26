@@ -43,6 +43,41 @@ pub struct PassConfig {
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
     // 2026-12-26 (`docs/history/2026-12-26-heldout-x64.md`):
+    // Wave 4 (`pulldown-cmark` & x86-64 heldout-8 sub-parity closure):
+    // 1. `PLIRON_LOADPRE_BACKEDGE_DOM` (`loadfwd.rs`): when inserting a
+    //    compensating load on a back edge `p -> b` (`b` dominates `p`), require
+    //    the load's own block `lb` to dominate `p` so upward PRE from a rare
+    //    in-loop branch (e.g. `scan_containers` `tag == 27`) never inserts a
+    //    per-iteration reload on the hot bypass back edge. Standalone heldout-8
+    //    x86-64: `-508k` (6/8 better, 2/8 flat, 0 regressions: `pulldown-cmark`
+    //    `-192k` with `scan_containers -288k`, `rust-compression -208k`,
+    //    `regex -104k`, `rust-html-rewriter -9k`). Test: `loadpre_backedge_dom.rs`.
+    // 2. `PLIRON_INLINE_COLDONCE_HOT` (`inline.rs`): a `#[cold]` single-caller
+    //    callee without `#[inline]` does not free-inline into a non-`#[cold]`
+    //    caller (keeping `Vec::reserve` small so it inlines into its hot
+    //    callers), while preserving `#[cold] -> #[cold]` free inlining
+    //    (`do_reserve_and_handle -> finish_grow`), which eliminates 99.93% of
+    //    full `COLDONCE`'s `rust-protobuf` regression (`+1.41M -> +954`).
+    //    Test: `inline_coldonce_hot.rs`.
+    // 3. `PLIRON_MEMFAST_SMALLFN_WARM` (`lower.rs`): exclude `cold_blocks()`
+    //    from `MEMFAST_SMALLFN`'s 1024-op budget (cold blocks already skip
+    //    runtime-size copy expansion under `MEMFAST_NOCOLD`), eliminating the
+    //    `Post::serialize` `MEMFAST_SMALLFN` cliff on `rust-json` (`+446k ->
+    //    -49k`). Test: `memfast_smallfn_warm.rs`.
+    // Combined exact callgrind: x86-64 heldout-8 **`1.0060x -> 0.9990x`**
+    // (sum `0.9988x`, `-442k` below LLVM, `-2.86M` net: `pulldown-cmark`
+    // `-2.23M` to `1.0386x`, `rust-html-rewriter -294k`, `rust-compression
+    // -210k`, `regex -81k`, `rust-json -49k`, 0 regressions, 8/8 OK); x86-64
+    // popular-8 **`-18.00M` net** (`zstd -10.90M`, `ripgrep -4.61M`,
+    // `image -2.00M`, `csv -473k`, `sha2 -13k`, `tokio`/`blake3`/`httparse`
+    // flat, 0 regressions, 8/8 OK); aarch64 `pulldown-cmark` `-2.14M` (-3.2%
+    // instr, -3.7% wall) with `rust-json`/`rust-protobuf` flat and `zstd`
+    // `0.9676x`. Off switches: `PLIRON_LOADPRE_BACKEDGE_DOM=0`,
+    // `PLIRON_INLINE_COLDONCE_HOT=0`, `PLIRON_MEMFAST_SMALLFN_WARM=0`.
+    "PLIRON_LOADPRE_BACKEDGE_DOM",
+    "PLIRON_INLINE_COLDONCE_HOT",
+    "PLIRON_MEMFAST_SMALLFN_WARM",
+    // 2026-12-26 (`docs/history/2026-12-26-heldout-x64.md`):
     // `PLIRON_LOADPRE_DEPTH` (refuse `edge_pre` hoisting when any missing pred
     // or the merge block itself sits at a deeper natural loop nesting depth
     // than the load's block) + `PLIRON_LOADPRE_X64_NORMW` (on x86-64, skip

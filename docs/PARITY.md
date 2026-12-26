@@ -132,7 +132,7 @@ rebuilt in the same harness for the comparison:
   (`to_ascii_lowercase` `from_iter`, `token_produced` / `into_bytes`
   devirtualization, `Drain`) plus `foldhash` `u128` sponge and `encoding_rs`.
 - **x86-64 `bench/heldout` 8/8 exact-callgrind board
-  (2026-12-26, `big-vps`, `c3a1b5f6` -> Waves 1–3 -> unified `5bd030fb`;
+  (2026-12-26, `big-vps`, `c3a1b5f6` -> Waves 1–4;
   [`history/2026-12-26-heldout-x64.md`](history/2026-12-26-heldout-x64.md),
   [`history/2026-12-26-x64-board-refresh.md`](history/2026-12-26-x64-board-refresh.md))**:
   **8/8 expected outputs & LLVM stdout equal**. On `c3a1b5f6`, x86-64 heldout-8
@@ -140,15 +140,23 @@ rebuilt in the same harness for the comparison:
   trailing aarch64 (`0.9920x`) by `+4.0%`. Wave 1 (`PLIRON_X64_ALU_ZF_FLAGS` +
   `arg_is_lea_base`-refined `PLIRON_X64_SUAMODE_LEA`, `1.0113x`), Wave 2
   (`PLIRON_SROA_CALLREAD` + `PLIRON_SLOTPROM_CALLREAD`, `1.0088x`), Wave 3
-  (`PLIRON_LOADPRE_DEPTH` + `PLIRON_LOADPRE_X64_NORMW`), and the merged
-  `rayon`/`csv`/`sha2` passes together closed **`-10.55M` (88.5% of the x86-64
-  heldout deficit)** to unified `5bd030fb` geomean **`1.0035x`** (`exe`
-  **`1.0191x`**, unweighted sum **`1.0039x`**, `+1.38M`): 4/8 programs strictly
-  below LLVM (`regex 0.9106x`, `rust-json 0.9584x`, `rust-compression 0.9706x`,
-  `rust-protobuf 0.9861x`), `blake3-scalar 1.0060x`, `blind-sig 1.0356x`,
-  `pulldown-cmark 1.0842x` (`+4.15M`), `rust-html-rewriter 1.0897x` (`+4.89M`;
-  inliner-knob sweep documented negative in
-  [`history/2026-12-26-html-rewriter-x64-inliner.md`](history/2026-12-26-html-rewriter-x64-inliner.md)).
+  (`PLIRON_LOADPRE_DEPTH` + `PLIRON_LOADPRE_X64_NORMW`, `1.0060x`, and unified
+  `5bd030fb` with merged `rayon`/`csv`/`sha2` passes at `1.0035x`, `exe`
+  `1.0191x`, sum `1.0039x`; `rust-html-rewriter` inliner-knob sweep documented
+  negative in [`history/2026-12-26-html-rewriter-x64-inliner.md`](history/2026-12-26-html-rewriter-x64-inliner.md)),
+  and **Wave 4** (`PLIRON_LOADPRE_BACKEDGE_DOM` + `PLIRON_INLINE_COLDONCE_HOT` +
+  `PLIRON_MEMFAST_SMALLFN_WARM`: `pulldown-cmark -2.23M` to **`1.0386x`** with
+  `HtmlWriter::run` beating LLVM and `scan_containers -288k`,
+  `rust-html-rewriter -294k`, `rust-compression -210k`, `regex -81k`,
+  `rust-json -49k`, `rust-protobuf` flat, plus x86-64 popular-8 **`-18.00M` net**:
+  `zstd -10.90M`, `ripgrep -4.61M`, `image -2.00M`, `csv -473k`, `sha2 -13k`,
+  0 regressions; aarch64 `pulldown-cmark` `-2.14M` / `-3.7%` wall) drove x86-64
+  heldout-8 strictly **below LLVM parity** at geomean **`0.9990x`** (`exe`
+  `1.0146x`, unweighted sum **`0.9988x`, `-442k` below LLVM** on the Wave 3 -> 4
+  series: `regex 0.9107x`, `rust-json 0.9693x`, `rust-compression 0.9705x`,
+  `rust-protobuf 0.9887x`, `blake3-scalar 1.0060x`, `blind-sig 1.0340x`,
+  `pulldown-cmark 1.0386x`, `rust-html-rewriter 1.0844x`). Both aarch64 and
+  x86-64 heldout-8 suites are now strictly below 1.000x LLVM parity.
 - **wasm kernels (`70e9a5f1`+`b475b154`)**: 16-kernel geomean **`0.914x`** single-layout
   (`0.937x` `--perturb=4`) — `contains_rng` closed `+13.7% -> +0.6%`
   (`PLIRON_PUNROLL_BASEINV`), `strwork` improved to `+6.5%` (`PLIRON_INLINE_WASM_LEAF`;

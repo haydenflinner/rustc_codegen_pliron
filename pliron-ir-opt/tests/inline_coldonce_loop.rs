@@ -209,6 +209,11 @@ fn cold_looping_callee_not_free_inlined_into_hot_caller() {
     if std::env::var_os("PLIRON_INLINE_COLDONCE_LOOP").is_none() {
         unsafe { std::env::set_var("PLIRON_INLINE_COLDONCE_LOOP", "1") };
     }
+    // Isolate `COLDONCE_LOOP` from the broader `COLDONCE_HOT` default so this
+    // test continues to verify the loop/non-loop distinction directly.
+    if std::env::var_os("PLIRON_INLINE_COLDONCE_HOT").is_none() {
+        unsafe { std::env::set_var("PLIRON_INLINE_COLDONCE_HOT", "0") };
+    }
     let ctx = &mut Context::new();
     let (mut st, _mop) = setup(ctx);
     let mut adj = None;
