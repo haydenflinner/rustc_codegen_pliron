@@ -6491,7 +6491,8 @@ Test `pliron-clif-opt/tests/shrinkwrap_retcall.rs`.
 `MachInst::flag_clobber_add_to_lea`), `machinst/vcode.rs` (`PLIRON_KEEP_LEA`,
 `partial_flags_safe_after`, `has_matching_flagdup_cmp_ahead`),
 `isa/x64/inst/{mod,emit}.rs`, `machinst/lower.rs` (`arg_is_lea_base`):
-- `PLIRON_X64_ALU_ZF_FLAGS`: classifies 32/64-bit register-dest x64 ALU ops
+- `PLIRON_X64_ALU_ZF_FLAGS` (default on since 2026-12-26, `=0` off):
+  classifies 32/64-bit register-dest x64 ALU ops
   (and `emit_lea`-shrunk self-base `lea`s) as `FlagKind::SetsPartialCmp`
   establishing `ZF | SF | PF` identically to `test r, r` (never `CF`/`OF`),
   verifies via `partial_flags_safe_after` that every reachable flag reader
@@ -6499,9 +6500,16 @@ Test `pliron-clif-opt/tests/shrinkwrap_retcall.rs`.
   `jle`/`jb`/`ja`/`cmovl`/`adc`), and suppresses `emit_lea`'s shrink-to-`add`
   (via `PLIRON_KEEP_LEA`) on intervening add-shaped `lea`s (e.g. pointer
   increments) when preserving EFLAGS lets `FLAGDUP` elide a matching `test`
-  ahead. Test `pliron-clif-opt/tests/x64_alu_zf_flags.rs`.
-- `arg_is_lea_base` (`PLIRON_X64_SUAMODE_LEA`): restricts the non-reg-use
+  ahead. Test `pliron-clif-opt/tests/x64_alu_zf_flags.rs`. Heldout-8 x86-64:
+  `-2.27M` alone (`blind-sig 1.1012x -> 1.0342x`, `-2.09M`; `rust-compression`
+  `-120k`); popular-8 x86-64: `image -515k`, `tokio -73k`, 0 regressions.
+- `arg_is_lea_base` (`PLIRON_X64_SUAMODE_LEA`, default on since 2026-12-26,
+  `=0` off): restricts the non-reg-use
   waiver for `iadd x, iconst` to `i64` two-register sums (`x = iadd a, b`,
   neither `iconst`) with an `i32`-fitting displacement, matching the exact
   shape x64 folds into `lea K(a, b)` without materializing an inner constant
-  into a register. Test `pliron-clif-opt/tests/x64_suamode_lea.rs`.
+  into a register. Test `pliron-clif-opt/tests/x64_suamode_lea.rs`. Together
+  with `PLIRON_X64_ALU_ZF_FLAGS`: heldout-8 x86-64 `1.0320x -> 1.0113x`
+  (`-7.38M`, `rust-json 1.0631x -> 0.9702x`, `-4.91M`; `pulldown-cmark -203k`);
+  popular-8 x86-64 `zstd -3.34M` (`-0.55%`), `httparse -200k`, `ripgrep -18k`,
+  8/8 checksums equal, 0 regressions.

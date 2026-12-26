@@ -3778,11 +3778,11 @@ fn su_amode_enabled() -> bool {
     *ON.get_or_init(|| !matches!(std::env::var("PLIRON_X64_SUAMODE").as_deref(), Ok("0")))
 }
 
-/// PLIRON (`PLIRON_X64_SUAMODE_LEA=1`, opt-in): see
-/// `pliron_amode_sum_materializes`.
+/// PLIRON (`PLIRON_X64_SUAMODE_LEA`, default-on since 2026-12-26, `=0` off):
+/// see `pliron_amode_sum_materializes`.
 fn su_amode_lea() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| matches!(std::env::var("PLIRON_X64_SUAMODE_LEA").as_deref(), Ok("1")))
+    *ON.get_or_init(|| !matches!(std::env::var("PLIRON_X64_SUAMODE_LEA").as_deref(), Ok("0")))
 }
 
 #[inline]

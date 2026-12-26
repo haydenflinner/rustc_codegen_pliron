@@ -3180,12 +3180,12 @@ impl<I: VCodeInst> VCode<I> {
                 .unwrap_or(u64::MAX)
         });
         let flagdup_local_n = std::cell::Cell::new(0u64);
-        // PLIRON (`PLIRON_X64_ALU_ZF_FLAGS=1`, opt-in): track partial-flag
-        // equivalence (`SetsPartialCmp`, e.g. x64 `add`/`sub` setting ZF/SF/PF
-        // identically to `test r, r`) and keep intervening `lea`s from
-        // shrinking to flag-clobbering `add` when a matching `test` ahead can
-        // be elided safely for its flag consumers.
-        let alu_zf_flags = std::env::var("PLIRON_X64_ALU_ZF_FLAGS").as_deref() == Ok("1");
+        // PLIRON (`PLIRON_X64_ALU_ZF_FLAGS`, default on since 2026-12-26,
+        // `=0` off): track partial-flag equivalence (`SetsPartialCmp`, e.g. x64
+        // `add`/`sub` setting ZF/SF/PF identically to `test r, r`) and keep
+        // intervening `lea`s from shrinking to flag-clobbering `add` when a
+        // matching `test` ahead can be elided safely for its flag consumers.
+        let alu_zf_flags = std::env::var("PLIRON_X64_ALU_ZF_FLAGS").as_deref() != Ok("0");
         let flag_state = std::cell::Cell::new(None::<(u64, PReg, PReg, u8)>);
         // PLIRON FLAGX (`PLIRON_FLAGX=1` opt-in): propagate the tracked
         // compare — plus the flag bits a conditional predecessor's edge

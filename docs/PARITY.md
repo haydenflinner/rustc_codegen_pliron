@@ -131,6 +131,27 @@ rebuilt in the same harness for the comparison:
   `rust-html-rewriter` `+5.38M` is dominated by `TWOPASS` inlining
   (`to_ascii_lowercase` `from_iter`, `token_produced` / `into_bytes`
   devirtualization, `Drain`) plus `foldhash` `u128` sponge and `encoding_rs`.
+- **x86-64 `bench/heldout` 8/8 exact-callgrind post-campaign verification
+  (2026-12-26, `big-vps`, baseline `c3a1b5f6` -> after x64 fixes;
+  [`history/2026-12-26-heldout-x64.md`](history/2026-12-26-heldout-x64.md))**:
+  **8/8 checksums equal**. On `c3a1b5f6`, x86-64 heldout-8 measured **`1.0320x`**
+  (`exe` `1.0517x`, unweighted sum `1.0334x`, `+11.93M`), trailing aarch64
+  (`0.9920x`) by `+4.0%`. Landing and flipping default-on
+  `PLIRON_X64_ALU_ZF_FLAGS` (`-2.09M` on `blind-sig`, `-120k` on
+  `rust-compression`) plus the `arg_is_lea_base`-refined
+  `PLIRON_X64_SUAMODE_LEA` (`-4.91M` on `rust-json`, `-188k` on
+  `pulldown-cmark`) cut **`-7.38M` instructions** (62% of the x86-64 heldout
+  deficit) to geomean **`1.0113x`** (`exe` `1.0280x`, unweighted sum `1.0128x`,
+  `+4.55M`), with 4/8 programs strictly below LLVM (`regex 0.9324x`,
+  `rust-json 0.9702x`, `rust-compression 0.9728x`, `rust-protobuf 0.9888x`),
+  `blake3-scalar 1.0057x`, `blind-sig 1.0349x`, `rust-html-rewriter 1.0899x`,
+  `pulldown-cmark 1.1087x`; all 8 x86-64 popular crates flat or better
+  (`zstd -3.34M`, `image -518k`, `httparse -200k`, `tokio -73k`, `ripgrep -18k`,
+  8/8 checksums equal, 0 regressions). Remaining x86-64 heldout deficit is
+  concentrated in `pulldown-cmark` (`+5.35M`, inliner boundaries + 7 entry-block
+  `stack_addr`s spilling `lut`/`len` in `FirstPass::parse_line`),
+  `rust-html-rewriter` (`+4.90M`, inliner economics), and `blind-sig` (`+1.09M`,
+  one regalloc copy in `montgomery` Loop 2).
 - **wasm kernels (`70e9a5f1`+`b475b154`)**: 16-kernel geomean **`0.914x`** single-layout
   (`0.937x` `--perturb=4`) — `contains_rng` closed `+13.7% -> +0.6%`
   (`PLIRON_PUNROLL_BASEINV`), `strwork` improved to `+6.5%` (`PLIRON_INLINE_WASM_LEAF`;
