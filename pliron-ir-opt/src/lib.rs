@@ -22,6 +22,7 @@ pub mod devirt;
 pub mod fmtfast;
 pub mod domcheck;
 pub mod guardelim;
+pub mod h2s;
 pub mod inline;
 pub mod inline_cost;
 pub mod instcombine;

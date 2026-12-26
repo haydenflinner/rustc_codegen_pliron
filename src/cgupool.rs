@@ -48,7 +48,7 @@ use rustc_span::fatal_error::FatalErrorMarker;
 
 use crate::context::{Exts, FuncInfo, State};
 use crate::pt;
-use crate::{abi, callgvn, constload, domcheck, guardelim, inline, instcombine, lutcorr, RustcProf};
+use crate::{abi, callgvn, constload, domcheck, guardelim, h2s, inline, instcombine, lutcorr, RustcProf};
 use crate::{env_get, env_is, env_set, wasm};
 use crate::{lower, memcpyopt, nnret, nocapture, nounwind, nowrite, pass_enabled, pgo, phisimp};
 use crate::{retarg, spec, sroa, willreturn, xoridem};
@@ -2881,6 +2881,21 @@ pub(crate) fn iropt_tail(
         let n = pt!(prof, cgu, "sroa3", sroa::retry_deferred(ctx, st));
         if n > 0 {
             pt!(prof, cgu, "domcheck:sroa3", domcheck::run(ctx, st, "sroa3"));
+        }
+    }
+    // `PLIRON_H2S=1` (opt-in): promote constant-size, non-escaping
+    // `__rust_alloc` / `__rust_alloc_zeroed` paired with matching
+    // `__rust_dealloc` calls in the same function to entry-block allocas.
+    if env_is("PLIRON_H2S", "1") {
+        let n = pt!(prof, cgu, "h2s", h2s::run(ctx, st));
+        if n > 0 {
+            pt!(
+                prof,
+                cgu,
+                "constbr_ir:h2s",
+                pliron_ir_opt::cleanup::sweep_const_branches(ctx, st)
+            );
+            pt!(prof, cgu, "domcheck:h2s", domcheck::run(ctx, st, "h2s"));
         }
     }
     // Dead-call elim + readonly call dedup + loop-call hoist, on the
