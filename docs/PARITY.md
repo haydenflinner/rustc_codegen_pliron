@@ -814,7 +814,7 @@ column; instructions take the minimum over rounds.
 | image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶, 0.963x‖, **0.950x**‡‡) |
 | arrow (polars slot) | 1.355x (1.132x⋄, **1.058x**❖) | 1.010x (0.942x⋄, **0.905x**❖) | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, 1.267x‖, 1.175x⋄, 1.095x⋄, 1.091x‡‡, **1.0325x**❖) |
 | csv | 1.093x | 0.984x | 1.097x (**1.036x**‡‡) |
-| sha2 | 1.511x | 1.016x | 1.250x |
+| sha2 | 1.511x (**1.013x**★) | 1.016x (1.021x★, wall **0.970x**★) | 1.250x (**0.9849x**★) |
 | httparse | 1.173x (**1.016x**✦) | 0.943x (**0.768x**✦) | 1.187x (**1.028x**✦) |
 | tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, 1.0809x♭, 1.077x‡‡, 1.033x§§, **1.029x**¶¶) |
 
@@ -855,6 +855,20 @@ default on, `=0` off). `PLIRON_TAILCC_RET_UEXT` was reverted after
 `CallConv::AppleAarch64` (not `CallConv::Tail`/`SystemV`), while
 `PLIRON_NARROWEXT` bit `2048` trusts it unconditionally. `PollFn`/`chan::Rx`
 `sturb` round-trips remain open as overlap with `loadfwd`.
+
+★ 2026-12-26 (`docs/history/2026-12-26-crypto-sha2-blake3.md`): `sha2` exact
+callgrind `1.2601x -> 0.9849x` (`273.86M -> 214.04M` vs LLVM `217.33M`,
+`-59.82M` insns, **`-3.29M` below LLVM**: `sha512::soft::unroll::compress`
+`-3.44M` below LLVM and `sha256::aarch64_sha2::compress` `-0.44M` below LLVM),
+and macOS Apple Silicon `run.py` `1.494x -> 1.0134x` (med `1.0099x`, `-32.1%`
+insns; wall `0.970x`), with `PLIRON_SUBSUME_USES`, `PLIRON_BITMUX`,
+`PLIRON_LOAD_INTERLEAVE`, `PLIRON_UNROLL_LATE_FOLD`, and `PLIRON_BURR_SCHED`
+(all default on, `=0` off; 9/9 popular crates flat or better, checksums equal,
+smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`). `blake3` re-measured at
+`1.0114x` exact (`compress_in_place` at exact arithmetic parity `900` vs `899`
+insns); 4-lane NEON DAG SLP cut insns `-48%` (`900 -> 470`) but regressed
+Apple Silicon wall time `2.20x` (latency-bound 98-op serial chain) and was
+reverted.
 
 \* 2026-12-25 (`docs/history/2026-12-25-image-nfold.md`): that tap loop
 never runs 8 wide on this workload; ours was not counted (the
