@@ -693,6 +693,13 @@ fn callee_info(
             eh |= (binv && st.invokes.contains(op)) || intr.is_some_and(|s| s.starts_with("pliron.eh"));
             if tid == call_tid {
                 let c = CallOp::from_operation(op);
+                if crate::env_is("PLIRON_INLINE_NOOPCALL", "1")
+                    && dc.is_some_and(|s| crate::inline_cost::is_noop_callee(ctx, st, s))
+                {
+                    n -= 1;
+                    bn -= 1;
+                    continue;
+                }
                 ncalls += 1;
                 let noret = cinfo.is_some_and(|i| i.noret);
                 let cold = dc.is_some_and(|c| st.funcs.get(c).is_some_and(|f| f.cold));

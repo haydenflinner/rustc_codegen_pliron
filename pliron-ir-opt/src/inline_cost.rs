@@ -58,6 +58,42 @@ fn sext(b: u128, w: u32) -> i128 {
     ((b << (128 - w)) as i128) >> (128 - w)
 }
 
+/// True for calls whose costing weight should be waived when
+/// `PLIRON_INLINE_NOOPCALL=1` is enabled:
+/// 1. Known no-op external marker symbols whose contract guarantees zero
+///    observable behavior (the `__rust_no_alloc_shim_is_unstable*` family), or
+/// 2. Non-preemptible in-CGU functions whose single-block body contains only
+///    non-emitting ops (`free_op`) and a zero-operand `llvm.return`.
+///
+/// Costing waiver only: does not remove the call (the linker reference stays).
+pub(crate) fn is_noop_callee(ctx: &Context, st: &State, sym: &str) -> bool {
+    if sym.contains("___rust_no_alloc_shim_is_unstable") {
+        return true;
+    }
+    let Some(fi) = st.funcs.get(sym) else {
+        return false;
+    };
+    if fi.linkage == cranelift_module::Linkage::Preemptible || !crate::has_body(ctx, fi.op) {
+        return false;
+    }
+    let mut blks = blocks(ctx, fi.op).into_iter();
+    let Some(entry) = blks.next() else {
+        return false;
+    };
+    if blks.next().is_some() {
+        return false;
+    }
+    for op in entry.deref(ctx).iter(ctx) {
+        if Operation::is_op::<ReturnOp>(op, ctx) {
+            return op.deref(ctx).get_num_operands() == 0;
+        }
+        if !free_op(ctx, st, op) {
+            return false;
+        }
+    }
+    false
+}
+
 /// No code emitted for `op` itself.
 fn free_op(ctx: &Context, st: &State, op: Ptr<Operation>) -> bool {
     Operation::is_op::<AllocaOp>(op, ctx)
@@ -1352,6 +1388,17 @@ fn cost_of_ref_cap(
                     tracing::debug!(target: "pliron::inline_cost", "costtrace-op {}", Operation::get_opid(op, ctx));
                 }
                 if Operation::is_op::<CallOp>(op, ctx) {
+                    let is_noop = crate::env_is("PLIRON_INLINE_NOOPCALL", "1")
+                        && st
+                            .calls
+                            .get(op)
+                            .and_then(|i| i.callee.as_deref())
+                            .or_else(|| crate::inline::direct_callee(ctx, st, op).map(String::as_str))
+                            .is_some_and(|c| is_noop_callee(ctx, st, c));
+                    if is_noop {
+                        cost.n -= 1;
+                        continue;
+                    }
                     cost.ncalls += 1;
                     if st.calls.get(op).is_some_and(|i| i.noret) {
                         cost.noret_calls += 1;
@@ -1386,4 +1433,106 @@ fn cost_of_ref_cap(
         }
     }
     Some(cost)
+}
+
+#[cfg(test)]
+mod noop_tests {
+    use super::*;
+    use crate::state::FuncInfo;
+    use pliron::builtin::op_interfaces::SymbolOpInterface;
+    use pliron::builtin::ops::ModuleOp;
+    use pliron::irfmt::parsers::spaced;
+    use pliron::op::Op;
+    use pliron::parsable::parse_from_str;
+    use pliron_llvm::ops::FuncOp;
+
+    fn load_mod(src: &str) -> (Context, State) {
+        let mut ctx = Context::new();
+        let m = parse_from_str(spaced(Operation::top_level_parser()), &mut ctx, src)
+            .expect("parse module");
+        let mop = Operation::get_op::<ModuleOp>(m, &ctx)
+            .unwrap()
+            .get_operation();
+        let mut st = State::default();
+        for b in blocks(&ctx, mop) {
+            for op in b.deref(&ctx).collect_vec(&ctx) {
+                if let Some(fop) = Operation::get_op::<FuncOp>(op, &ctx) {
+                    let sym = fop.get_symbol_name(&ctx).to_string();
+                    let ty = fop.get_type(&ctx).into();
+                    let nparams = fop
+                        .get_entry_block(&ctx)
+                        .map_or(0, |eb| eb.deref(&ctx).get_num_arguments());
+                    st.ident_to_sym.insert(sym.clone(), sym.clone());
+                    st.funcs.insert(
+                        sym,
+                        FuncInfo {
+                            op,
+                            ty,
+                            linkage: cranelift_module::Linkage::Export,
+                            exts: crate::state::Exts::default(),
+                            no_inline: false,
+                            always_inline: false,
+                            inline_hint: false,
+                            cold: false,
+                            nounwind: false,
+                            odr: false,
+                            sret_ty: None,
+                            frozen: vec![],
+                            noalias: vec![],
+                            nonnull: vec![],
+                            ret_nonnull: 0,
+                            nparams,
+                            tail_cc: false,
+                            target_features: 0,
+                        },
+                    );
+                }
+            }
+        }
+        (ctx, st)
+    }
+
+    #[test]
+    fn noop_callee_recognizes_shim_and_empty_void_only() {
+        let src = r#"builtin.module @m {
+^block_0_0():
+  llvm.func @ext_unknown: llvm.func <llvm.void () variadic = false> [];
+  llvm.func @empty_void: llvm.func <llvm.void () variadic = false> [] {
+  ^entry():
+    llvm.return
+  };
+  llvm.func @scaffold_void: llvm.func <llvm.void () variadic = false> [] {
+  ^entry():
+    c1 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    s = llvm.alloca [llvm.array [8 x builtin.integer i8] x c1] : llvm.ptr (0);
+    llvm.return
+  };
+  llvm.func @ret_val: llvm.func <builtin.integer i64 () variadic = false> [] {
+  ^entry():
+    c1 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    llvm.return c1
+  };
+  llvm.func @does_store: llvm.func <llvm.void (llvm.ptr (0)) variadic = false> [] {
+  ^entry(p: llvm.ptr (0)):
+    c1 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    llvm.store *p <- c1;
+    llvm.return
+  };
+  llvm.func @preemptible_empty: llvm.func <llvm.void () variadic = false> [] {
+  ^entry():
+    llvm.return
+  }
+}"#;
+        let (ctx, mut st) = load_mod(src);
+        st.funcs.get_mut("preemptible_empty").unwrap().linkage =
+            cranelift_module::Linkage::Preemptible;
+
+        assert!(is_noop_callee(&ctx, &st, "_RNvCabc_7___rustc35___rust_no_alloc_shim_is_unstable_v2"));
+        assert!(is_noop_callee(&ctx, &st, "empty_void"));
+        assert!(is_noop_callee(&ctx, &st, "scaffold_void"));
+        assert!(!is_noop_callee(&ctx, &st, "ret_val"));
+        assert!(!is_noop_callee(&ctx, &st, "does_store"));
+        assert!(!is_noop_callee(&ctx, &st, "preemptible_empty"));
+        assert!(!is_noop_callee(&ctx, &st, "ext_unknown"));
+    }
 }
