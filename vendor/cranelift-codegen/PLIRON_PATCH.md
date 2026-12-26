@@ -6392,3 +6392,17 @@ writeback fusion to pre-indexed `[base + wb]` accesses paired with `base + wb`
 encoding `0b11` instead of `0b01` in `enc_ldst_simm9`, while rejecting
 `Store` when `data == base` (ARMv8 CONSTRAINED UNPREDICTABLE `rt == rn`).
 Test `pliron-clif-opt/tests/a64_preidx.rs`.
+
+### `PLIRON_X64_TLS_FS` (`%fs:[tpoff + off]` initial-exec TLS)
+
+- `context.rs`, `machinst/lower.rs`, `isa/x64/inst.isle`, `isa/x64/lower.isle`,
+  `isa/x64/lower/isle.rs`, `isa/x64/inst/mod.rs`, `isa/x64/inst/emit.rs`:
+  adds `ElfTlsIeOff` (`mov sym@gottpoff(%rip), dst`, no `%fs:0x0` load) and
+  `FsLoad`/`FsStore`/`FsStoreImm`/`FsCmpImm` (`%fs:[base + disp]` ops) for
+  x86-64 ELF initial-exec (`isa.flags().tls_model() == TlsModel::ElfIe`)
+  `tls_value` defs whose surviving uses are constant-offset non-volatile
+  `notrap` loads/stores (cloning non-foldable non-terminator uses outside the
+  home block into ordinary `ElfTlsIe`). Keyed in `stepcache.rs::VENDOR_KNOBS`
+  as `PLIRON_X64_TLS_FS`; `=0` disables. Guarded against `ElfGd` so
+  general-dynamic TLS never double-adds `%fs:`. Test
+  `pliron-clif-opt/tests/x64_tokio_wave2.rs`.

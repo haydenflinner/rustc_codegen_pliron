@@ -3759,6 +3759,20 @@
 ;; In order to load a value from memory to a GPR register, we may need to extend
 ;; the loaded value from 8-, 16-, or 32-bits to this backend's expected GPR
 ;; width: 64 bits. Note that `ext_mode` will load 1-bit types (booleans) as
+;; PLIRON (`PLIRON_X64_TLS_FS=1`): `%fs:[tpoff + off]` loads.
+(rule 10 (lower (load (and (fits_in_64 ty) (is_gpr_type _)) (little_or_native_endian flags) address offset))
+      (if-let pair (pliron_tls_fs_addr flags address offset))
+      (x64_fs_load ty pair))
+(rule 10 (lower (uload8 (is_gpr_type _) (little_or_native_endian flags) address offset))
+      (if-let pair (pliron_tls_fs_addr flags address offset))
+      (x64_fs_load $I8 pair))
+(rule 10 (lower (uload16 (is_gpr_type _) (little_or_native_endian flags) address offset))
+      (if-let pair (pliron_tls_fs_addr flags address offset))
+      (x64_fs_load $I16 pair))
+(rule 10 (lower (uload32 (is_gpr_type _) (little_or_native_endian flags) address offset))
+      (if-let pair (pliron_tls_fs_addr flags address offset))
+      (x64_fs_load $I32 pair))
+
 ;; 8-bit loads.
 ;;
 ;; By default, we zero-extend all sub-64-bit loads to a GPR.
@@ -3844,6 +3858,36 @@
       (lower_uwiden_low $I64X2 (x64_movq_to_xmm (to_amode flags address offset))))
 
 ;; Rules for `store*` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; PLIRON (`PLIRON_X64_TLS_FS=1`): `%fs:[tpoff + off]` stores.
+(rule 10 (lower (store (little_or_native_endian flags) value @ (value_type (and (fits_in_64 ty) (is_gpr_type _))) address offset))
+      (if-let pair (pliron_tls_fs_addr flags address offset))
+      (if-let imm (pliron_tls_fs_store_imm ty value))
+      (side_effect (x64_fs_store_imm ty pair imm)))
+(rule 9 (lower (store (little_or_native_endian flags) value @ (value_type (and (fits_in_64 ty) (is_gpr_type _))) address offset))
+      (if-let pair (pliron_tls_fs_addr flags address offset))
+      (side_effect (x64_fs_store ty pair value)))
+(rule 10 (lower (istore8 (little_or_native_endian flags) value address offset))
+      (if-let pair (pliron_tls_fs_addr flags address offset))
+      (if-let imm (pliron_tls_fs_store_imm $I8 value))
+      (side_effect (x64_fs_store_imm $I8 pair imm)))
+(rule 9 (lower (istore8 (little_or_native_endian flags) value address offset))
+      (if-let pair (pliron_tls_fs_addr flags address offset))
+      (side_effect (x64_fs_store $I8 pair value)))
+(rule 10 (lower (istore16 (little_or_native_endian flags) value address offset))
+      (if-let pair (pliron_tls_fs_addr flags address offset))
+      (if-let imm (pliron_tls_fs_store_imm $I16 value))
+      (side_effect (x64_fs_store_imm $I16 pair imm)))
+(rule 9 (lower (istore16 (little_or_native_endian flags) value address offset))
+      (if-let pair (pliron_tls_fs_addr flags address offset))
+      (side_effect (x64_fs_store $I16 pair value)))
+(rule 10 (lower (istore32 (little_or_native_endian flags) value address offset))
+      (if-let pair (pliron_tls_fs_addr flags address offset))
+      (if-let imm (pliron_tls_fs_store_imm $I32 value))
+      (side_effect (x64_fs_store_imm $I32 pair imm)))
+(rule 9 (lower (istore32 (little_or_native_endian flags) value address offset))
+      (if-let pair (pliron_tls_fs_addr flags address offset))
+      (side_effect (x64_fs_store $I32 pair value)))
 
 ;; 8-, 16-, 32- and 64-bit GPR stores.
 (rule store_x64_movrm -2 (lower (store (little_or_native_endian flags)
@@ -6408,6 +6452,10 @@
 
 (rule (lower (tls_value (tls_model (TlsModel.ElfGd)) (symbol_value_data name _ _)))
       (elf_tls_get_addr name))
+
+(rule 1 (lower (tls_value (tls_model (TlsModel.ElfIe)) (symbol_value_data name _ _)))
+      (if-let true (pliron_tls_fs_cur))
+      (elf_tls_ie_off name))
 
 (rule (lower (tls_value (tls_model (TlsModel.ElfIe)) (symbol_value_data name _ _)))
       (elf_tls_ie name))

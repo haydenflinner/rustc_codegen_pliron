@@ -35,6 +35,23 @@ use target_lexicon::Architecture;
 #[cfg(feature = "souper-harvest")]
 use crate::souper_harvest::do_souper_harvest;
 
+std::thread_local! {
+    static PLIRON_TLS_FS_INSTS: core::cell::RefCell<crate::FxHashSet<crate::ir::Inst>> =
+        core::cell::RefCell::new(crate::FxHashSet::default());
+    static PLIRON_TLS_FS_VALS: core::cell::RefCell<crate::FxHashSet<crate::ir::Value>> =
+        core::cell::RefCell::new(crate::FxHashSet::default());
+}
+
+#[cfg(feature = "x86")]
+pub(crate) fn pliron_tls_fs_inst(inst: crate::ir::Inst) -> bool {
+    PLIRON_TLS_FS_INSTS.with(|c| c.borrow().contains(&inst))
+}
+
+#[cfg(feature = "x86")]
+pub(crate) fn pliron_tls_fs_val(val: crate::ir::Value) -> bool {
+    PLIRON_TLS_FS_VALS.with(|c| c.borrow().contains(&val))
+}
+
 /// Persistent data structures and compilation pipeline.
 pub struct Context {
     /// The function we're compiling.
@@ -339,6 +356,15 @@ impl Context {
                 self.x64_mul_hilo();
                 self.x64_addr_param();
             }
+            // PLIRON (`PLIRON_X64_TLS_FS=1`): prepare ELF initial-exec TLS
+            // values whose uses are exclusively constant-offset loads/stores
+            // (cloning non-foldable cold/other uses into their use blocks) so
+            // x86-64 lowering emits `mov sym@GOTTPOFF(%rip), r` + `%fs:[r+off]`.
+            self.x64_tls_fs_prep(
+                opt_level != OptLevel::None
+                    && isa.triple().binary_format == target_lexicon::BinaryFormat::Elf
+                    && isa.flags().tls_model() == crate::settings::TlsModel::ElfIe,
+            );
         }
 
         // PLIRON: reorder pure insts so a shared operand's last use lands
@@ -8721,6 +8747,248 @@ impl Context {
     /// innermost loop get a single shared copy at their in-loop common
     /// dominator instead, so one trip never pays more materializations
     /// than the banked def would.
+    /// PLIRON (`PLIRON_X64_TLS_FS=1`): per-function set of `tls_value`
+    /// instructions and result values whose surviving uses are strictly
+    /// constant-offset loads/stores so x86-64 lowers them as
+    /// `mov sym@GOTTPOFF(%rip), dst` + `%fs:[dst + off]`.
+    fn x64_tls_fs_prep(&mut self, elf_opt: bool) {
+        use crate::ir::{
+            Block, Endianness, GlobalValueData, Inst, InstructionData, Opcode, Value, ValueDef,
+        };
+        use crate::FxHashMap;
+        use crate::FxHashSet;
+
+        PLIRON_TLS_FS_INSTS.with(|c| c.borrow_mut().clear());
+        PLIRON_TLS_FS_VALS.with(|c| c.borrow_mut().clear());
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !elf_opt || !*ON.get_or_init(|| std::env::var("PLIRON_X64_TLS_FS").as_deref() == Ok("1"))
+        {
+            return;
+        }
+        if self.func.layout.num_blocks() > 16384 {
+            return;
+        }
+
+        // Collect all `tls_value` defs referencing TLS symbols.
+        let mut tls_defs: Vec<(Inst, Value, Block, crate::ir::GlobalValue)> = Vec::new();
+        for b in self.func.layout.blocks() {
+            for i in self.func.layout.block_insts(b) {
+                if let InstructionData::UnaryGlobalValue {
+                    opcode: Opcode::TlsValue,
+                    global_value,
+                } = self.func.dfg.insts[i]
+                {
+                    if matches!(
+                        self.func.global_values[global_value],
+                        GlobalValueData::Symbol { tls: true, .. }
+                    ) {
+                        let res = self
+                            .func
+                            .dfg
+                            .resolve_aliases(self.func.dfg.first_result(i));
+                        tls_defs.push((i, res, b, global_value));
+                    }
+                }
+            }
+        }
+        if tls_defs.is_empty() {
+            return;
+        }
+        let tls_set: FxHashSet<Value> = tls_defs.iter().map(|t| t.1).collect();
+        let iconst_of = |dfg: &crate::ir::DataFlowGraph, v: Value| -> Option<i64> {
+            let v = dfg.resolve_aliases(v);
+            let ValueDef::Result(i, 0) = dfg.value_def(v) else {
+                return None;
+            };
+            match dfg.insts[i] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => Some(imm.bits()),
+                _ => None,
+            }
+        };
+        let foldable_mem = |dfg: &crate::ir::DataFlowGraph, inst: Inst, addr: Value, add: i32| -> bool {
+            match dfg.insts[inst] {
+                InstructionData::Load {
+                    opcode: Opcode::Load | Opcode::Uload8 | Opcode::Uload16 | Opcode::Uload32,
+                    arg,
+                    flags,
+                    offset,
+                } => {
+                    let ty = dfg.value_type(dfg.first_result(inst));
+                    let f = dfg.mem_flags[flags];
+                    dfg.resolve_aliases(arg) == addr
+                        && f.notrap()
+                        && !f.volatile()
+                        && f.explicit_endianness() != Some(Endianness::Big)
+                        && ty.is_int()
+                        && !ty.is_vector()
+                        && ty.bits() <= 64
+                        && i32::from(offset).checked_add(add).is_some()
+                }
+                InstructionData::Store {
+                    opcode: Opcode::Store | Opcode::Istore8 | Opcode::Istore16 | Opcode::Istore32,
+                    args,
+                    flags,
+                    offset,
+                } => {
+                    let ty = dfg.value_type(args[0]);
+                    let f = dfg.mem_flags[flags];
+                    dfg.resolve_aliases(args[1]) == addr
+                        && dfg.resolve_aliases(args[0]) != addr
+                        && f.notrap()
+                        && !f.volatile()
+                        && f.explicit_endianness() != Some(Endianness::Big)
+                        && ty.is_int()
+                        && !ty.is_vector()
+                        && ty.bits() <= 64
+                        && i32::from(offset).checked_add(add).is_some()
+                }
+                _ => false,
+            }
+        };
+
+        // Gather direct uses of each tls value and each 1-hop `iadd(tls, c)`.
+        let mut uses: FxHashMap<Value, Vec<(Block, Inst)>> = FxHashMap::default();
+        let mut iadd_info: FxHashMap<Value, (Value, i32)> = FxHashMap::default();
+        for b in self.func.layout.blocks() {
+            for i in self.func.layout.block_insts(b) {
+                let mut pushed: Option<Value> = None;
+                for v in self.func.dfg.inst_values(i) {
+                    let rv = self.func.dfg.resolve_aliases(v);
+                    if tls_set.contains(&rv) {
+                        uses.entry(rv).or_default().push((b, i));
+                        pushed = Some(rv);
+                    }
+                }
+                if let (
+                    Some(tv),
+                    InstructionData::Binary {
+                        opcode: Opcode::Iadd,
+                        args,
+                    },
+                ) = (pushed, self.func.dfg.insts[i])
+                {
+                    let a0 = self.func.dfg.resolve_aliases(args[0]);
+                    let a1 = self.func.dfg.resolve_aliases(args[1]);
+                    let c = if a0 == tv {
+                        iconst_of(&self.func.dfg, a1)
+                    } else if a1 == tv {
+                        iconst_of(&self.func.dfg, a0)
+                    } else {
+                        None
+                    };
+                    if let Some(c) = c.and_then(|c| i32::try_from(c).ok()) {
+                        let res = self.func.dfg.resolve_aliases(self.func.dfg.first_result(i));
+                        iadd_info.insert(res, (tv, c));
+                    }
+                }
+            }
+        }
+        let mut iadd_uses: FxHashMap<Value, Vec<(Block, Inst)>> = FxHashMap::default();
+        if !iadd_info.is_empty() {
+            for b in self.func.layout.blocks() {
+                for i in self.func.layout.block_insts(b) {
+                    for v in self.func.dfg.inst_values(i) {
+                        let rv = self.func.dfg.resolve_aliases(v);
+                        if iadd_info.contains_key(&rv) {
+                            iadd_uses.entry(rv).or_default().push((b, i));
+                        }
+                    }
+                }
+            }
+        }
+
+        self.compute_loop_analysis();
+        let mut ok_insts: FxHashSet<Inst> = FxHashSet::default();
+        let mut ok_vals: FxHashSet<Value> = FxHashSet::default();
+
+        for (def_inst, res, home, gv) in tls_defs {
+            let Some(u_list) = uses.get(&res) else {
+                continue;
+            };
+            let home_level = self.loop_analysis.loop_level(home).level();
+            let mut foldable = 0usize;
+            let mut clone_uses: Vec<(Block, Inst)> = Vec::new();
+            let mut bail = false;
+            for &(ub, ui) in u_list {
+                if foldable_mem(&self.func.dfg, ui, res, 0) {
+                    foldable += 1;
+                    continue;
+                }
+                if let InstructionData::Binary {
+                    opcode: Opcode::Iadd,
+                    ..
+                } = self.func.dfg.insts[ui]
+                {
+                    let ires = self
+                        .func
+                        .dfg
+                        .resolve_aliases(self.func.dfg.first_result(ui));
+                    if let Some(&(_, add)) = iadd_info.get(&ires) {
+                        let iu = iadd_uses.get(&ires);
+                        let all_ok = iu.is_some_and(|xs| {
+                            xs.iter()
+                                .all(|&(_, mi)| foldable_mem(&self.func.dfg, mi, ires, add))
+                        });
+                        if all_ok {
+                            foldable += 1;
+                            continue;
+                        }
+                    }
+                }
+                // Clone non-foldable use into a separate `tls_value` when it
+                // is outside `home`, not a terminator, and not deeper in a loop.
+                if ub != home
+                    && !self.func.dfg.insts[ui].opcode().is_terminator()
+                    && self.loop_analysis.loop_level(ub).level() <= home_level
+                    && clone_uses.len() < 8
+                {
+                    clone_uses.push((ub, ui));
+                } else {
+                    bail = true;
+                    break;
+                }
+            }
+            if bail || foldable == 0 {
+                continue;
+            }
+            // Clone a raw `tls_value` per non-foldable use (not in `ok_insts`,
+            // so it still lowers to ordinary `ElfTlsIe`).
+            for (_ub, ui) in clone_uses {
+                let ni = self
+                    .func
+                    .dfg
+                    .make_inst(InstructionData::UnaryGlobalValue {
+                        opcode: Opcode::TlsValue,
+                        global_value: gv,
+                    });
+                let ptr_ty = self.func.dfg.value_type(res);
+                self.func.dfg.make_inst_results(ni, ptr_ty);
+                self.func.layout.insert_inst(ni, ui);
+                let nv = self.func.dfg.first_result(ni);
+                let raw: FxHashSet<Value> = self
+                    .func
+                    .dfg
+                    .inst_values(ui)
+                    .filter(|&v| self.func.dfg.resolve_aliases(v) == res)
+                    .collect();
+                for arg in self.func.dfg.inst_args_mut(ui) {
+                    if raw.contains(arg) {
+                        *arg = nv;
+                    }
+                }
+            }
+            ok_insts.insert(def_inst);
+            ok_vals.insert(res);
+        }
+
+        PLIRON_TLS_FS_INSTS.with(|c| *c.borrow_mut() = ok_insts);
+        PLIRON_TLS_FS_VALS.with(|c| *c.borrow_mut() = ok_vals);
+    }
+
     fn pliron_constsink(&mut self) {
         use crate::ir::{Block, Inst, InstructionData, Opcode, Value};
         use crate::loop_analysis::Loop;

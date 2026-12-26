@@ -305,6 +305,30 @@
        (ElfTlsIe (symbol ExternalName)
                  (dst WritableGpr))
 
+       ;; PLIRON (`PLIRON_X64_TLS_FS=1`): ELF initial-exec TLS offset only:
+       ;; `mov sym@gottpoff(%rip), dst` (linker relaxes to `mov $tpoff, dst`
+       ;; without reading `%fs:0x0`), paired with `%fs:`-prefixed memory ops.
+       (ElfTlsIeOff (symbol ExternalName)
+                    (dst WritableGpr))
+
+       ;; PLIRON (`PLIRON_X64_TLS_FS=1`): `%fs:[base + offset]` load/store/cmp.
+       (FsLoad (ty Type)
+               (base Gpr)
+               (offset i32)
+               (dst WritableGpr))
+       (FsStore (ty Type)
+                (base Gpr)
+                (offset i32)
+                (src Gpr))
+       (FsStoreImm (ty Type)
+                   (base Gpr)
+                   (offset i32)
+                   (imm i32))
+       (FsCmpImm (ty Type)
+                 (base Gpr)
+                 (offset i32)
+                 (imm i32))
+
        ;; A call to the `ElfTlsGetAddr` libcall. Returns address of TLS symbol
        ;; `dst`, which is constrained to `rax`.
        (ElfTlsGetAddr (symbol ExternalName)
@@ -4808,6 +4832,15 @@
 ;; For GPR-held values we only need to emit `CMP`.
 (rule 0 (emit_cmp cc a @ (value_type ty) b) (CondResult.CC (x64_cmp ty a b) cc))
 
+;; PLIRON (`PLIRON_X64_TLS_FS=1`): fold single-use TLS load compared with imm
+;; directly to `cmp fs:[tpoff + off], imm`.
+(rule 50 (emit_cmp cc a (u64_from_iconst imm))
+      (if-let spec (pliron_tls_fs_cmp_load a cc imm))
+      (CondResult.CC (x64_fs_cmp_imm spec) cc))
+(rule 51 (emit_cmp cc (u64_from_iconst imm) b)
+      (if-let spec (pliron_tls_fs_cmp_load_swap b cc imm))
+      (CondResult.CC (x64_fs_cmp_imm spec) (intcc_swap_args cc)))
+
 ;; As a special case, swap the arguments to the comparison when the LHS is a
 ;; constant. This ensures that we avoid moving the constant into a register when
 ;; performing the comparison.
@@ -5462,6 +5495,64 @@
       (let ((dst WritableGpr (temp_writable_gpr))
             (_ Unit (emit (MInst.ElfTlsIe name dst))))
         dst))
+
+;; PLIRON (`PLIRON_X64_TLS_FS=1`): offset-only initial-exec TLS helpers.
+(decl pure pliron_tls_fs_cur () bool)
+(extern constructor pliron_tls_fs_cur pliron_tls_fs_cur)
+
+(type FsAddrPair (primitive FsAddrPair))
+(decl pure partial pliron_tls_fs_addr (MemFlagsData Value Offset32) FsAddrPair)
+(extern constructor pliron_tls_fs_addr pliron_tls_fs_addr)
+
+(decl pure partial pliron_tls_fs_store_imm (Type Value) i32)
+(extern constructor pliron_tls_fs_store_imm pliron_tls_fs_store_imm)
+
+(decl pure pliron_fs_pair_base (FsAddrPair) Value)
+(extern constructor pliron_fs_pair_base pliron_fs_pair_base)
+(decl pure pliron_fs_pair_off (FsAddrPair) i32)
+(extern constructor pliron_fs_pair_off pliron_fs_pair_off)
+
+(type FsCmpSpec (primitive FsCmpSpec))
+(decl pure partial pliron_tls_fs_cmp_load (Value IntCC u64) FsCmpSpec)
+(extern constructor pliron_tls_fs_cmp_load pliron_tls_fs_cmp_load)
+(decl pure partial pliron_tls_fs_cmp_load_swap (Value IntCC u64) FsCmpSpec)
+(extern constructor pliron_tls_fs_cmp_load_swap pliron_tls_fs_cmp_load_swap)
+(decl pure pliron_fs_cmp_ty (FsCmpSpec) Type)
+(extern constructor pliron_fs_cmp_ty pliron_fs_cmp_ty)
+(decl pure pliron_fs_cmp_base (FsCmpSpec) Value)
+(extern constructor pliron_fs_cmp_base pliron_fs_cmp_base)
+(decl pure pliron_fs_cmp_off (FsCmpSpec) i32)
+(extern constructor pliron_fs_cmp_off pliron_fs_cmp_off)
+(decl pure pliron_fs_cmp_imm (FsCmpSpec) i32)
+(extern constructor pliron_fs_cmp_imm pliron_fs_cmp_imm)
+
+(decl elf_tls_ie_off (ExternalName) Gpr)
+(rule (elf_tls_ie_off name)
+      (let ((dst WritableGpr (temp_writable_gpr))
+            (_ Unit (emit (MInst.ElfTlsIeOff name dst))))
+        dst))
+
+(decl x64_fs_load (Type FsAddrPair) Gpr)
+(rule (x64_fs_load ty pair)
+      (let ((dst WritableGpr (temp_writable_gpr))
+            (_ Unit (emit (MInst.FsLoad ty (pliron_fs_pair_base pair) (pliron_fs_pair_off pair) dst))))
+        dst))
+
+(decl x64_fs_store (Type FsAddrPair Value) SideEffectNoResult)
+(rule (x64_fs_store ty pair src)
+      (SideEffectNoResult.Inst (MInst.FsStore ty (pliron_fs_pair_base pair) (pliron_fs_pair_off pair) src)))
+
+(decl x64_fs_store_imm (Type FsAddrPair i32) SideEffectNoResult)
+(rule (x64_fs_store_imm ty pair imm)
+      (SideEffectNoResult.Inst (MInst.FsStoreImm ty (pliron_fs_pair_base pair) (pliron_fs_pair_off pair) imm)))
+
+(decl x64_fs_cmp_imm (FsCmpSpec) ProducesFlags)
+(rule (x64_fs_cmp_imm spec)
+      (ProducesFlags.ProducesFlagsSideEffect
+        (MInst.FsCmpImm (pliron_fs_cmp_ty spec)
+                        (pliron_fs_cmp_base spec)
+                        (pliron_fs_cmp_off spec)
+                        (pliron_fs_cmp_imm spec))))
 
 ;; Helper for emitting ElfTlsGetAddr.
 (decl elf_tls_get_addr (ExternalName) Gpr)

@@ -145,6 +145,29 @@ fn emit_reloc(sink: &mut MachBuffer<Inst>, kind: Reloc, name: &ExternalName, add
     sink.add_reloc(kind, name, addend);
 }
 
+/// PLIRON (`PLIRON_X64_TLS_FS=1`): emits ModRM (+ optional SIB + disp8/disp32)
+/// for `[base + disp]` with a `%fs:` segment prefix already emitted.
+fn emit_fs_modrm(sink: &mut MachBuffer<Inst>, reg_field: u8, base: u8, disp: i32) {
+    let need_sib = (base & 7) == 4;
+    let mod_bits = if disp == 0 && (base & 7) != 5 {
+        0b00
+    } else if i8::try_from(disp).is_ok() {
+        0b01
+    } else {
+        0b10
+    };
+    sink.put1((mod_bits << 6) | ((reg_field & 7) << 3) | (base & 7));
+    if need_sib {
+        sink.put1(0x24); // scale=1, index=none, base=rsp/r12
+    }
+    match mod_bits {
+        0b00 => {}
+        0b01 => sink.put1(disp as i8 as u8),
+        0b10 => sink.put4(disp as u32),
+        _ => unreachable!(),
+    }
+}
+
 /// The top-level emit function.
 ///
 /// Important!  Do not add improved (shortened) encoding cases to existing
@@ -2018,6 +2041,165 @@ pub(crate) fn emit(
             sink.put1(((e & 7) << 3) | 0b101);
             emit_reloc(sink, Reloc::ElfX86_64GotTpOff, symbol, -4);
             sink.put4(0);
+        }
+
+        Inst::ElfTlsIeOff { symbol, dst } => {
+            let e = dst.to_reg().to_reg().to_real_reg().unwrap().hw_enc();
+            let rex = 0x48 | (((e >> 3) & 1) << 2);
+            // mov sym@gottpoff(%rip), dst
+            sink.put1(rex);
+            sink.put1(0x8b);
+            sink.put1(((e & 7) << 3) | 0b101);
+            emit_reloc(sink, Reloc::ElfX86_64GotTpOff, symbol, -4);
+            sink.put4(0);
+        }
+
+        Inst::FsLoad { ty, base, offset, dst } => {
+            let b = base.to_reg().to_real_reg().unwrap().hw_enc();
+            let r = dst.to_reg().to_reg().to_real_reg().unwrap().hw_enc();
+            let mut rex = 0x40 | (((r >> 3) & 1) << 2) | ((b >> 3) & 1);
+            sink.put1(0x64); // %fs:
+            match ty.bits() {
+                8 => {
+                    if rex != 0x40 { sink.put1(rex); }
+                    sink.put1(0x0f);
+                    sink.put1(0xb6);
+                }
+                16 => {
+                    if rex != 0x40 { sink.put1(rex); }
+                    sink.put1(0x0f);
+                    sink.put1(0xb7);
+                }
+                32 => {
+                    if rex != 0x40 { sink.put1(rex); }
+                    sink.put1(0x8b);
+                }
+                64 => {
+                    rex |= 0x08;
+                    sink.put1(rex);
+                    sink.put1(0x8b);
+                }
+                _ => unreachable!("FsLoad unexpected type {ty}"),
+            }
+            emit_fs_modrm(sink, r, b, *offset);
+        }
+
+        Inst::FsStore { ty, base, offset, src } => {
+            let b = base.to_reg().to_real_reg().unwrap().hw_enc();
+            let r = src.to_reg().to_real_reg().unwrap().hw_enc();
+            let mut rex = 0x40 | (((r >> 3) & 1) << 2) | ((b >> 3) & 1);
+            sink.put1(0x64); // %fs:
+            match ty.bits() {
+                8 => {
+                    if rex != 0x40 || r >= 4 { sink.put1(rex); }
+                    sink.put1(0x88);
+                }
+                16 => {
+                    sink.put1(0x66);
+                    if rex != 0x40 { sink.put1(rex); }
+                    sink.put1(0x89);
+                }
+                32 => {
+                    if rex != 0x40 { sink.put1(rex); }
+                    sink.put1(0x89);
+                }
+                64 => {
+                    rex |= 0x08;
+                    sink.put1(rex);
+                    sink.put1(0x89);
+                }
+                _ => unreachable!("FsStore unexpected type {ty}"),
+            }
+            emit_fs_modrm(sink, r, b, *offset);
+        }
+
+        Inst::FsStoreImm { ty, base, offset, imm } => {
+            let b = base.to_reg().to_real_reg().unwrap().hw_enc();
+            let mut rex = 0x40 | ((b >> 3) & 1);
+            sink.put1(0x64); // %fs:
+            match ty.bits() {
+                8 => {
+                    if rex != 0x40 { sink.put1(rex); }
+                    sink.put1(0xc6);
+                    emit_fs_modrm(sink, 0, b, *offset);
+                    sink.put1(*imm as u8);
+                }
+                16 => {
+                    sink.put1(0x66);
+                    if rex != 0x40 { sink.put1(rex); }
+                    sink.put1(0xc7);
+                    emit_fs_modrm(sink, 0, b, *offset);
+                    sink.put2(*imm as u16);
+                }
+                32 => {
+                    if rex != 0x40 { sink.put1(rex); }
+                    sink.put1(0xc7);
+                    emit_fs_modrm(sink, 0, b, *offset);
+                    sink.put4(*imm as u32);
+                }
+                64 => {
+                    rex |= 0x08;
+                    sink.put1(rex);
+                    sink.put1(0xc7);
+                    emit_fs_modrm(sink, 0, b, *offset);
+                    sink.put4(*imm as u32);
+                }
+                _ => unreachable!("FsStoreImm unexpected type {ty}"),
+            }
+        }
+
+        Inst::FsCmpImm { ty, base, offset, imm } => {
+            let b = base.to_reg().to_real_reg().unwrap().hw_enc();
+            let mut rex = 0x40 | ((b >> 3) & 1);
+            sink.put1(0x64); // %fs:
+            let simm8 = i8::try_from(*imm).ok();
+            match ty.bits() {
+                8 => {
+                    if rex != 0x40 { sink.put1(rex); }
+                    sink.put1(0x80);
+                    emit_fs_modrm(sink, 7, b, *offset);
+                    sink.put1(*imm as u8);
+                }
+                16 => {
+                    sink.put1(0x66);
+                    if rex != 0x40 { sink.put1(rex); }
+                    if let Some(s8) = simm8 {
+                        sink.put1(0x83);
+                        emit_fs_modrm(sink, 7, b, *offset);
+                        sink.put1(s8 as u8);
+                    } else {
+                        sink.put1(0x81);
+                        emit_fs_modrm(sink, 7, b, *offset);
+                        sink.put2(*imm as u16);
+                    }
+                }
+                32 => {
+                    if rex != 0x40 { sink.put1(rex); }
+                    if let Some(s8) = simm8 {
+                        sink.put1(0x83);
+                        emit_fs_modrm(sink, 7, b, *offset);
+                        sink.put1(s8 as u8);
+                    } else {
+                        sink.put1(0x81);
+                        emit_fs_modrm(sink, 7, b, *offset);
+                        sink.put4(*imm as u32);
+                    }
+                }
+                64 => {
+                    rex |= 0x08;
+                    sink.put1(rex);
+                    if let Some(s8) = simm8 {
+                        sink.put1(0x83);
+                        emit_fs_modrm(sink, 7, b, *offset);
+                        sink.put1(s8 as u8);
+                    } else {
+                        sink.put1(0x81);
+                        emit_fs_modrm(sink, 7, b, *offset);
+                        sink.put4(*imm as u32);
+                    }
+                }
+                _ => unreachable!("FsCmpImm unexpected type {ty}"),
+            }
         }
 
         Inst::MachOTlsGetAddr { symbol, dst } => {

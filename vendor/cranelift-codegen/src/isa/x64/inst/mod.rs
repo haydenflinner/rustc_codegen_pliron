@@ -120,6 +120,11 @@ impl Inst {
             | Inst::GprZeros { .. }
             | Inst::ElfTlsGetAddr { .. }
             | Inst::ElfTlsIe { .. }
+            | Inst::ElfTlsIeOff { .. }
+            | Inst::FsLoad { .. }
+            | Inst::FsStore { .. }
+            | Inst::FsStoreImm { .. }
+            | Inst::FsCmpImm { .. }
             | Inst::MachOTlsGetAddr { .. }
             | Inst::CoffTlsGetAddr { .. }
             | Inst::Unwind { .. }
@@ -868,6 +873,33 @@ impl PrettyPrint for Inst {
                 format!("{dst} = elf_tls_ie {symbol:?}")
             }
 
+            Inst::ElfTlsIeOff { symbol, dst } => {
+                let dst = pretty_print_reg(dst.to_reg().to_reg(), 8);
+                format!("{dst} = elf_tls_ie_off {symbol:?}")
+            }
+
+            Inst::FsLoad { ty, base, offset, dst } => {
+                let dst = pretty_print_reg(dst.to_reg().to_reg(), 8);
+                let base = pretty_print_reg(base.to_reg(), 8);
+                format!("{dst} = fs_load.{ty} fs:[{base}+{offset}]")
+            }
+
+            Inst::FsStore { ty, base, offset, src } => {
+                let base = pretty_print_reg(base.to_reg(), 8);
+                let src = pretty_print_reg(src.to_reg(), ty.bytes() as u8);
+                format!("fs_store.{ty} fs:[{base}+{offset}], {src}")
+            }
+
+            Inst::FsStoreImm { ty, base, offset, imm } => {
+                let base = pretty_print_reg(base.to_reg(), 8);
+                format!("fs_store.{ty} fs:[{base}+{offset}], {imm}")
+            }
+
+            Inst::FsCmpImm { ty, base, offset, imm } => {
+                let base = pretty_print_reg(base.to_reg(), 8);
+                format!("fs_cmp.{ty} fs:[{base}+{offset}], {imm}")
+            }
+
             Inst::MachOTlsGetAddr { symbol, dst } => {
                 let dst = pretty_print_reg(dst.to_reg().to_reg(), 8);
                 format!("{dst} = macho_tls_get_addr {symbol:?}")
@@ -1320,8 +1352,22 @@ fn x64_get_operands_inner(inst: &mut Inst, collector: &mut impl OperandVisitor) 
             // No registers are used.
         }
 
-        Inst::ElfTlsIe { dst, .. } => {
+        Inst::ElfTlsIe { dst, .. } | Inst::ElfTlsIeOff { dst, .. } => {
             collector.reg_def(dst);
+        }
+
+        Inst::FsLoad { base, dst, .. } => {
+            collector.reg_use(base);
+            collector.reg_def(dst);
+        }
+
+        Inst::FsStore { base, src, .. } => {
+            collector.reg_use(base);
+            collector.reg_use(src);
+        }
+
+        Inst::FsStoreImm { base, .. } | Inst::FsCmpImm { base, .. } => {
+            collector.reg_use(base);
         }
 
         Inst::ElfTlsGetAddr { dst, .. } | Inst::MachOTlsGetAddr { dst, .. } => {

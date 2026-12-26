@@ -39,6 +39,21 @@ type VecArgPair = Vec<ArgPair>;
 type BoxAtomic128RmwSeqArgs = Box<Atomic128RmwSeqArgs>;
 type BoxAtomic128XchgSeqArgs = Box<Atomic128XchgSeqArgs>;
 
+#[derive(Clone, Copy)]
+pub struct FsAddrPair {
+    base: Value,
+    offset: i32,
+}
+
+#[derive(Clone, Copy)]
+pub struct FsCmpSpec {
+    inst: Inst,
+    ty: Type,
+    base: Value,
+    offset: i32,
+    imm: i32,
+}
+
 /// When interacting with the external assembler (see `external.rs`), we
 /// need to fix the types we'll use.
 type AssemblerInst = asm::Inst<CraneliftRegisters>;
@@ -1046,6 +1061,168 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
     #[inline]
     fn pliron_mem_no_fence(&mut self, flags: MemFlagsData) -> bool {
         flags.no_fence()
+    }
+
+    /// pliron (`PLIRON_X64_TLS_FS=1`): true when the current `tls_value`
+    /// instruction should lower to offset-only `ElfTlsIeOff`.
+    #[inline]
+    fn pliron_tls_fs_cur(&mut self) -> bool {
+        let Some(inst) = self.lower_ctx.cur_inst() else {
+            return false;
+        };
+        crate::context::pliron_tls_fs_inst(inst)
+    }
+
+    /// pliron (`PLIRON_X64_TLS_FS=1`): if `addr` is an offset-only TLS base
+    /// (or `iadd` of one with an `i32` constant), return `(base, total_off)`.
+    fn pliron_tls_fs_addr(&mut self, flags: MemFlagsData, addr: Value, offset: Offset32) -> Option<FsAddrPair> {
+        if !flags.notrap() || flags.volatile() {
+            return None;
+        }
+        let base_off = i32::from(offset);
+        let addr = self.lower_ctx.f.dfg.resolve_aliases(addr);
+        if crate::context::pliron_tls_fs_val(addr) {
+            return Some(FsAddrPair { base: addr, offset: base_off });
+        }
+        let inst = self.def_inst(addr)?;
+        if let InstructionData::Binary {
+            opcode: Opcode::Iadd,
+            args,
+        } = self.lower_ctx.f.dfg.insts[inst]
+        {
+            let a0 = self.lower_ctx.f.dfg.resolve_aliases(args[0]);
+            let a1 = self.lower_ctx.f.dfg.resolve_aliases(args[1]);
+            if crate::context::pliron_tls_fs_val(a0) {
+                let c = i32::try_from(self.i64_from_iconst(a1)?).ok()?;
+                return Some(FsAddrPair { base: a0, offset: base_off.checked_add(c)? });
+            }
+            if crate::context::pliron_tls_fs_val(a1) {
+                let c = i32::try_from(self.i64_from_iconst(a0)?).ok()?;
+                return Some(FsAddrPair { base: a1, offset: base_off.checked_add(c)? });
+            }
+        }
+        None
+    }
+
+    fn pliron_tls_fs_store_imm(&mut self, ty: Type, val: Value) -> Option<i32> {
+        let imm = self.i64_from_iconst(val)? as u64;
+        match ty.bits() {
+            8 => Some(imm as u8 as i32),
+            16 => Some(imm as u16 as i32),
+            32 => Some(imm as u32 as i32),
+            64 => {
+                let s = imm as i64;
+                i32::try_from(s).ok()
+            }
+            _ => None,
+        }
+    }
+
+    fn pliron_fs_pair_base(&mut self, p: FsAddrPair) -> Value {
+        p.base
+    }
+    fn pliron_fs_pair_off(&mut self, p: FsAddrPair) -> i32 {
+        p.offset
+    }
+
+    fn pliron_tls_fs_cmp_load_swap(&mut self, val: Value, cc: &IntCC, imm: u64) -> Option<FsCmpSpec> {
+        let swapped = cc.swap_args();
+        self.pliron_tls_fs_cmp_load(val, &swapped, imm)
+    }
+
+    fn pliron_tls_fs_cmp_load(&mut self, val: Value, cc: &IntCC, imm: u64) -> Option<FsCmpSpec> {
+        if self.lower_ctx.value_has_multiple_uses(val) {
+            return None;
+        }
+        let inst = self.is_sinkable_inst(val)?;
+        let InstructionData::Load {
+            opcode,
+            arg,
+            flags,
+            offset,
+        } = self.lower_ctx.f.dfg.insts[inst]
+        else {
+            return None;
+        };
+        let flags = self.lower_ctx.f.dfg.mem_flags[flags];
+        if flags.explicit_endianness() == Some(Endianness::Big) {
+            return None;
+        }
+        let ty = match opcode {
+            Opcode::Uload8 => types::I8,
+            Opcode::Uload16 => types::I16,
+            Opcode::Uload32 => types::I32,
+            Opcode::Load => {
+                let lt = self.lower_ctx.output_ty(inst, 0);
+                if !lt.is_int() || lt.is_vector() || lt.bits() > 64 {
+                    return None;
+                }
+                lt
+            }
+            _ => return None,
+        };
+        let pair = self.pliron_tls_fs_addr(flags, arg, offset)?;
+        let imm32 = match ty.bits() {
+            8 => {
+                if !matches!(
+                    *cc,
+                    IntCC::Equal
+                        | IntCC::NotEqual
+                        | IntCC::UnsignedLessThan
+                        | IntCC::UnsignedLessThanOrEqual
+                        | IntCC::UnsignedGreaterThan
+                        | IntCC::UnsignedGreaterThanOrEqual
+                ) || imm > 0xff
+                {
+                    return None;
+                }
+                imm as i32
+            }
+            16 => {
+                if !matches!(
+                    *cc,
+                    IntCC::Equal
+                        | IntCC::NotEqual
+                        | IntCC::UnsignedLessThan
+                        | IntCC::UnsignedLessThanOrEqual
+                        | IntCC::UnsignedGreaterThan
+                        | IntCC::UnsignedGreaterThanOrEqual
+                ) || imm > 0xffff
+                {
+                    return None;
+                }
+                imm as i32
+            }
+            32 => {
+                if imm > 0xffff_ffff {
+                    return None;
+                }
+                imm as u32 as i32
+            }
+            64 => i32::try_from(imm as i64).ok()?,
+            _ => return None,
+        };
+        Some(FsCmpSpec {
+            inst,
+            ty,
+            base: pair.base,
+            offset: pair.offset,
+            imm: imm32,
+        })
+    }
+
+    fn pliron_fs_cmp_ty(&mut self, s: FsCmpSpec) -> Type {
+        self.lower_ctx.sink_inst(s.inst);
+        s.ty
+    }
+    fn pliron_fs_cmp_base(&mut self, s: FsCmpSpec) -> Value {
+        s.base
+    }
+    fn pliron_fs_cmp_off(&mut self, s: FsCmpSpec) -> i32 {
+        s.offset
+    }
+    fn pliron_fs_cmp_imm(&mut self, s: FsCmpSpec) -> i32 {
+        s.imm
     }
 
     /// PLIRON (`PLIRON_X64_ANDZF`, default on since 2026-12-25, `=0` off;

@@ -6036,6 +6036,14 @@ fn s_memwide(p: &mut Pipe, _an: &mut Analysis) -> usize {
     k
 }
 
+fn s_storemerge(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    let k = storemerge::run(&mut p.clctx.func, p.target);
+    if k > 0 && p.dump {
+        p.dump("storemerge");
+    }
+    k
+}
+
 fn s_vstpair(p: &mut Pipe, _an: &mut Analysis) -> usize {
     // aarch64-only for now: the transform is motivated by `stp`'s scaled
     // immediate missing 4-mod-8 element starts there, and `stur q` is the
@@ -8153,6 +8161,11 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // `PLIRON_MEMWIDE=1`.
         step("memwide", "memwide", Gate::OptIn("PLIRON_MEMWIDE"), s_memwide)
             .needs(shape::LOAD | shape::STORE),
+        // Coalesce adjacent constant narrow integer stores into wider
+        // little-endian stores (`2x i8 -> i16`, `4x i8 -> i32`, `8x i8 ->
+        // i64`) on x86-64. Opt-in: `PLIRON_STOREMERGE=1`.
+        step("storemerge", "storemerge", Gate::OptIn("PLIRON_STOREMERGE"), s_storemerge)
+            .needs(shape::STORE),
         // Repeated invariant adjacent i64 store pairs (the unrolled
         // 20-byte ZopfliNode fill) -> one vector load feeding `store.i64x2`s.
         // Runs after memrebase so the final loop addressing has settled;

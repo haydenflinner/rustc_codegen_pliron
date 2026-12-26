@@ -2861,6 +2861,11 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         self.value_ir_uses[val] == ValueUseState::Multiple
     }
 
+    /// PLIRON: the instruction currently being lowered.
+    pub fn cur_inst(&self) -> Option<Inst> {
+        self.cur_inst
+    }
+
     /// PLIRON: the block of the instruction being lowered.
     pub fn cur_inst_block(&self) -> Option<Block> {
         self.cur_inst.and_then(|i| self.f.layout.inst_block(i))

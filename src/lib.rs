@@ -253,12 +253,22 @@ pub(crate) fn build_isa(sess: &Session, tail_calls: bool) -> Arc<dyn TargetIsa> 
     };
     // `-Ztls-model=initial-exec` (bootstrap passes it for rustc itself): no
     // `__tls_get_addr` call per access. `PLIRON_TLS_IE=0` keeps general-dynamic.
+    // `PLIRON_TLS_IE_BIN=1` (opt-in) also enables `elf_ie` for pure
+    // `Executable` crates on x86-64 ELF, matching LLVM's executable TLS
+    // promotion without affecting `rlib`/`dylib`/`cdylib`.
+    let bin_only_ie = env_is("PLIRON_TLS_IE_BIN", "1")
+        && !sess.opts.crate_types.is_empty()
+        && sess
+            .opts
+            .crate_types
+            .iter()
+            .all(|ct| *ct == rustc_structures::CrateType::Executable);
     let ie = sess.target.arch == rustc_target::spec::Arch::X86_64
         && sess.target.options.binary_format == rustc_target::spec::BinaryFormat::Elf
-        && matches!(
+        && (matches!(
             sess.tls_model(),
             rustc_target::spec::TlsModel::InitialExec | rustc_target::spec::TlsModel::LocalExec
-        )
+        ) || bin_only_ie)
         && pass_enabled("PLIRON_TLS_IE");
     // Vendored knobs measured on x86-64 (or native x86-64/AArch64) only.
     cranelift_codegen::pliron_set_x64_target(

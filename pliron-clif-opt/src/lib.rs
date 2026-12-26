@@ -109,6 +109,7 @@ pub mod looprot;
 pub mod loopvec;
 pub mod memspec;
 pub mod memwide;
+pub mod storemerge;
 pub mod niche;
 pub mod padslot;
 pub mod panicstub;
