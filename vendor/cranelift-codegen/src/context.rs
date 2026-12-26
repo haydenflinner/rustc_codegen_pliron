@@ -342,11 +342,14 @@ impl Context {
         // PLIRON (`PLIRON_EXITPOST`): after the sinking passes above, which
         // can put a copy of an in-loop value back into an exit block
         // (`amode_split`).
-        if opt_level != OptLevel::None {
+        let burr_blocks = if opt_level != OptLevel::None {
             self.exit_post();
             self.load_interleave();
-        }
-        self.lastuse_schedule();
+            self.burr_schedule()
+        } else {
+            crate::FxHashSet::default()
+        };
+        self.lastuse_schedule(&burr_blocks);
         if opt_level != OptLevel::None {
             self.step_sink();
             self.arg_remat(matches!(
@@ -1521,7 +1524,231 @@ impl Context {
         }
     }
 
-    fn lastuse_schedule(&mut self) {
+    /// PLIRON (`PLIRON_BURR_SCHED=1`, opt-in): O(N) bottom-up register-pressure
+    /// scheduler for call-free blocks whose peak in-block live FP/vector count
+    /// exceeds 24. Cranelift's egraph elaborator walks multi-operand pure DAGs
+    /// in fixed left-to-right DFS order, which can emit an entire message
+    /// schedule (e.g. SHA-512's 64 `sha512su0`/`sha512su1` ops) up front before
+    /// any round consumer runs, creating 40+ live 128-bit registers and dozens
+    /// of spills and `mov.16b` copies. Reverse topological LIFO scheduling
+    /// (pushing deeper-height predecessors first so shallow/leaf operands pop
+    /// first) interleaves producers right before their consumers while keeping
+    /// all pinned/side-effecting instructions in exact original order. Only
+    /// commits when peak live vector pressure strictly decreases.
+    fn burr_schedule(&mut self) -> crate::FxHashSet<crate::ir::Block> {
+        use crate::inst_predicates::is_pure_for_egraph;
+        use crate::ir::{Inst, Opcode, Value};
+        use crate::{FxHashMap, FxHashSet};
+        use alloc::vec;
+        use alloc::vec::Vec;
+
+        let mut scheduled_blocks = FxHashSet::default();
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("PLIRON_BURR_SCHED").as_deref() == Ok("1")) {
+            return scheduled_blocks;
+        }
+
+        // Collect values used outside their defining block (so live-pressure
+        // accounting treats escaping defs as live through block exit).
+        let mut outside_used: FxHashSet<Value> = FxHashSet::default();
+        for b in self.func.layout.blocks() {
+            for inst in self.func.layout.block_insts(b) {
+                for v in self.func.dfg.inst_values(inst) {
+                    let v = self.func.dfg.resolve_aliases(v);
+                    if let crate::ir::ValueDef::Result(di, _) = self.func.dfg.value_def(v)
+                        && self.func.layout.inst_block(di) != Some(b)
+                    {
+                        outside_used.insert(v);
+                    }
+                }
+            }
+        }
+
+        let is_vec_or_fp = |ty: crate::ir::Type| ty.is_vector() || ty.is_float();
+
+        let blocks: Vec<_> = self.func.layout.blocks().collect();
+        for block in blocks {
+            let insts: Vec<Inst> = self.func.layout.block_insts(block).collect();
+            let n = insts.len();
+            if n < 48 {
+                continue;
+            }
+            if insts
+                .iter()
+                .any(|&i| self.func.dfg.insts[i].opcode().is_call())
+            {
+                continue;
+            }
+
+            let mut def_of: FxHashMap<Value, usize> = FxHashMap::default();
+            let mut is_vdef = vec![false; n];
+            let mut escapes = vec![false; n];
+            for (k, &inst) in insts.iter().enumerate() {
+                for &r in self.func.dfg.inst_results(inst) {
+                    def_of.insert(r, k);
+                    if is_vec_or_fp(self.func.dfg.value_type(r)) {
+                        // Exclude zero-cost vector-to-vector bitcasts from
+                        // live register pressure counts.
+                        let is_noop_bc = matches!(
+                            self.func.dfg.insts[inst],
+                            crate::ir::InstructionData::LoadNoOffset {
+                                opcode: Opcode::Bitcast,
+                                arg,
+                                ..
+                            } if is_vec_or_fp(self.func.dfg.value_type(arg))
+                        );
+                        if !is_noop_bc {
+                            is_vdef[k] = true;
+                        }
+                    }
+                    if outside_used.contains(&r) {
+                        escapes[k] = true;
+                    }
+                }
+            }
+
+            // Compute peak live FP/vector count for any permutation `ord` of `0..n`.
+            let peak_vec = |ord: &[usize]| -> usize {
+                let mut inv = vec![0usize; n];
+                for (p, &k) in ord.iter().enumerate() {
+                    inv[k] = p;
+                }
+                let mut last_use = vec![0usize; n];
+                for k in 0..n {
+                    last_use[k] = if escapes[k] { n } else { inv[k] };
+                }
+                for (p, &k) in ord.iter().enumerate() {
+                    for v in self.func.dfg.inst_values(insts[k]) {
+                        let v = self.func.dfg.resolve_aliases(v);
+                        if let Some(&d) = def_of.get(&v)
+                            && p > last_use[d]
+                        {
+                            last_use[d] = p;
+                        }
+                    }
+                }
+                let mut kills = vec![0usize; n + 1];
+                for k in 0..n {
+                    if is_vdef[k] {
+                        kills[last_use[k]] += 1;
+                    }
+                }
+                let mut cur = 0usize;
+                let mut peak = 0usize;
+                for (p, &k) in ord.iter().enumerate() {
+                    if is_vdef[k] {
+                        cur += 1;
+                        if cur > peak {
+                            peak = cur;
+                        }
+                    }
+                    cur = cur.saturating_sub(kills[p]);
+                }
+                peak
+            };
+
+            let orig_ord: Vec<usize> = (0..n).collect();
+            let old_peak = peak_vec(&orig_ord);
+            if old_peak < 24 {
+                continue;
+            }
+
+            // Build in-block dependency DAG: data edges + pinned-order chain.
+            // `preds[v]` lists producers of `v`; `unsched_succs[u]` counts
+            // unscheduled consumers of `u`.
+            let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+            let mut unsched_succs = vec![0u32; n];
+            let mut height = vec![0u32; n];
+            let mut prev_pinned: Option<usize> = None;
+
+            for k in 0..n {
+                let inst = insts[k];
+                let pinned = k + 1 == n || !is_pure_for_egraph(&self.func, inst);
+                let mut h = 0u32;
+                for v in self.func.dfg.inst_values(inst) {
+                    let v = self.func.dfg.resolve_aliases(v);
+                    if let Some(&u) = def_of.get(&v)
+                        && u < k
+                        && !preds[k].contains(&u)
+                    {
+                        preds[k].push(u);
+                        unsched_succs[u] += 1;
+                        h = h.max(height[u] + 1);
+                    }
+                }
+                if pinned {
+                    if let Some(pp) = prev_pinned
+                        && !preds[k].contains(&pp)
+                    {
+                        preds[k].push(pp);
+                        unsched_succs[pp] += 1;
+                        h = h.max(height[pp] + 1);
+                    }
+                    prev_pinned = Some(k);
+                }
+                height[k] = h;
+            }
+
+            // Anchor every sink `k < n - 1` (escaping or dead pure defs) to
+            // the block terminator `n - 1` so the terminator is always the
+            // unique bottom root and stays last in `new_order`.
+            let term = n - 1;
+            for k in 0..term {
+                if unsched_succs[k] == 0 {
+                    preds[term].push(k);
+                    unsched_succs[k] = 1;
+                    height[term] = height[term].max(height[k] + 1);
+                }
+            }
+
+            // Bottom-up LIFO schedule starting from the unique terminator root.
+            // When `u` is scheduled, push newly-ready predecessors sorted by
+            // DESCENDING height (so shallow/leaf operands pop FIRST and stay
+            // adjacent to `u`, while deep spine chains pop LAST).
+            let mut ready: Vec<usize> = Vec::with_capacity(n);
+            ready.push(term);
+
+            let mut rev_ord: Vec<usize> = Vec::with_capacity(n);
+            let mut newly: Vec<usize> = Vec::new();
+            while let Some(u) = ready.pop() {
+                rev_ord.push(u);
+                newly.clear();
+                for &p in &preds[u] {
+                    unsched_succs[p] -= 1;
+                    if unsched_succs[p] == 0 {
+                        newly.push(p);
+                    }
+                }
+                if newly.len() > 1 {
+                    newly.sort_unstable_by(|&a, &b| height[b].cmp(&height[a]).then(a.cmp(&b)));
+                }
+                ready.extend_from_slice(&newly);
+            }
+            if rev_ord.len() != n {
+                continue;
+            }
+            rev_ord.reverse();
+            let new_peak = peak_vec(&rev_ord);
+            if new_peak >= old_peak {
+                continue;
+            }
+
+            let new_order: Vec<Inst> = rev_ord.into_iter().map(|k| insts[k]).collect();
+            if new_order == insts {
+                continue;
+            }
+            for &inst in &insts {
+                self.func.layout.remove_inst(inst);
+            }
+            for &inst in &new_order {
+                self.func.layout.append_inst(inst, block);
+            }
+            scheduled_blocks.insert(block);
+        }
+        scheduled_blocks
+    }
+
+    fn lastuse_schedule(&mut self, skip_blocks: &crate::FxHashSet<crate::ir::Block>) {
         use crate::inst_predicates::is_pure_for_egraph;
         use crate::ir::{Inst, Opcode, Value};
         use crate::{FxHashMap, FxHashSet};
@@ -1565,6 +1792,27 @@ impl Context {
         fn commutative(op: Opcode) -> bool {
             use Opcode::*;
             matches!(op, Iadd | Imul | Band | Bor | Bxor | Fadd | Fmul)
+        }
+
+        // PLIRON (`PLIRON_BURR_SCHED`): AArch64 SHA crypto instructions are
+        // genuinely destructive on `arg0`; never relocate one ahead of another
+        // reader of its `arg0` on behalf of a three-address `Iadd`/`Bxor`.
+        static PROTECT_CRYPTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let protect_crypto = *PROTECT_CRYPTO
+            .get_or_init(|| std::env::var("PLIRON_BURR_SCHED").as_deref() == Ok("1"));
+        fn is_tied_crypto(op: Opcode) -> bool {
+            use Opcode::*;
+            matches!(
+                op,
+                A64Sha256h
+                    | A64Sha256h2
+                    | A64Sha256su0
+                    | A64Sha256su1
+                    | A64Sha512h
+                    | A64Sha512h2
+                    | A64Sha512su0
+                    | A64Sha512su1
+            )
         }
 
         // Bound on insts relocated for a single operand; keeps the pass
@@ -1632,6 +1880,9 @@ impl Context {
         let mut frozen: FxHashSet<Inst> = FxHashSet::default();
         let blocks: Vec<_> = self.func.layout.blocks().collect();
         for block in blocks {
+            if skip_blocks.contains(&block) {
+                continue;
+            }
             let mut order: Vec<Inst> = self.func.layout.block_insts(block).collect();
             // Bound the work on pathological blocks: at most this many
             // accepted moves per block.
@@ -1698,7 +1949,11 @@ impl Context {
                     seen.clear();
                     let mut ok = budget > 0 && !frozen.contains(&r);
                     while ok && let Some(u) = stack.pop() {
-                        if u == r || frozen.contains(&u) || !is_pure_for_egraph(&self.func, u) {
+                        if u == r
+                            || frozen.contains(&u)
+                            || !is_pure_for_egraph(&self.func, u)
+                            || (protect_crypto && is_tied_crypto(self.func.dfg.insts[u].opcode()))
+                        {
                             ok = false;
                             break;
                         }

@@ -6257,3 +6257,22 @@ reused message words are left untouched so `ldp` pairing is preserved). Test
 `1.0528x -> 0.9951x` (`-12.54M` insns; `sha512::soft::unroll::compress`
 `-3.44M` below LLVM), 8/8 popular crates flat or better, checksums equal,
 smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`.
+
+### `PLIRON_BURR_SCHED`: bottom-up register-pressure scheduler for high-vector-pressure blocks
+
+`context.rs` (`Context::burr_schedule`, called right after `load_interleave` and
+ahead of `lastuse_schedule`). Cranelift's egraph elaborator emits multi-operand
+pure DAGs in fixed left-to-right DFS order, which can emit an entire message
+schedule (e.g. SHA-512 hardware crypto's 64 `sha512su0`/`sha512su1` ops) up
+front before any `sha512h`/`sha512h2` round runs, leaving 40+ 128-bit vectors
+live simultaneously and forcing dozens of stack spills and `mov.16b` copies.
+Under `PLIRON_BURR_SCHED` (opt-in `=1`; keyed in `stepcache.rs::VENDOR_KNOBS`),
+call-free blocks whose peak in-block live FP/vector count reaches `>= 24` are
+rescheduled in strictly linear `O(N)` bottom-up LIFO order (pushing deeper-
+height predecessors first so shallow/leaf operands stay adjacent to their
+consumers, keeping all pinned/side-effecting ops in exact original order, and
+committing only when peak live vector pressure strictly drops). `lastuse_schedule`
+skips blocks rescheduled by `burr_schedule` and refuses to relocate genuinely
+destructive AArch64 `A64Sha256*`/`A64Sha512*` ops ahead of another reader of
+their tied `arg0` on behalf of three-address `Iadd`/`Bxor`. Test
+`pliron-clif-opt/tests/burr_sched.rs`.
