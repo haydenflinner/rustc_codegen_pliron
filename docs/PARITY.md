@@ -131,29 +131,24 @@ rebuilt in the same harness for the comparison:
   `rust-html-rewriter` `+5.38M` is dominated by `TWOPASS` inlining
   (`to_ascii_lowercase` `from_iter`, `token_produced` / `into_bytes`
   devirtualization, `Drain`) plus `foldhash` `u128` sponge and `encoding_rs`.
-- **x86-64 `bench/heldout` 8/8 exact-callgrind post-campaign verification
-  (2026-12-26, `big-vps`, baseline `c3a1b5f6` -> Wave 1 `60ccf00a` -> Wave 2
-  `24e17753` -> Wave 3; [`history/2026-12-26-heldout-x64.md`](history/2026-12-26-heldout-x64.md))**:
-  **8/8 checksums equal**. On `c3a1b5f6`, x86-64 heldout-8 measured **`1.0320x`**
-  (`exe` `1.0517x`, unweighted sum `1.0334x`, `+11.93M`), trailing aarch64
-  (`0.9920x`) by `+4.0%`. Wave 1 (`PLIRON_X64_ALU_ZF_FLAGS` +
-  `arg_is_lea_base`-refined `PLIRON_X64_SUAMODE_LEA`, `-7.38M`, `1.0113x`),
-  Wave 2 (`PLIRON_SROA_CALLREAD` + `PLIRON_SLOTPROM_CALLREAD`: `pulldown-cmark`
-  `-1.035M` with `FirstPass::parse_line` now matching LLVM at 6 insns/byte and
-  0 spills, `zstd -2.27M`, `1.0088x`), and Wave 3 (`PLIRON_LOADPRE_DEPTH` +
-  `PLIRON_LOADPRE_X64_NORMW`, resolving the `LOADFWD3` x86-64 split: heldout
-  `regex -992k` to `0.9124x`, `pulldown-cmark -194k` to `1.0839x`, plus
-  popular-8 **`-14.59M` net**: `zstd -8.72M`, `ripgrep -5.48M`, `csv -276k`,
-  `tokio -195k`, `blake3`/`sha2`/`httparse` flat, `image +0.02%`) cut
-  **`-9.51M` instructions (79.8% of the x86-64 heldout deficit)** to geomean
-  **`1.0060x`** (`exe` `1.0224x`, unweighted sum `1.0068x`, `+2.41M`), with 4/8
-  programs strictly below LLVM (`regex 0.9124x`, `rust-json 0.9702x`,
-  `rust-compression 0.9756x`, `rust-protobuf 0.9887x`), `blake3-scalar 1.0061x`,
-  `blind-sig 1.0338x`, `pulldown-cmark 1.0839x`, `rust-html-rewriter 1.0898x`.
-  Remaining x86-64 heldout deficit is inliner economics (`pulldown-cmark`
-  `+4.13M` with exact `PLIRON_REMARKS` refusal inventory documented in
-  `2026-12-26-heldout-x64.md`, `rust-html-rewriter` `+4.89M`) and one regalloc
-  copy in `blind-sig` (`+1.05M`).
+- **x86-64 `bench/heldout` 8/8 exact-callgrind board
+  (2026-12-26, `big-vps`, `c3a1b5f6` -> Waves 1–3 -> unified `5bd030fb`;
+  [`history/2026-12-26-heldout-x64.md`](history/2026-12-26-heldout-x64.md),
+  [`history/2026-12-26-x64-board-refresh.md`](history/2026-12-26-x64-board-refresh.md))**:
+  **8/8 expected outputs & LLVM stdout equal**. On `c3a1b5f6`, x86-64 heldout-8
+  measured **`1.0320x`** (`exe` `1.0517x`, unweighted sum `1.0334x`, `+11.93M`),
+  trailing aarch64 (`0.9920x`) by `+4.0%`. Wave 1 (`PLIRON_X64_ALU_ZF_FLAGS` +
+  `arg_is_lea_base`-refined `PLIRON_X64_SUAMODE_LEA`, `1.0113x`), Wave 2
+  (`PLIRON_SROA_CALLREAD` + `PLIRON_SLOTPROM_CALLREAD`, `1.0088x`), Wave 3
+  (`PLIRON_LOADPRE_DEPTH` + `PLIRON_LOADPRE_X64_NORMW`), and the merged
+  `rayon`/`csv`/`sha2` passes together closed **`-10.55M` (88.5% of the x86-64
+  heldout deficit)** to unified `5bd030fb` geomean **`1.0035x`** (`exe`
+  **`1.0191x`**, unweighted sum **`1.0039x`**, `+1.38M`): 4/8 programs strictly
+  below LLVM (`regex 0.9106x`, `rust-json 0.9584x`, `rust-compression 0.9706x`,
+  `rust-protobuf 0.9861x`), `blake3-scalar 1.0060x`, `blind-sig 1.0356x`,
+  `pulldown-cmark 1.0842x` (`+4.15M`), `rust-html-rewriter 1.0897x` (`+4.89M`;
+  inliner-knob sweep documented negative in
+  [`history/2026-12-26-html-rewriter-x64-inliner.md`](history/2026-12-26-html-rewriter-x64-inliner.md)).
 - **wasm kernels (`70e9a5f1`+`b475b154`)**: 16-kernel geomean **`0.914x`** single-layout
   (`0.937x` `--perturb=4`) — `contains_rng` closed `+13.7% -> +0.6%`
   (`PLIRON_PUNROLL_BASEINV`), `strwork` improved to `+6.5%` (`PLIRON_INLINE_WASM_LEAF`;
@@ -859,16 +854,18 @@ column; instructions take the minimum over rounds.
 
 | crate | instr | cycles | exact (callgrind) |
 |---|---:|---:|---:|
-| ripgrep | 1.032x (**0.963x**††) | 0.991x (**0.985x**††) | 1.093x (**0.993x**††, **-3.05M**‡‡; x86-64: 1.0415x → **1.0385x**◈◈◈◈) |
-| rayon (1 worker) | 1.102x (1.071x☆, **0.981x**★☆) | 1.043x (**1.009x**★☆) | 1.103x (1.102x‡‡, 1.0705x☆, **0.9811x**★☆) |
-| blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
-| ruzstd (zstd slot) | 1.127x (**0.965x**☆) | 1.076x (**0.960x**☆) | 1.137x (1.130x at `e3c71e43`, 1.125x♭, 1.121x♭, 1.123x♭, 1.123x‡‡, **0.9774x**☆) |
-| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶, **0.920x**☆) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, 0.976x‡, **0.943x**☆, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶, 0.963x‖, 0.950x‡‡, **0.9171x**☆) |
-| arrow (polars slot) | 1.355x (1.132x⋄, **1.058x**❖) | 1.010x (0.942x⋄, **0.905x**❖) | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, 1.267x‖, 1.175x⋄, 1.095x⋄, 1.091x‡‡, **1.0325x**❖) |
-| csv | 1.093x | 0.984x | 1.097x (**1.036x**‡‡; x86-64: 1.0482x → **1.0357x**◈◈◈◈) |
-| sha2 | 1.511x (**1.013x**★) | 1.016x (1.021x★, wall **0.970x**★) | 1.250x (**0.9849x**★) |
-| httparse | 1.173x (**1.016x**✦) | 0.943x (**0.768x**✦) | 1.187x (**1.028x**✦; x86-64: 1.364x → 1.018x◈ → **1.015x**◈◈◈) |
-| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, 1.0809x♭, 1.077x‡‡, 1.033x§§, **1.029x**¶¶; x86-64: 1.1834x → 1.1485x◈◈ → **1.1445x**◈◈◈) |
+| ripgrep | 1.032x (**0.963x**††) | 0.991x (**0.985x**††) | 1.093x (**0.993x**††, **-3.05M**‡‡; x86-64: **1.0294x**⊞) |
+| rayon (1 worker) | 1.102x (1.071x☆, **0.981x**★☆) | 1.043x (**1.009x**★☆) | 1.103x (1.102x‡‡, 1.0705x☆, **0.9811x**★☆; x86-64: **0.9835x**⊞) |
+| blake3 (`pure`) | 1.009x | 1.041x | 1.011x (x86-64: **1.0355x**⊞) |
+| ruzstd (zstd slot) | 1.127x (**0.965x**☆) | 1.076x (**0.960x**☆) | 1.137x (1.130x at `e3c71e43`, 1.125x♭, 1.121x♭, 1.123x♭, 1.123x‡‡, **0.9774x**☆; x86-64: **1.0277x**⊞) |
+| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶, **0.920x**☆) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, 0.976x‡, **0.943x**☆, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶, 0.963x‖, 0.950x‡‡, **0.9171x**☆; x86-64: **1.1771x**⊞) |
+| arrow (polars slot) | 1.355x (1.132x⋄, **1.058x**❖) | 1.010x (0.942x⋄, **0.905x**❖) | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, 1.267x‖, 1.175x⋄, 1.095x⋄, 1.091x‡‡, **1.0325x**❖; x86-64: **1.0953x**⊞) |
+| csv | 1.093x | 0.984x | 1.097x (**1.036x**‡‡; x86-64: **1.0305x**⊞) |
+| sha2 | 1.511x (**1.013x**★) | 1.016x (1.021x★, wall **0.970x**★) | 1.250x (**0.9849x**★; x86-64: **0.9955x**⊞) |
+| httparse | 1.173x (**1.016x**✦) | 0.943x (**0.768x**✦) | 1.187x (**1.028x**✦; x86-64: **1.0114x**⊞) |
+| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, 1.0809x♭, 1.077x‡‡, 1.033x§§, **1.029x**¶¶; x86-64: **1.1436x**⊞) |
+
+⊞ **Unified x86-64 Popular-10 board (`5bd030fb`, 2026-12-26, `big-vps`, exact callgrind `2x - 1x`, 10/10 checksums exact; [`history/2026-12-26-x64-board-refresh.md`](history/2026-12-26-x64-board-refresh.md))**: geomean **`1.0512x`** (unweighted sum `2,683.40M / 2,524.66M` = `1.0629x`, `+158.75M`; combined 18-workload x86-64 geomean with Heldout-8 `1.0035x` is **`1.0297x`**). Sub-parity: `rayon 0.9835x` (`-1.10M`), `sha2 0.9955x` (`-0.41M`); near-parity (`<1.04x`): `httparse 1.0114x`, `zstd 1.0277x` (`-37.15M` collateral since `tokio-wave2`), `ripgrep 1.0294x` (`-5.48M` from `LOADPRE`), `csv 1.0305x`, `blake3 1.0355x`; remaining `>1.05x` gaps ranked by excess Ir: `image` (`+61.45M`, `1.1771x`), `tokio` (`+36.01M`, `1.1436x`), `arrow` (`+18.64M`, `1.0953x`, unattributed on x86-64).
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
 (1.082x), exact **1.142x** (1.177x). Only image's code moved (exact
