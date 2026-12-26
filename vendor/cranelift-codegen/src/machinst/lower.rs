@@ -2885,7 +2885,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
     /// materialized `base + (i << k)`.
     pub fn amode_share_ishl_ok(&self, val: Value, access_bytes: u32) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_AMODESHARE_ISHL").as_deref() == Ok("1")) {
+        if !*ON.get_or_init(|| std::env::var("PLIRON_AMODESHARE_ISHL").as_deref() != Ok("0")) {
             return false;
         }
         if self.value_ir_uses[val] != ValueUseState::Multiple || self.value_direct_uses[val] <= 1 {

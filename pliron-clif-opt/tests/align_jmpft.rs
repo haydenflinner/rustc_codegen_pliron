@@ -95,6 +95,7 @@ fn child(mode: &str) -> Option<(usize, usize)> {
     let out = std::process::Command::new(&exe)
         .args(["--exact", "align_jmpft_child", "--ignored", "--nocapture", "--test-threads=1"])
         .env("PLIRON_ALIGN_JMPFT", mode)
+        .env("PLIRON_ALIGNFT", "2")
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();

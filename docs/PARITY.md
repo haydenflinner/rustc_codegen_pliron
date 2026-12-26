@@ -807,7 +807,7 @@ column; instructions take the minimum over rounds.
 
 | crate | instr | cycles | exact (callgrind) |
 |---|---:|---:|---:|
-| ripgrep | 1.032x | 0.991x | 1.093x |
+| ripgrep | 1.032x (**0.963x**††) | 0.991x (**0.985x**††) | 1.093x (**0.993x**††) |
 | rayon (1 worker) | 1.102x | 1.043x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
 | ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x (1.130x at `e3c71e43`, 1.125x♭, 1.121x♭, **1.123x**♭) |
@@ -827,6 +827,15 @@ landed after that table. image's cycles stay above its instruction ratio:
 (`harness/prof.py`), LLVM's tap loop being 8 wide over the weights with
 `ld4`. That loop, fdeflate's `write_bits` inlining (the caller's growth
 budget) and png's `chunks_exact` iteration are what is left in image.
+
+†† 2026-12-26 (`docs/history/2026-12-26-ripgrep-sub-1x.md`): `ripgrep`
+exact callgrind `1.0586x -> 0.9931x` (`594.16M -> 557.40M`, `-36.76M`),
+macOS `run.py` instr `1.0244x -> 0.9625x`, cycles `1.0492x -> 0.9851x`,
+with `PLIRON_VRP_ULE`, `PLIRON_AMODESHARE_ISHL`, `PLIRON_A64_POPCNT_VEC`,
+`PLIRON_COLDSTORE_EARLY`, and `PLIRON_ALIGNFT=1` (all default on;
+`image` `0.9504x -> 0.9454x`, `httparse` `1.1914x -> 1.1781x`, `tokio`
+`1.0767x -> 1.0747x`, `appbench-ext` 5/5 lower insns and cycles
+`1.036x -> 1.028x`).
 
 \* 2026-12-25 (`docs/history/2026-12-25-image-nfold.md`): that tap loop
 never runs 8 wide on this workload; ours was not counted (the

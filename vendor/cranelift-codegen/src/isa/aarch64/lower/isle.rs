@@ -2478,7 +2478,7 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
     /// of bouncing `mov x, v.d[0]; and; fmov d, x; cnt; addv; umov`.
     fn pliron_a64_popcnt_vec(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_A64_POPCNT_VEC").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_POPCNT_VEC").as_deref() != Ok("0"))
     }
 
     /// PLIRON: if `k` is a single byte repeated across all 8 lanes, return

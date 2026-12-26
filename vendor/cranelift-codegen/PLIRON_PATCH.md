@@ -5992,9 +5992,7 @@ target; x86-64 not measured).
 match the access width (e.g. a 16-byte struct element accessed at offsets 0, 4,
 and 8), decomposing the offset-0 access emits a standalone `lsl` even though
 the other accesses already materialized `base + (i << k)`. Test
-`pliron-clif-opt/tests/aarch64_amodeshare_ishl.rs`. On `ripgrep` exact
-callgrind: `594.16M -> 584.94M` (`-9.22M`, `1.0586x -> 1.0422x`). Opt-in
-(`PLIRON_AMODESHARE_ISHL=1`).
+`pliron-clif-opt/tests/aarch64_amodeshare_ishl.rs`. On `ripgrep` exact callgrind: `594.16M -> 584.94M` (`-9.22M`, `1.0586x -> 1.0422x`). Default on since 2026-12-26 (`PLIRON_AMODESHARE_ISHL=0` off).
 
 ## `PLIRON_A64_POPCNT_VEC`: keep `popcnt.i64` of vector lane-0 extract in NEON (2026-12-26)
 
@@ -6005,5 +6003,5 @@ repeating byte, including the `vshrn_n_u16(..., 4)` movemask form used by
 `memchr`) inside NEON (`and v.8b; cnt; addv; umov`) instead of bouncing
 `mov x, v.d[0]; and; fmov d, x; cnt; addv; umov`. Test
 `pliron-clif-opt/tests/aarch64_popcnt_vec.rs`. On `ripgrep` exact callgrind:
-`grep_searcher::lines::count` `9.95M -> 9.29M` (`-0.66M`). Opt-in
-(`PLIRON_A64_POPCNT_VEC=1`).
+`grep_searcher::lines::count` `9.95M -> 9.29M` (`-0.66M`). Default on since
+2026-12-26 (`PLIRON_A64_POPCNT_VEC=0` off).

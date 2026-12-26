@@ -7331,7 +7331,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // Sink stores to local `explicit_slot`s into their cold single-pred
         // panic block before `slotmerge` merges disjoint panic slots
         // (`PLIRON_COLDSTORE_EARLY=1`, opt-in).
-        step("coldstore0", "coldstore", Gate::OptIn("PLIRON_COLDSTORE_EARLY"), s_coldstore)
+        step("coldstore0", "coldstore", Gate::Env("PLIRON_COLDSTORE_EARLY"), s_coldstore)
             .needs(shape::SLOT | shape::STORE | shape::CONDBR),
         cstep("slotmerge", "", Gate::Env("PLIRON_SLOTMERGE"), s_slotmerge).needs(shape::SLOT),
         step("memcall", "memcall", Gate::Env("PLIRON_MEMCALL"), s_memcall).needs(shape::CALL),

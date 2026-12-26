@@ -2743,15 +2743,17 @@ impl<I: VCodeInst> VCode<I> {
             *ALIGN.get_or_init(|| std::env::var("PLIRON_ALIGN").map_or(true, |v| v != "0"));
         // PLIRON (`PLIRON_ALIGNFT`): `=1` drops the raised alignment for a
         // head whose fallthrough entry is hot; `=2` keeps it and covers
-        // the pad with a jump to the head. Default 2 since 2026-11-26;
-        // `=0` disables. Read ahead of the loop scan: the span table below
-        // is built when either mechanism is on.
+        // the pad with a jump to the head. Default 1 since 2026-12-26
+        // (`docs/history/2026-12-26-ripgrep-sub-1x.md`: ripgrep -7.69M,
+        // httparse -1.34M, image -0.96M, appbench-ext 5/5 lower insns and
+        // cycles 1.052x -> 1.028x); `=0` disables. Read ahead of the loop
+        // scan: the span table below is built when either mechanism is on.
         static ALIGNFT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         let alignft = *ALIGNFT.get_or_init(|| {
             std::env::var("PLIRON_ALIGNFT")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(2)
+                .unwrap_or(1)
         });
         let mut loop_head = vec![false; self.num_blocks()];
         // Emission position of each loop head's last back-edge source.
