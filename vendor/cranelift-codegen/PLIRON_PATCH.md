@@ -6406,3 +6406,16 @@ Test `pliron-clif-opt/tests/a64_preidx.rs`.
   as `PLIRON_X64_TLS_FS`; `=0` disables. Guarded against `ElfGd` so
   general-dynamic TLS never double-adds `%fs:`. Test
   `pliron-clif-opt/tests/x64_tokio_wave2.rs`.
+
+### `PLIRON_A64_TST_SHIFT`: fold `is_nonzero` on shifted `band` into `tst x, #(k << s)`
+
+`isa/aarch64/inst.isle` (`is_nonzero` rules 12–15, 23–30),
+`isa/aarch64/lower/isle.rs` (`pliron_bit_tst_shift_imm`,
+`pliron_bit_tst_direct_imm`; opt-in `=1`, keyed in
+`stepcache.rs::VENDOR_KNOBS`). Folds `is_nonzero` on `band(ushr(x, s), k)` and
+`band(ireduce(ushr(x, s)), k)` directly into `tst x, #((k & band_mask) << (s & (wide_bits - 1)))`
+when the shifted mask fits AArch64 `ImmLogic`, and gates on
+`value_single_direct_use` rather than transitive `ValueUseState::Multiple` so
+single-use `band` conditions feeding multi-use `select` chains
+(`acc = select(cond, acc + v, acc)`) still fuse into `tst` and drop dead
+`lsr`/`and` instructions. Test `pliron-clif-opt/tests/a64_tst_shift.rs`.

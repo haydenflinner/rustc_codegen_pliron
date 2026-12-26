@@ -2496,6 +2496,66 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         ImmLogic::maybe_from_u64(mask, wide)
     }
 
+    /// PLIRON (`PLIRON_A64_TST_SHIFT=1`, opt-in): `tst x, #(k << s)` for
+    /// `is_nonzero (band (ushr x, s), k)` and `is_nonzero (band (ireduce (ushr x, s)), k)`,
+    /// checking direct single-use so multi-use `select` chains still fuse.
+    fn pliron_bit_tst_shift_imm(
+        &mut self,
+        val: Value,
+        band_ty: Type,
+        wide_ty: Type,
+        k: u64,
+        s: u64,
+    ) -> Option<ImmLogic> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_A64_TST_SHIFT").as_deref() == Ok("1")) {
+            return None;
+        }
+        if !self.lower_ctx.value_single_direct_use(val) {
+            return None;
+        }
+        if !band_ty.is_int() || !wide_ty.is_int() {
+            return None;
+        }
+        let bbits = band_ty.bits();
+        let wbits = wide_ty.bits();
+        if bbits == 0 || bbits > wbits || wbits > 64 {
+            return None;
+        }
+        let bmask = if bbits == 64 { u64::MAX } else { (1u64 << bbits) - 1 };
+        let wmask = if wbits == 64 { u64::MAX } else { (1u64 << wbits) - 1 };
+        let sh = (s as u32) & (wbits - 1);
+        let shifted = ((k & bmask) << sh) & wmask;
+        if shifted == 0 {
+            return None;
+        }
+        let imm_ty = if wbits <= 32 { I32 } else { I64 };
+        ImmLogic::maybe_from_u64(shifted, imm_ty)
+    }
+
+    /// PLIRON (`PLIRON_A64_TST_SHIFT=1`, opt-in): direct-use `tst x, #k` for
+    /// `is_nonzero (band x, k)` when `value_has_multiple_uses` was only set
+    /// transitively via a multi-use `select` consumer.
+    fn pliron_bit_tst_direct_imm(&mut self, val: Value, ty: Type, k: u64) -> Option<ImmLogic> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_A64_TST_SHIFT").as_deref() == Ok("1")) {
+            return None;
+        }
+        if !self.lower_ctx.value_single_direct_use(val) {
+            return None;
+        }
+        let bits = ty.bits();
+        if bits == 0 || bits > 64 {
+            return None;
+        }
+        let mask = if bits == 64 { k } else { k & ((1u64 << bits) - 1) };
+        if mask == 0 {
+            return None;
+        }
+        let wide = if bits <= 32 { I32 } else { I64 };
+        ImmLogic::maybe_from_u64(mask, wide)
+    }
+
     /// PLIRON (`PLIRON_CARRYCMP=1`, opt-in): the carry-check idiom
     /// `icmp ult (a+b), a` (and the `uge`/`ugt`/`ule` mirrors) is the
     /// carry-out of `a+b` — return the `Cond` that reads it off the `cmn`

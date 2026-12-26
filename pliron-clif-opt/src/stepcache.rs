@@ -2112,6 +2112,7 @@ pub fn lookup(p: &mut Pipe, s: &Step, an: &mut Analysis) -> Option<usize> {
 /// checks the list against the vendored sources.
 pub const VENDOR_KNOBS: &[&str] = &[
     "PLIRON_A64_DIV_NONZERO",
+    "PLIRON_A64_TST_SHIFT",
     "PLIRON_ADD_REASSOC_DOM",
     "PLIRON_AFFINE_SELECT",
     "PLIRON_AMODESPLIT",

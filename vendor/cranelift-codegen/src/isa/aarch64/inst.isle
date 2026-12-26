@@ -5961,6 +5961,54 @@
   (if-let mi (pliron_bit_tst_imm $I64 k))
   (CondResult.Cond (tst_imm $I64 x mi) (Cond.Ne)))
 
+;; PLIRON (`PLIRON_A64_TST_SHIFT=1`, opt-in): fold `is_nonzero` on
+;; `band(ushr(x, s), k)` and `band(ireduce(ushr(x, s)), k)` directly into
+;; `tst x, #(k << s)` when the shifted mask fits `ImmLogic`, and check
+;; direct single-use (`value_single_direct_use`) rather than transitive
+;; `ValueUseState::Multiple` so single-use `band` conditions feeding
+;; multi-use `select` chains (`acc = select(cond, acc + v, acc)`) still
+;; fuse into `tst`.
+(decl pure partial pliron_bit_tst_shift_imm (Value Type Type u64 u64) ImmLogic)
+(extern constructor pliron_bit_tst_shift_imm pliron_bit_tst_shift_imm)
+(decl pure partial pliron_bit_tst_direct_imm (Value Type u64) ImmLogic)
+(extern constructor pliron_bit_tst_direct_imm pliron_bit_tst_direct_imm)
+(rule 23 (is_nonzero val @ (band (fits_in_32 ty) (ireduce _ (ushr $I64 x (u64_from_iconst s))) (u64_from_iconst k)))
+  (if-let mi (pliron_bit_tst_shift_imm val ty $I64 k s))
+  (CondResult.Cond (tst_imm $I64 x mi) (Cond.Ne)))
+(rule 24 (is_nonzero val @ (band (fits_in_32 ty) (u64_from_iconst k) (ireduce _ (ushr $I64 x (u64_from_iconst s)))))
+  (if-let mi (pliron_bit_tst_shift_imm val ty $I64 k s))
+  (CondResult.Cond (tst_imm $I64 x mi) (Cond.Ne)))
+(rule 25 (is_nonzero val @ (band (fits_in_32 ty) (ireduce _ (ushr (fits_in_32 wty) x (u64_from_iconst s))) (u64_from_iconst k)))
+  (if-let mi (pliron_bit_tst_shift_imm val ty wty k s))
+  (CondResult.Cond (tst_imm $I32 (lo_reg x) mi) (Cond.Ne)))
+(rule 26 (is_nonzero val @ (band (fits_in_32 ty) (u64_from_iconst k) (ireduce _ (ushr (fits_in_32 wty) x (u64_from_iconst s)))))
+  (if-let mi (pliron_bit_tst_shift_imm val ty wty k s))
+  (CondResult.Cond (tst_imm $I32 (lo_reg x) mi) (Cond.Ne)))
+(rule 27 (is_nonzero val @ (band $I64 (ushr $I64 x (u64_from_iconst s)) (u64_from_iconst k)))
+  (if-let mi (pliron_bit_tst_shift_imm val $I64 $I64 k s))
+  (CondResult.Cond (tst_imm $I64 x mi) (Cond.Ne)))
+(rule 28 (is_nonzero val @ (band $I64 (u64_from_iconst k) (ushr $I64 x (u64_from_iconst s))))
+  (if-let mi (pliron_bit_tst_shift_imm val $I64 $I64 k s))
+  (CondResult.Cond (tst_imm $I64 x mi) (Cond.Ne)))
+(rule 29 (is_nonzero val @ (band (fits_in_32 ty) (ushr ty x (u64_from_iconst s)) (u64_from_iconst k)))
+  (if-let mi (pliron_bit_tst_shift_imm val ty ty k s))
+  (CondResult.Cond (tst_imm $I32 (lo_reg x) mi) (Cond.Ne)))
+(rule 30 (is_nonzero val @ (band (fits_in_32 ty) (u64_from_iconst k) (ushr ty x (u64_from_iconst s))))
+  (if-let mi (pliron_bit_tst_shift_imm val ty ty k s))
+  (CondResult.Cond (tst_imm $I32 (lo_reg x) mi) (Cond.Ne)))
+(rule 12 (is_nonzero val @ (band (fits_in_32 ty) x (u64_from_iconst k)))
+  (if-let mi (pliron_bit_tst_direct_imm val ty k))
+  (CondResult.Cond (tst_imm $I32 (lo_reg x) mi) (Cond.Ne)))
+(rule 13 (is_nonzero val @ (band (fits_in_32 ty) (u64_from_iconst k) x))
+  (if-let mi (pliron_bit_tst_direct_imm val ty k))
+  (CondResult.Cond (tst_imm $I32 (lo_reg x) mi) (Cond.Ne)))
+(rule 14 (is_nonzero val @ (band $I64 x (u64_from_iconst k)))
+  (if-let mi (pliron_bit_tst_direct_imm val $I64 k))
+  (CondResult.Cond (tst_imm $I64 x mi) (Cond.Ne)))
+(rule 15 (is_nonzero val @ (band $I64 (u64_from_iconst k) x))
+  (if-let mi (pliron_bit_tst_direct_imm val $I64 k))
+  (CondResult.Cond (tst_imm $I64 x mi) (Cond.Ne)))
+
 ;; Use of the flags output of `uadd_overflow` can produce a `Cond` and
 ;; give an opportunistic def of the other output.
 (rule 4
