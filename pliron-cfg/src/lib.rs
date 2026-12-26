@@ -167,6 +167,19 @@ pub const DEFAULT_ON: &[&str] = &[
     // fns 0 bad under `PLIRON_VERIFY=full`. Test `bumphoist_add.rs`.
     // Off switch: `PLIRON_BUMPHOIST_ADD=0`.
     "PLIRON_BUMPHOIST_ADD",
+    // 2026-12-26 (`docs/history/2026-12-26-httparse.md`): `MERGETHREAD_BACKEDGE`
+    // extends `mergethread` to partially specialize incoming loop back-edges
+    // (`dt.block_dominates(succ[pick], pred)`) that pass constants deciding
+    // a small storing merge's `brif` (<= 2 back-edges per merge, zero SSA
+    // repair when external uses of merge defs are dominated by the other
+    // successor), leaving non-back-edge exits on the shared merge block and
+    // folding its `brif` to a `jump` when all remaining edges decide the exit.
+    // httparse exact: `parse_headers_iter_uninit` 85.14M -> 80.70M (-4.44M),
+    // total 107.68M -> 103.24M (1.0725x -> 1.0283x, macOS 1.0163x instr /
+    // 0.768x cycles); 10/10 popular crates flat or better, checksums equal,
+    // smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`. Test
+    // `mergethread_backedge.rs`. Off switch: `PLIRON_MERGETHREAD_BACKEDGE=0`.
+    "PLIRON_MERGETHREAD_BACKEDGE",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`
