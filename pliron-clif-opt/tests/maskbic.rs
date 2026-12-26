@@ -107,3 +107,41 @@ block0(v0: i64, v1: i8):
     let mut f2: Function = cranelift_reader::parse_functions(multi_use).unwrap().remove(0);
     assert_eq!(pliron_clif_opt::maskbic::run(&mut f2), 0);
 }
+
+#[test]
+fn same_block_shls_used_in_reverse_band_order_preserve_dominance() {
+    ensure_default_on();
+    // Regression for brotli v7.0.0 (`rust-compression`) ICE:
+    // `v5` (`ishl` #1) precedes `v7` (`ishl` #2) in `block0`, while `band` of
+    // mask #2 precedes `band` of mask #1. `neg1_cache` keyed by `(shl_blk, ty)`
+    // must insert `iconst -1` at the start of `shl_blk` so it dominates both
+    // `ishl`s regardless of `band` discovery order.
+    let src = r#"
+function %rev_order(i64, i64, i8, i8) -> i64 {
+block0(v0: i64, v1: i64, v2: i8, v3: i8):
+    v4 = iconst.i64 1
+    v5 = ishl v4, v2
+    v6 = isub v5, v4
+    v7 = ishl v4, v3
+    v8 = isub v7, v4
+    v9 = band v1, v8
+    v10 = band v0, v6
+    v11 = iadd v9, v10
+    return v11
+}
+"#;
+    let before: Function = cranelift_reader::parse_functions(src).unwrap().remove(0);
+    let mut after = before.clone();
+    let k = pliron_clif_opt::maskbic::run(&mut after);
+    assert_eq!(k, 2, "expected 2 masks rewritten:\n{}", after.display());
+
+    let flags = settings::Flags::new(settings::builder());
+    cranelift_codegen::verifier::verify_function(&after, &flags).unwrap();
+    let cfg = Config {
+        trials: 256,
+        ..Config::default()
+    };
+    if let Err(m) = check(&before, &after, &Facts::default(), &cfg) {
+        panic!("{m}\n{after}");
+    }
+}

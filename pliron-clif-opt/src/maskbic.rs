@@ -153,9 +153,9 @@ pub fn run(func: &mut Function) -> usize {
         return 0;
     }
 
-    // Share one `iconst.<ty> -1` per `(shl_block, ty)` placed right before the
-    // first rewritten `ishl` in that block (guaranteed to dominate every
-    // rewritten `ishl` in that block).
+    // Share one `iconst.<ty> -1` per `(shl_block, ty)` placed at the top of
+    // `shl_block` so it dominates every rewritten `ishl` in that block
+    // regardless of the order in which `band` users were discovered.
     let mut neg1_cache: FxHashMap<(Block, Type), Value> = FxHashMap::default();
     let mut changed = 0usize;
 
@@ -165,7 +165,7 @@ pub fn run(func: &mut Function) -> usize {
         };
         let neg1 = *neg1_cache.entry((shl_blk, ty)).or_insert_with(|| {
             let mut pos = FuncCursor::new(func);
-            pos.goto_inst(shl_inst);
+            pos.goto_first_insertion_point(shl_blk);
             pos.ins().iconst(ty, -1i64)
         });
         // Mutate `ishl(1, n)` -> `ishl(-1, n)` in place.
