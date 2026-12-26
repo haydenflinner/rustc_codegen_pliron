@@ -1,5 +1,5 @@
 //! Hacker's Delight §5-1 (Fig. 5-2) SWAR population-count recognition
-//! (`PLIRON_POPCNT_SWAR=1` enables, opt-in; `=0` disables once default-on).
+//! (default on since 2026-12-26; `PLIRON_POPCNT_SWAR=0` disables).
 //!
 //! Matches the canonical parallel bit-count sequences for `i32` and `i64`:
 //! ```text

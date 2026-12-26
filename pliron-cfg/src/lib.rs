@@ -64,6 +64,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // (-126.7, beats LLVM 143.7), x86-64-v3 89.8 -> 1.0 (-88.8, parity);
     // std corpus 5,427 fns 0 bad. Off switch: `PLIRON_POPCNT_LOOP=0`.
     "PLIRON_POPCNT_LOOP",
+    // 2026-12-26 (HD §5-1 Fig. 5-2): recognize parallel SWAR population count
+    // (32-bit and 64-bit) -> CLIF `popcnt(x)`, gated on `has_fast_popcnt`
+    // (AArch64 NEON, x86-64 with `has_popcnt && has_sse42`). Baseline x86-64
+    // without `+popcnt` is intentionally skipped because Cranelift's software
+    // `popcnt` is 20 insns vs 16 for `PLIRON_X64_CONSTRO` SWAR.
+    // hd_popcnt_swar: aarch64 13 -> 5 (-8, parity), x86-64-v3 16 -> 2 (-14,
+    // parity), x86-64 baseline 16 -> 16 (-4 win preserved); std corpus
+    // 5,427 fns 0 bad; appbench-ext lz4 1.063x, chacha 0.980x flat.
+    // Off switch: `PLIRON_POPCNT_SWAR=0`.
+    "PLIRON_POPCNT_SWAR",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`
