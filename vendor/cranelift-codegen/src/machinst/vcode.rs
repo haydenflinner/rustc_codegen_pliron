@@ -3099,8 +3099,8 @@ impl<I: VCodeInst> VCode<I> {
         let mut vclass: FxHashMap<Reg, u32> = FxHashMap::default();
         let mut next_class = 1u32;
         let mut mcp_dead = 0usize;
-        // PLIRON (`PLIRON_X64_ZERO_REUSE=1`, opt-in): track real Int GPRs
-        // and Float XMMs known to hold 0 within a basic block (plus whether
+        // PLIRON (`PLIRON_X64_ZERO_REUSE=0` off, default on): track real Int
+        // GPRs and Float XMMs known to hold 0 within a basic block (plus whether
         // RFLAGS currently holds the xor-zero flag state `ZF=1,CF=OF=SF=0,
         // PF=1`). Elide redundant `xor r, r` / `pxor xmm, xmm` (including
         // regalloc2 rematerializations and `alt_zero` rewrites) when the
@@ -3108,7 +3108,7 @@ impl<I: VCodeInst> VCode<I> {
         // already in the zero state).
         static ZERO_REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let zero_reuse = *ZERO_REUSE
-            .get_or_init(|| std::env::var("PLIRON_X64_ZERO_REUSE").as_deref() == Ok("1"));
+            .get_or_init(|| std::env::var("PLIRON_X64_ZERO_REUSE").as_deref() != Ok("0"));
         let zbit = |p: PReg| -> Option<u16> {
             let e = p.hw_enc();
             (e < 16).then(|| 1u16 << e)
