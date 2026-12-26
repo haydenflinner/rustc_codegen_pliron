@@ -2280,6 +2280,7 @@ impl Inst {
                 rwb,
                 rn,
                 simm9,
+                pre,
                 ..
             } => {
                 let (op_str, size) = match op {
@@ -2305,7 +2306,11 @@ impl Inst {
                 let rn = pretty_print_reg(rn);
                 let wb = pretty_print_reg(rwb.to_reg());
                 let simm9 = simm9.pretty_print(8);
-                format!("{op_str} {rd}, [{rn}], {simm9} ; wb={wb}")
+                if pre {
+                    format!("{op_str} {rd}, [{rn}, {simm9}]! ; wb={wb}")
+                } else {
+                    format!("{op_str} {rd}, [{rn}], {simm9} ; wb={wb}")
+                }
             }
             &Inst::StorePost {
                 op,
@@ -2313,6 +2318,7 @@ impl Inst {
                 rwb,
                 rn,
                 simm9,
+                pre,
                 ..
             } => {
                 let (op_str, size) = match op {
@@ -2335,7 +2341,11 @@ impl Inst {
                 let rn = pretty_print_reg(rn);
                 let wb = pretty_print_reg(rwb.to_reg());
                 let simm9 = simm9.pretty_print(8);
-                format!("{op_str} {rt}, [{rn}], {simm9} ; wb={wb}")
+                if pre {
+                    format!("{op_str} {rt}, [{rn}, {simm9}]! ; wb={wb}")
+                } else {
+                    format!("{op_str} {rt}, [{rn}], {simm9} ; wb={wb}")
+                }
             }
             &Inst::StoreP64 {
                 rt, rt2, ref mem, ..

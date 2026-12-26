@@ -1596,6 +1596,7 @@ impl MachInstEmit for Inst {
                 rwb: _,
                 rn,
                 simm9,
+                pre,
                 flags,
             } => {
                 let op = match op {
@@ -1616,7 +1617,7 @@ impl MachInstEmit for Inst {
                     sink.add_trap(trap_code);
                 }
 
-                sink.put4(enc_ldst_simm9(op, simm9, 0b01, rn, rd.to_reg()));
+                sink.put4(enc_ldst_simm9(op, simm9, if pre { 0b11 } else { 0b01 }, rn, rd.to_reg()));
             }
 
             &Inst::StorePost {
@@ -1625,6 +1626,7 @@ impl MachInstEmit for Inst {
                 rwb: _,
                 rn,
                 simm9,
+                pre,
                 flags,
             } => {
                 let op = match op {
@@ -1642,7 +1644,7 @@ impl MachInstEmit for Inst {
                     sink.add_trap(trap_code);
                 }
 
-                sink.put4(enc_ldst_simm9(op, simm9, 0b01, rn, rt));
+                sink.put4(enc_ldst_simm9(op, simm9, if pre { 0b11 } else { 0b01 }, rn, rt));
             }
 
             &Inst::StoreP64 {

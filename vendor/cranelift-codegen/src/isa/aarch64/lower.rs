@@ -93,13 +93,28 @@ enum PostIndexCand {
     Store(StorePostOp, Value),
 }
 
-/// If `inst` is a single scalar load/store through `[base + 0]`, return
-/// how it fuses.
-fn postindex_mem(f: &Function, inst: IRInst, base: Value) -> Option<PostIndexCand> {
+/// If `inst` is a single scalar load/store through `[base + 0]` (post-index)
+/// or, when `allow_pre`, `[base + wb]` (pre-index), return how it fuses and
+/// whether it is pre-indexed.
+fn postindex_mem(
+    f: &Function,
+    inst: IRInst,
+    base: Value,
+    wb: i64,
+    allow_pre: bool,
+) -> Option<(PostIndexCand, bool)> {
     let (addr, offset, ty) = inst_addr_offset_type(f, inst)?;
-    if i64::from(offset) != 0 || f.dfg.resolve_aliases(addr) != base {
+    if f.dfg.resolve_aliases(addr) != base {
         return None;
     }
+    let off = i64::from(offset);
+    let pre = if off == 0 {
+        false
+    } else if allow_pre && off == wb {
+        true
+    } else {
+        return None;
+    };
     let kind = match f.dfg.insts[inst].opcode() {
         Opcode::Uload8 => PostIndexCand::Load(LoadPostOp::ULoad8),
         Opcode::Sload8 => PostIndexCand::Load(LoadPostOp::SLoad8),
@@ -137,16 +152,25 @@ fn postindex_mem(f: &Function, inst: IRInst, base: Value) -> Option<PostIndexCan
         ),
         _ => return None,
     };
-    Some(kind)
+    // ARMv8 writeback store with `rt == rn` is CONSTRAINED UNPREDICTABLE;
+    // reject storing `base` itself.
+    if let PostIndexCand::Store(_, data) = kind
+        && f.dfg.resolve_aliases(data) == base
+    {
+        return None;
+    }
+    Some((kind, pre))
 }
 
 fn try_postindex(ctx: &mut Lower<Inst>, ir_inst: IRInst) -> Option<InstOutput> {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static PRE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static POSTIDX_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ENABLED.get_or_init(|| std::env::var("PLIRON_POSTIDX").map_or(true, |v| v != "0"))
     {
         return None;
     }
+    let allow_pre = *PRE_ENABLED.get_or_init(|| std::env::var("PLIRON_PREIDX").as_deref() == Ok("1"));
     let f = ctx.f;
     if *POSTIDX_DEBUG.get_or_init(|| std::env::var_os("PLIRON_POSTIDX_DEBUG").is_some()) {
         if let InstructionData::Binary { opcode, .. } = ctx.data(ir_inst) {
@@ -218,7 +242,7 @@ fn try_postindex(ctx: &mut Lower<Inst>, ir_inst: IRInst) -> Option<InstOutput> {
         if inst == ir_inst {
             break;
         }
-        if !ctx.is_inst_sunk(inst) && postindex_mem(f, inst, base).is_some() {
+        if !ctx.is_inst_sunk(inst) && postindex_mem(f, inst, base, wb, allow_pre).is_some() {
             cand = Some(inst);
         }
     }
@@ -232,7 +256,7 @@ fn try_postindex(ctx: &mut Lower<Inst>, ir_inst: IRInst) -> Option<InstOutput> {
         }
         return None;
     };
-    let Some(kind) = postindex_mem(f, cand, base) else {
+    let Some((kind, pre)) = postindex_mem(f, cand, base, wb, allow_pre) else {
         if *POSTIDX_DEBUG.get_or_init(|| std::env::var_os("PLIRON_POSTIDX_DEBUG").is_some()) {
             eprintln!("postidx {} {ir_inst}: cand {cand} not mem", f.name);
         }
@@ -352,6 +376,7 @@ fn try_postindex(ctx: &mut Lower<Inst>, ir_inst: IRInst) -> Option<InstOutput> {
                     rwb,
                     rn,
                     simm9,
+                    pre,
                     flags,
                 },
                 smallvec![ValueRegs::one(rd.to_reg())],
@@ -370,6 +395,7 @@ fn try_postindex(ctx: &mut Lower<Inst>, ir_inst: IRInst) -> Option<InstOutput> {
                     rwb,
                     rn,
                     simm9,
+                    pre,
                     flags,
                 },
                 smallvec![],

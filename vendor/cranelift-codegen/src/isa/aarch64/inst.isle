@@ -161,17 +161,20 @@
         (rwb WritableReg)
         (rn Reg)
         (simm9 SImm9)
+        (pre bool)
         (flags MemFlagsData))
 
-       ;; A scalar store with post-index writeback: `[rn] = rt`, then
-       ;; `rwb = rn + simm9`. `rwb` is allocated to the same register as
-       ;; `rn` (a reuse-def operand). Same provenance as `LoadPost`.
+       ;; A scalar store with post/pre-index writeback: `[rn] = rt` (post) or
+       ;; `[rn + simm9] = rt` (pre), with `rwb = rn + simm9`. `rwb` is
+       ;; allocated to the same register as `rn` (a reuse-def operand).
+       ;; Same provenance as `LoadPost`.
        (StorePost
         (op StorePostOp)
         (rt Reg)
         (rwb WritableReg)
         (rn Reg)
         (simm9 SImm9)
+        (pre bool)
         (flags MemFlagsData))
 
        ;; A store of a pair of registers.
