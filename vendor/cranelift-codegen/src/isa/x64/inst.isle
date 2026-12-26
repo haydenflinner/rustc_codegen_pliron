@@ -1499,6 +1499,10 @@
 
 (decl pliron_ymm_rotr32_mask (u64) XmmMem256)
 (extern constructor pliron_ymm_rotr32_mask pliron_ymm_rotr32_mask)
+;; pliron: gate for SSSE3/AVX `pshufb`+`psadbw` scalar `do_popcnt` when
+;; `!has_popcnt` (opt-in: `PLIRON_X64_POPCNT_SSSE3=1`).
+(decl pure pliron_x64_popcnt_ssse3 () bool)
+(extern constructor pliron_x64_popcnt_ssse3 pliron_x64_popcnt_ssse3)
 
 ;; pliron: true when `flags` marks a non-SeqCst `atomic_store` that may omit
 ;; `mfence` on x86-TSO (`PLIRON_X64_ATOMIC_ORDER=1` in lowering).

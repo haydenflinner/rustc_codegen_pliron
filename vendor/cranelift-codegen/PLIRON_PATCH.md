@@ -6439,3 +6439,18 @@ existing `$F64X2` `uwiden_low` rule). Test `pliron-clif-opt/tests/x64_image_fcvt
 matches directly) to a single `pshufb` / `vpshufb` with a constant-pool byte
 permutation mask, replacing `movdqa + psrld + pslld + por`. Test
 `pliron-clif-opt/tests/x64_vrotr_pshufb.rs`.
+### `PLIRON_X64_POPCNT_SSSE3` and `PLIRON_REDUCE_PUSH_ONEUSE`
+
+- `isa/x64/inst.isle`, `isa/x64/lower.isle`, `isa/x64/lower/isle.rs`:
+  when `has_ssse3()` is enabled without native `POPCNT` (e.g.
+  `#[target_feature(enable = "avx2")]`), lowers scalar `do_popcnt`
+  (`$I32` / `$I64`) via Mula's `pshufb` nibble lookup + `psadbw` (9 insns,
+  zero `imul`, using VEX `_or_avx` when AVX is enabled) instead of the
+  18-insn SWAR sequence (`ripgrep` `count_raw::find_avx2` `-1.80M`).
+  Keyed in `stepcache.rs::VENDOR_KNOBS`; `=0` off.
+- `opts.rs` (`pliron_reduce_push_ok`): `PLIRON_REDUCE_PUSH_ONEUSE` (`=0` off,
+  `=1` all ops, `=iadd` `Opcode::Iadd` only, `=uextadd` `uextend`-operand
+  `Iadd` only). Blocks `opts/extends.isle` from duplicating a live `<=64`-bit
+  `iadd` into a second `iadd.i32` copy (`csv` `read_record` `-6.04M`,
+  `ripgrep` flat with `-1.5 KB` `.text`). Keyed in `stepcache.rs::VENDOR_KNOBS`.
+  Test `pliron-clif-opt/tests/x64_rgcsv_wave1.rs`.

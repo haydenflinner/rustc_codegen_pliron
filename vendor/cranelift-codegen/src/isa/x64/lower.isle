@@ -3107,6 +3107,34 @@
 ;; Implementation of popcount when we don't nave a native popcount
 ;; instruction.
 (decl do_popcnt (Type Gpr) Gpr)
+;; PLIRON (`PLIRON_X64_POPCNT_SSSE3=1`): when SSSE3 is available without
+;; native `POPCNT` (e.g. `#[target_feature(enable = "avx2")]`), Mula's
+;; `pshufb` nibble lookup + `psadbw` counts all 4/8 bytes in 9 insns with
+;; zero `imul` instead of the 18-insn SWAR sequence.
+(rule 2 (do_popcnt $I32 src)
+      (if-let true (has_ssse3))
+      (if-let true (pliron_x64_popcnt_ssse3))
+      (let ((v Xmm (x64_movd_to_xmm src))
+            (low_mask XmmMem128 (emit_xmm_mem_128_le_const 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f))
+            (lo Xmm (x64_pand v low_mask))
+            (hi Xmm (x64_pand (x64_psrlw v (xmi_imm 4)) low_mask))
+            (lookup Xmm (x64_xmm_load_const $I8X16
+              (emit_u128_le_const 0x04030302_03020201_03020201_02010100)))
+            (sum Xmm (x64_paddb (x64_pshufb lookup lo) (x64_pshufb lookup hi)))
+            (sad Xmm (x64_psadbw sum (xmm_zero $I8X16))))
+        (x64_movd_to_gpr sad)))
+(rule 2 (do_popcnt $I64 src)
+      (if-let true (has_ssse3))
+      (if-let true (pliron_x64_popcnt_ssse3))
+      (let ((v Xmm (x64_movq_to_xmm src))
+            (low_mask XmmMem128 (emit_xmm_mem_128_le_const 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f))
+            (lo Xmm (x64_pand v low_mask))
+            (hi Xmm (x64_pand (x64_psrlw v (xmi_imm 4)) low_mask))
+            (lookup Xmm (x64_xmm_load_const $I8X16
+              (emit_u128_le_const 0x04030302_03020201_03020201_02010100)))
+            (sum Xmm (x64_paddb (x64_pshufb lookup lo) (x64_pshufb lookup hi)))
+            (sad Xmm (x64_psadbw sum (xmm_zero $I8X16))))
+        (x64_movd_to_gpr sad)))
 (rule (do_popcnt $I64 src)
       (let ((shifted1 Gpr (x64_shrq_mi src 1))
             (sevens Gpr (imm $I64 0x7777777777777777))

@@ -438,7 +438,43 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
     /// narrow copy).
     fn pliron_reduce_push_ok(&mut self, w: Value) -> bool {
         let dfg = &self.ctx.func.dfg;
-        dfg.value_type(w).bits() <= 64 || pliron_eclass_single_use(dfg, self.ctx.orig_use_count, w)
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let mode = *MODE.get_or_init(|| match std::env::var("PLIRON_REDUCE_PUSH_ONEUSE").as_deref() {
+            Ok("1") => 1,
+            Ok("iadd") => 2,
+            Ok("uextadd") => 3,
+            _ => 0,
+        });
+        let wide = dfg.value_type(w).bits() > 64;
+        let check = match mode {
+            1 => true,
+            2 => matches!(
+                dfg.value_def(w).inst().map(|i| dfg.insts[i].opcode()),
+                Some(crate::ir::Opcode::Iadd)
+            ),
+            3 => dfg.value_def(w).inst().is_some_and(|i| {
+                matches!(
+                    dfg.insts[i],
+                    crate::ir::InstructionData::Binary {
+                        opcode: crate::ir::Opcode::Iadd,
+                        args,
+                    } if args.iter().any(|&a| {
+                        let a = dfg.resolve_aliases(a);
+                        dfg.value_def(a).inst().is_some_and(|ai| {
+                            matches!(
+                                dfg.insts[ai].opcode(),
+                                crate::ir::Opcode::Uextend | crate::ir::Opcode::Uload8 | crate::ir::Opcode::Uload16
+                            )
+                        })
+                    })
+                )
+            }),
+            _ => false,
+        };
+        if wide || check {
+            return pliron_eclass_single_use(dfg, self.ctx.orig_use_count, w);
+        }
+        true
     }
 
     /// PLIRON (`PLIRON_LFTR_KEEP`, default on for x86-64 since 2026-12-22,
