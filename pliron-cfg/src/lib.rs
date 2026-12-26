@@ -3130,6 +3130,20 @@ pub const DEFAULT_ON: &[&str] = &[
     // 1.1737x; the other popular crates equal, held-out `.text`
     // byte-identical. Stanza `a64isb`. Off switch: `PLIRON_A64_ISB=0`.
     "PLIRON_A64_ISB",
+    // 2026-12-26 (`docs/history/2026-12-26-tokio-x64-wave3.md`): tokio x86-64
+    // Wave 3 CLIF passes (paired with vendored `PLIRON_X64_CAS_FLAGS`,
+    // `PLIRON_X64_ATOMIC_SUB_IMM`, `PLIRON_X64_ATOMFREE`,
+    // `PLIRON_X64_ATOMIC_AMODE`, `PLIRON_SHRINKWRAP_PREHEAD`, all default-on
+    // with `=0` off-switches). Together: popular-tokio x86-64 exact
+    // 286,401,168 -> 267,021,169 (-19,379,999, -6.77%, 1.1436x -> 1.0644x
+    // LLVM), collateral wins on rayon (-0.30%), image (-0.07%), sha2/blake3/
+    // httparse, and flat across the remaining popular-10 (max +0.04% on csv,
+    // 10/10 checksums exact; 8,581-fn smoke+std corpora 0 bad / 0 panics
+    // under PLIRON_VERIFY=full). Tests: `x64_tokio_wave3`. Each `=0` off.
+    "PLIRON_UNINITCOPY_EARLY",
+    "PLIRON_SLOT_SPLITBYTE",
+    "PLIRON_EDGEARG_EQ",
+    "PLIRON_DSE_COV_MERGE",
 ];
 
 /// Valued defaults: an unset variable reads as the given string.

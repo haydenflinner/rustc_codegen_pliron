@@ -1764,12 +1764,12 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON
     }
 
-    /// pliron (`PLIRON_X64_ATOMIC_SUB_IMM=1`, opt-in): negate constant
+    /// pliron (`PLIRON_X64_ATOMIC_SUB_IMM`, default on, `=0` off): negate constant
     /// `atomic_rmw Sub` operands at compile time (`mov $-c; lock xadd`).
     #[inline]
     fn pliron_x64_atomic_sub_imm(&mut self) -> bool {
         static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_ATOMIC_SUB_IMM").as_deref() == Ok("1"));
+            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_ATOMIC_SUB_IMM").as_deref() != Ok("0"));
         *ON
     }
 

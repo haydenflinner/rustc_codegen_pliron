@@ -2224,7 +2224,7 @@ fn arg_is_lea_base(f: &Function, inst: Inst, pos: usize) -> bool {
 /// the one slot that can fold an `iadd` into a reg+reg / reg+imm
 /// addressing mode? Only plain loads/stores qualify; atomic or
 /// non-memory uses are "real" uses by definition.
-/// PLIRON (`PLIRON_X64_ATOMIC_AMODE=1`, opt-in): treat `AtomicCas`/`AtomicRmw`
+/// PLIRON (`PLIRON_X64_ATOMIC_AMODE`, default on, `=0` off): treat `AtomicCas`/`AtomicRmw`
 /// address operand (`pos == 0`) as an amode use for `value_reg_use` (x86-64
 /// `PLIRON_X64_SUAMODE_LEA`), so `to_amode` folds `iadd(base, imm32)` directly
 /// into `lock cmpxchg` / `lock xadd` / `xchg` instead of emitting a separate
@@ -2233,7 +2233,7 @@ fn arg_is_lea_base(f: &Function, inst: Inst, pos: usize) -> bool {
 #[inline]
 fn pliron_x64_atomic_amode() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_X64_ATOMIC_AMODE").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("PLIRON_X64_ATOMIC_AMODE").as_deref() != Ok("0"))
 }
 
 fn arg_is_x64_atomic_addr(data: &InstructionData, pos: usize) -> bool {

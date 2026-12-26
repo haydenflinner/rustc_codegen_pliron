@@ -1736,7 +1736,8 @@ fn external_frame_free(inst: &external::AsmInst) -> bool {
     if matches!(inst, I::lock_cmpxchg16b_m(_)) {
         return false;
     }
-    let atomfree = std::env::var("PLIRON_X64_ATOMFREE").as_deref() == Ok("1");
+    static ATOMFREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let atomfree = *ATOMFREE.get_or_init(|| std::env::var("PLIRON_X64_ATOMFREE").as_deref() != Ok("0"));
     if !atomfree
         && matches!(
             inst,

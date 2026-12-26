@@ -3216,10 +3216,10 @@ impl<I: VCodeInst> VCode<I> {
         // intervening `lea`s from shrinking to flag-clobbering `add` when a
         // matching `test` ahead can be elided safely for its flag consumers.
         let alu_zf_flags = std::env::var("PLIRON_X64_ALU_ZF_FLAGS").as_deref() != Ok("0");
-        // PLIRON (`PLIRON_X64_CAS_FLAGS=1`, opt-in): track `rax` expected value
+        // PLIRON (`PLIRON_X64_CAS_FLAGS`, default on, `=0` off): track `rax` expected value
         // into `lock cmpxchg` and elide a redundant following `cmp`/`test` when
         // every reachable consumer reads only `ZF`.
-        let cas_flags = std::env::var("PLIRON_X64_CAS_FLAGS").as_deref() == Ok("1");
+        let cas_flags = std::env::var("PLIRON_X64_CAS_FLAGS").as_deref() != Ok("0");
         let cas_acc = std::cell::Cell::new(None::<(PReg, CasAccVal)>);
         let flag_state = std::cell::Cell::new(None::<(u64, PReg, PReg, u8)>);
         // PLIRON FLAGX (`PLIRON_FLAGX=1` opt-in): propagate the tracked

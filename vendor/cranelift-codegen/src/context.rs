@@ -10105,10 +10105,10 @@ impl Context {
         };
         static PREHEAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let prehead_on = *PREHEAD.get_or_init(|| {
-            std::env::var("PLIRON_SHRINKWRAP_PREHEAD").as_deref() == Ok("1")
+            std::env::var("PLIRON_SHRINKWRAP_PREHEAD").as_deref() != Ok("0")
         });
         let mut created_prehead = false;
-        // PLIRON (`PLIRON_SHRINKWRAP_PREHEAD=1`, opt-in): when the NCD `sb` of
+        // PLIRON (`PLIRON_SHRINKWRAP_PREHEAD`, default on, `=0` off): when the NCD `sb` of
         // frame-needing blocks is a loop header with outside non-back-edge
         // entries (e.g. `if len == 0 { return; } for x in slice { call(x); }`),
         // climbing out of the loop lands back on `entry` and forfeits
