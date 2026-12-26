@@ -4382,6 +4382,11 @@ struct Pre<'a> {
     /// `PLIRON_LOADPRE_LOOPGUARD=1`: no compensating load on a back edge
     /// for a load outside that back edge's loop (see `edge_pre_inner`).
     loopguard: bool,
+    /// `PLIRON_LOADPRE_BACKEDGE_DOM=1`: when inserting a compensating load
+    /// on a back edge `p -> b` (`b` dominates `p`), require the original
+    /// load's block `lb` to dominate `p` so PRE never adds a load to a
+    /// bypass back edge that never executed `lb`.
+    backedge_dom: bool,
     /// `PLIRON_LOADPRE_DEPTH=1`: refuse `edge_pre` when any missing
     /// predecessor (or the merge block itself) sits at a deeper natural
     /// loop nesting depth than the load's block (e.g. a post-loop exit
@@ -5170,7 +5175,7 @@ fn edge_pre_inner(
             }
         }
     }
-    if pre.loopguard {
+    if pre.loopguard || pre.backedge_dom {
         let lb = func.layout.inst_block(i);
         for (&(p, _), c) in missing.iter().zip(&carried) {
             if c.is_some() {
@@ -5181,6 +5186,18 @@ fn edge_pre_inner(
             }
             let d = dom.as_ref().unwrap();
             if !d.block_dominates(b, p) {
+                continue;
+            }
+            if pre.backedge_dom
+                && !*LOADPRE_CARRY
+                && !lb.is_some_and(|lb| d.block_dominates(lb, p))
+            {
+                if *LOADPRE_DEBUG {
+                    eprintln!("  bail: back edge {p} -> {b} not dominated by load block {lb:?}");
+                }
+                return None;
+            }
+            if !pre.loopguard {
                 continue;
             }
             let inside = lb.is_some_and(|lb| {
@@ -5462,6 +5479,7 @@ fn pre(
         memo: std::cell::RefCell::new(FxHashMap::default()),
         failed: FxHashSet::default(),
         loopguard: pliron_cfg::env_is("PLIRON_LOADPRE_LOOPGUARD", "1"),
+        backedge_dom: pliron_cfg::env_is("PLIRON_LOADPRE_BACKEDGE_DOM", "1"),
         depth_guard: pliron_cfg::env_is("PLIRON_LOADPRE_DEPTH", "1"),
         la: None,
         loops: FxHashMap::default(),

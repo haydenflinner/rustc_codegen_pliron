@@ -2921,6 +2921,13 @@ pub fn run(
     > = std::cell::RefCell::new(FxHashMap::default());
     let cold_sites = crate::env_is("PLIRON_INLINE_COLD", "1");
     let cold_once = crate::env_is("PLIRON_INLINE_COLDONCE", "1");
+    // `PLIRON_INLINE_COLDONCE_HOT=1` (opt-in): a `#[cold]` single-caller
+    // callee without `#[inline]` never gets the free single-site inline into
+    // a non-`#[cold]` caller. Unlike `PLIRON_INLINE_COLDONCE=1`, this keeps
+    // `#[cold] -> #[cold]` single-caller inlining intact (e.g.
+    // `RawVecInner::reserve::do_reserve_and_handle -> finish_grow`), while
+    // keeping cold slow paths out of small hot wrappers like `Vec::reserve`.
+    let cold_once_hot = crate::env_is("PLIRON_INLINE_COLDONCE_HOT", "1");
     // `PLIRON_INLINE_COLDONCE_LOOP=1` (opt-in): a `#[cold]` single-caller
     // callee that contains a loop never gets the free single-site inline
     // into a non-`#[cold]` caller. Pasting a cold loop into a small hot
@@ -3710,6 +3717,16 @@ pub fn run(
                             }
                             && !rec_caller
                             && !(cold_once && f.cold && !f.inline_hint)
+                            && !{
+                                let blocked = cold_once_hot
+                                    && f.cold
+                                    && !f.inline_hint
+                                    && !caller_cold;
+                                if blocked {
+                                    free_guard = "coldhot";
+                                }
+                                blocked
+                            }
                             && !{
                                 let blocked = cold_once_loop
                                     && f.cold

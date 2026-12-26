@@ -6067,6 +6067,66 @@ struct FlScratch {
     small_copy_fids: [Option<FuncId>; 2],
 }
 
+/// Decide whether a function fits `PLIRON_MEMFAST_SMALLFN`'s op (and optional
+/// `PLIRON_MEMFAST_SMALLFN_MAX` runtime-size copy) budget.
+/// Under `PLIRON_MEMFAST_SMALLFN_WARM=1`, blocks already marked cold by
+/// `cold_blocks()` are excluded from the budget because `PLIRON_MEMFAST_NOCOLD`
+/// already skips runtime-size copy expansion in cold blocks.
+#[allow(clippy::too_many_arguments)]
+pub fn small_fn_budget_ok(
+    ctx: &Context,
+    st: &State,
+    pblocks: &[Ptr<BasicBlock>],
+    cycles: &FxHashSet<Ptr<BasicBlock>>,
+    is_cold: impl Fn(Ptr<BasicBlock>) -> bool,
+    lim: usize,
+    max_mem: usize,
+    wasm: bool,
+) -> bool {
+    let smallfn_warm = crate::env_is("PLIRON_MEMFAST_SMALLFN_WARM", "1");
+    let mut ops = 0usize;
+    let mut mem_calls = 0usize;
+    for &b in pblocks {
+        if smallfn_warm && is_cold(b) {
+            continue;
+        }
+        let bd = b.deref(ctx);
+        ops += bd.iter(ctx).count();
+        if ops > lim {
+            return false;
+        }
+        if max_mem > 0 && !cycles.contains(&b) {
+            for o in bd.iter(ctx) {
+                if let Some(nm) = st.intrinsics.get(o)
+                    && matches!(nm.as_str(), "llvm.memcpy" | "llvm.memmove")
+                {
+                    let od = o.deref(ctx);
+                    let is_const_small = od.get_num_operands() >= 3
+                        && st
+                            .consts
+                            .get(od.get_operand(ctx, 2))
+                            .and_then(|c| match c {
+                                pliron_ir_opt::state::ConstVal::Bits(v) => {
+                                    i128::try_from(*v).ok()
+                                }
+                                _ => None,
+                            })
+                            .is_some_and(|n| {
+                                (0..=small_mem_cap(wasm, st.target.is_x64())).contains(&n)
+                            });
+                    if !is_const_small {
+                        mem_calls += 1;
+                        if mem_calls > max_mem {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 impl<'a, 'b> FnLower<'a, 'b> {
     /// Flags for a plain load/store. Non-volatile accesses to invalid memory are UB
     /// (as in LLVM), so at -O they need no trap record and may be removed or reordered.
@@ -6225,55 +6285,22 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(0)
                     });
-                    let mut ops = 0usize;
-                    let mut mem_calls = 0usize;
-                    let mut too_big = false;
-                    for b in &pblocks {
-                        let bd = b.deref(ctx);
-                        ops += bd.iter(ctx).count();
-                        if ops > lim {
-                            too_big = true;
-                            break;
-                        }
-                        if max_mem > 0 && !self.cycles.contains(b) {
-                            for o in bd.iter(ctx) {
-                                if let Some(nm) = self.st.intrinsics.get(o)
-                                    && matches!(nm.as_str(), "llvm.memcpy" | "llvm.memmove")
-                                {
-                                    let od = o.deref(ctx);
-                                    let is_const_small = od.get_num_operands() >= 3
-                                        && self
-                                            .st
-                                            .consts
-                                            .get(od.get_operand(ctx, 2))
-                                            .and_then(|c| match c {
-                                                pliron_ir_opt::state::ConstVal::Bits(v) => {
-                                                    i128::try_from(*v).ok()
-                                                }
-                                                _ => None,
-                                            })
-                                            .is_some_and(|n| {
-                                                (0..=small_mem_cap(
-                                                    self.wasm,
-                                                    self.st.target.is_x64(),
-                                                ))
-                                                .contains(&n)
-                                            });
-                                    if !is_const_small {
-                                        mem_calls += 1;
-                                        if mem_calls > max_mem {
-                                            too_big = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            if too_big {
-                                break;
-                            }
-                        }
-                    }
-                    self.small_fn = !too_big;
+                    // `PLIRON_MEMFAST_SMALLFN_WARM=1` (opt-in): exclude cold
+                    // blocks (`cold_blocks()`) from the `MEMFAST_SMALLFN` op
+                    // budget. Cold blocks already skip runtime-size expansion
+                    // under `PLIRON_MEMFAST_NOCOLD`, so counting cold
+                    // grow/panic stubs penalizes warm wrappers (e.g.
+                    // `Post::serialize` after `Vec::reserve` inlines).
+                    self.small_fn = small_fn_budget_ok(
+                        ctx,
+                        self.st,
+                        &pblocks,
+                        &self.cycles,
+                        |b| self.b.func.layout.is_cold(self.blocks[&b]),
+                        lim,
+                        max_mem,
+                        self.wasm,
+                    );
                 }
             }
         }
