@@ -31,7 +31,7 @@ pub struct PassConfig {
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
 /// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`,
-/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD`, `PLIRON_A64_PMULL_LANE`, `PLIRON_A64_UABDL`, `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT`, `PLIRON_A64_FLAGDUP`, `PLIRON_A64_NEGSHL`, `PLIRON_A64_SHIFTREG`, `PLIRON_A64_TLSOUT`, `PLIRON_A64_ATOMFREE`, `PLIRON_REMAT_SADDR_IDX`, `PLIRON_ELABKEEP_EXACT`, `PLIRON_XORSEL` and `PLIRON_SHRINKWRAP_FRAME` (aarch64; its unset value is mode `2`), `PLIRON_X64_SSE2SHUF` (x86-64 without SSSE3), `PLIRON_X64_ANDZF` (x86-64), and the vendored
+/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD`, `PLIRON_A64_PMULL_LANE`, `PLIRON_A64_UABDL`, `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT`, `PLIRON_A64_FLAGDUP`, `PLIRON_A64_NEGSHL`, `PLIRON_A64_SHIFTREG`, `PLIRON_A64_TLSOUT`, `PLIRON_A64_ATOMFREE`, `PLIRON_REMAT_SADDR_IDX`, `PLIRON_ELABKEEP_EXACT`, `PLIRON_XORSEL`, `PLIRON_ROTVAR` and `PLIRON_SHRINKWRAP_FRAME` (aarch64; its unset value is mode `2`), `PLIRON_X64_SSE2SHUF` (x86-64 without SSSE3), `PLIRON_X64_ANDZF` (x86-64), and the vendored
 /// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`,
 /// `PLIRON_WTREE_EFFECT`, `PLIRON_WDCE`, `PLIRON_WIVREBASE`
 /// (and `PLIRON_WBRIF`, whose unset value is the `lean` mode), and
@@ -102,6 +102,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // `PLIRON_VERIFY=full`. Test `slp_acc_sel.rs`.
     // Off switch: `PLIRON_SLP_ACC_SEL=0`.
     "PLIRON_SLP_ACC_SEL",
+    // 2026-12-26 (HD §5-3 / §5-4): recognize guarded `ctz`/`clz` loops
+    // (pre-tested, rotated, and pre-shifted rotated `clz`), placed before
+    // `indvars`/`licm` so `x << 1` is not pipelined into chained `imul 2`
+    // params. Requires entry nonzero (plus bit-0/MSB zero for rotated forms).
+    // hd_ctz_loop: aarch64 29.4 -> 4.5 (vs LLVM 34.7), x86-64 53.8 -> 3.0
+    // (vs LLVM 45.3); hd_clz_loop: aarch64 10.8 -> 2.8 (vs LLVM 8.9),
+    // x86-64 baseline 13.4 -> 7.0, x86-64-v3 13.4 -> 3.0 (vs LLVM 8.3).
+    // std corpus 5,427 fns 0 bad; appbench-ext flat. Off switch:
+    // `PLIRON_CTZCLZ_LOOP=0`.
+    "PLIRON_CTZCLZ_LOOP",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`

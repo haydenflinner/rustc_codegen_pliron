@@ -1,5 +1,5 @@
 //! Hacker's Delight §5-3 / §5-4 `clz` and `ctz` loop idioms
-//! (`PLIRON_CTZCLZ_LOOP=1` enables, opt-in; `=0` disables once default-on).
+//! (default on since 2026-12-26; `PLIRON_CTZCLZ_LOOP=0` disables).
 //!
 //! Recognizes clean, pure, single-latch, single-exit innermost loops:
 //!
