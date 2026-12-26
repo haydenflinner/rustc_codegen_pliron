@@ -48,6 +48,7 @@ pub mod stkorder;
 pub mod cmp3;
 pub mod cmpcancel;
 pub mod deadslot;
+pub mod uninitcopy;
 pub mod sibcall;
 pub mod ivsr;
 pub mod brthread;

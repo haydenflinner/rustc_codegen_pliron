@@ -6100,6 +6100,15 @@ fn s_brchain(p: &mut Pipe, _an: &mut Analysis) -> usize {
 
 // Merge disjoint-lifetime explicit slots — last, so slot references
 // cloned by earlier passes are all accounted for before sharing.
+fn s_uninitcopy(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let cfg = an.cfg(&p.clctx.func);
+    let k = crate::uninitcopy::run(&mut p.clctx.func, cfg);
+    if k > 0 {
+        p.dump("uninitcopy");
+    }
+    k
+}
+
 fn s_slotmerge(p: &mut Pipe, _an: &mut Analysis) -> usize {
     // `-g -O0`: every variable keeps its own slot for the debugger.
     if p.flags.keep_dbg_slots {
@@ -7333,6 +7342,8 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // (`PLIRON_COLDSTORE_EARLY=1`, opt-in).
         step("coldstore0", "coldstore", Gate::Env("PLIRON_COLDSTORE_EARLY"), s_coldstore)
             .needs(shape::SLOT | shape::STORE | shape::CONDBR),
+        step("uninitcopy", "uninitcopy", Gate::OptIn("PLIRON_UNINITCOPY"), s_uninitcopy)
+            .needs(shape::SLOT),
         cstep("slotmerge", "", Gate::Env("PLIRON_SLOTMERGE"), s_slotmerge).needs(shape::SLOT),
         step("memcall", "memcall", Gate::Env("PLIRON_MEMCALL"), s_memcall).needs(shape::CALL),
         // Xor constants under a constant mask that only reads bits the
