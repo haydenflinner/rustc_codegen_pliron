@@ -267,6 +267,43 @@ pub const DEFAULT_ON: &[&str] = &[
     // `PLIRON_VERIFY=full`. Test `band_negbool.rs`.
     // Off switch: `PLIRON_BAND_NEGBOOL=0`.
     "PLIRON_BAND_NEGBOOL",
+    // 2026-12-26 (`docs/history/2026-12-26-crypto-sha2-blake3.md`): vendored
+    // `PLIRON_SUBSUME_USES` (`egraph/mod.rs` default on, `=0` off; listed here
+    // for env-matrix visibility) propagates `orig_use_count` across egraph
+    // `(subsume ...)` and bumps GVN-merged newly synthesized e-nodes so
+    // `PLIRON_ADD_REASSOC_DOM` does not duplicate multi-use addition sub-DAGs.
+    // sha2 exact: 1.2601x -> 1.0777x (-39.65M); 9/9 popular crates flat or
+    // better; smoke+std 8,581 fns 0 bad. Test `subsume_uses.rs`.
+    // Off switch: `PLIRON_SUBSUME_USES=0`.
+    "PLIRON_SUBSUME_USES",
+    // 2026-12-26 (`docs/history/2026-12-26-crypto-sha2-blake3.md`): vendored
+    // `PLIRON_BITMUX` (`opts/pliron.isle` default on, `=0` off; listed here
+    // for env-matrix visibility) folds scalar bitwise muxes and distributive
+    // `(c & y) ^ ((c & x) ^ y)` trees to 3-op `((x ^ y) & c) ^ y` and 128-bit
+    // vector `bxor` muxes to `bitselect`. sha2 exact: 1.0777x -> 1.0528x
+    // (-5.41M, 80/80 SHA-512 rounds at exact arithmetic parity with LLVM);
+    // 8/8 popular crates flat or better; smoke+std 8,581 fns 0 bad. Test
+    // `bitmux.rs`. Off switch: `PLIRON_BITMUX=0`.
+    "PLIRON_BITMUX",
+    // 2026-12-26 (`docs/history/2026-12-26-crypto-sha2-blake3.md`): vendored
+    // `PLIRON_LOAD_INTERLEAVE` (`context.rs::load_interleave` default on,
+    // `=0` off; listed here for env-matrix visibility) interleaves pure
+    // consumers across `>= 16` bunched single-use loads (`load_hop <= 3`) in
+    // O(N) time while keeping pinned ops in original order. sha2 exact:
+    // 1.0528x -> 0.9951x (-12.54M; `sha512::soft::unroll::compress` -3.44M
+    // below LLVM); 8/8 popular crates flat or better; smoke+std 8,581 fns 0
+    // bad. Test `load_interleave.rs`. Off switch: `PLIRON_LOAD_INTERLEAVE=0`.
+    "PLIRON_LOAD_INTERLEAVE",
+    // 2026-12-26 (`docs/history/2026-12-26-crypto-sha2-blake3.md`):
+    // `PLIRON_UNROLL_LATE_FOLD` excludes zero-cost vector-to-vector `bitcast`s
+    // from `unroll.rs`'s instruction budget and lets `unroll3` (`run_late`)
+    // unroll tiny (`<= 4`-trip) pure loops up to `MAX_INSTS` when unrolling
+    // folds away `>= 2` interior `brif`s (such as constant-index slice bounds
+    // checks) per trip. macOS sha2 `sha512::aarch64_sha3::compress` 1.494x ->
+    // 1.210x alone (1.014x with `PLIRON_BURR_SCHED`); 9/9 popular crates flat
+    // or better; smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`. Test
+    // `unroll_late_fold.rs`. Off switch: `PLIRON_UNROLL_LATE_FOLD=0`.
+    "PLIRON_UNROLL_LATE_FOLD",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`
