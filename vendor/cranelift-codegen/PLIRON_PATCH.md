@@ -6022,3 +6022,16 @@ across calls. Test `pliron-clif-opt/tests/elabkeep_vconst.rs`. Default on
 since 2026-12-26 (`PLIRON_ELABKEEP_VCONST=0` off): httparse exact
 1.1480x -> 1.0916x (-5.66M), 10/10 popular crates flat or better,
 smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`.
+
+### `PLIRON_BUMPHOIST_ADD`: fold constant-offset add/sub uses onto hoisted bump
+
+`context.rs` (`bump_hoist`, `bump_try_fold_add`). When `bump_hoist` hoists
+`q = p + k` next to a post-indexed access and rewrites later uses of `p`
+via `bump_remat` (`p_loc = q - k`), a use `p + c` (or `p - c`) with a
+constant offset `c` became `sub p_loc, q, #k; add r, p_loc, #c` (e.g.
+`sub x0, x13, #1; add x21, x0, #2` in httparse's whitespace and value
+scans). Under `PLIRON_BUMPHOIST_ADD=1` (keyed in `stepcache.rs::VENDOR_KNOBS`),
+constant-offset `iadd`/`isub` uses of `p` rewrite directly to `q + (c - k)`
+(or alias `q` when `c == k`) before `bump_remat`, dropping the `sub`
+completely whenever no other use reads `p` itself. Test
+`pliron-clif-opt/tests/bumphoist_add.rs`.

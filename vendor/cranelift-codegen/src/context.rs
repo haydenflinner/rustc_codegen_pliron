@@ -6676,8 +6676,29 @@ impl Context {
             if !do_remat || (per_block.is_empty() && h_uses.is_empty()) {
                 continue;
             }
+            // PLIRON (`PLIRON_BUMPHOIST_ADD`, opt-in): fold constant-offset
+            // `iadd(p, c)` / `isub(p, c)` uses directly onto `qres`
+            // (`qres + (c - k)` / `qres + (c + k)`) before emitting
+            // `bump_remat` (`qres - k`), so `sub x0, x13, #1; add x21, x0, #2`
+            // becomes a single `add x21, x13, #1` and drops the remat
+            // completely when no other use reads `p` itself.
+            static FOLD_ADD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let fold_add = *FOLD_ADD.get_or_init(|| {
+                std::env::var("PLIRON_BUMPHOIST_ADD").as_deref() == Ok("1")
+            });
             let ty = self.func.dfg.value_type(qres);
             let rop = if is_sub { Opcode::Iadd } else { Opcode::Isub };
+            if fold_add && ty.is_int() && ty.bits() <= 64 {
+                let delta_p = if is_sub { k } else { k.wrapping_neg() };
+                h_uses.retain(|&u| !self.bump_try_fold_add(u, &raw_set, qres, delta_p, ty, &mut aliased));
+                for us in per_block.values_mut() {
+                    us.retain(|&u| !self.bump_try_fold_add(u, &raw_set, qres, delta_p, ty, &mut aliased));
+                }
+                per_block.retain(|_, us| !us.is_empty());
+                if per_block.is_empty() && h_uses.is_empty() {
+                    continue;
+                }
+            }
             let h_loc = if h_uses.is_empty() {
                 None
             } else {
@@ -9026,6 +9047,90 @@ impl Context {
     /// `after` when set) and return the subtraction's result — the
     /// pre-bump value of a cursor param, rematerialized so the cursor
     /// itself can die at its memory op.
+    /// PLIRON (`PLIRON_BUMPHOIST_ADD`): rewrite `u = iadd(p, c)` / `isub(p, c)`
+    /// directly in terms of `qres` (`p = qres + delta_p`), avoiding a
+    /// materialized `qres - k` intermediate. Returns `true` when `u` no longer
+    /// reads `p`.
+    fn bump_try_fold_add(
+        &mut self,
+        u: crate::ir::Inst,
+        raw_set: &crate::FxHashSet<crate::ir::Value>,
+        qres: crate::ir::Value,
+        delta_p: i64,
+        ty: crate::ir::Type,
+        aliased: &mut bool,
+    ) -> bool {
+        use crate::ir::{InstructionData, Opcode};
+        let InstructionData::Binary {
+            opcode: op @ (Opcode::Iadd | Opcode::Isub),
+            args,
+        } = self.func.dfg.insts[u]
+        else {
+            return false;
+        };
+        if self.func.dfg.value_type(self.func.dfg.first_result(u)) != ty {
+            return false;
+        }
+        let side = if raw_set.contains(&args[0]) {
+            0usize
+        } else if op == Opcode::Iadd && raw_set.contains(&args[1]) {
+            1usize
+        } else {
+            return false;
+        };
+        let other = args[1 - side];
+        if raw_set.contains(&other) {
+            return false;
+        }
+        let other_r = self.func.dfg.resolve_aliases(other);
+        let Some(c) = self.func.dfg.value_def(other_r).inst().and_then(|ci| {
+            match self.func.dfg.insts[ci] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => Some(imm.bits()),
+                _ => None,
+            }
+        }) else {
+            return false;
+        };
+        let bits = ty.bits();
+        let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let delta = if op == Opcode::Iadd {
+            delta_p.wrapping_add(c)
+        } else {
+            delta_p.wrapping_sub(c)
+        };
+        let delta_u = (delta as u64) & mask;
+        if delta_u == 0 {
+            let ures = self.func.dfg.first_result(u);
+            self.func.layout.remove_inst(u);
+            self.func.dfg.detach_inst_results(u);
+            self.func.dfg.change_to_alias(ures, qres);
+            *aliased = true;
+            return true;
+        }
+        let sh = 64 - bits;
+        let sdelta = ((delta_u << sh) as i64) >> sh;
+        let (new_op, imm) = if sdelta < 0 && sdelta != i64::MIN {
+            (Opcode::Isub, ((sdelta.wrapping_neg() as u64) & mask) as i64)
+        } else {
+            (Opcode::Iadd, delta_u as i64)
+        };
+        let ck = self.func.dfg.make_inst(InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm: imm.into(),
+        });
+        self.func.dfg.make_inst_results(ck, ty);
+        let ckv = self.func.dfg.first_result(ck);
+        self.func.layout.insert_inst(ck, u);
+        self.func.dfg.insts[u] = InstructionData::Binary {
+            opcode: new_op,
+            args: [qres, ckv],
+        };
+        true
+    }
+
     fn bump_remat(
         &mut self,
         x: crate::ir::Block,
