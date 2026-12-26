@@ -120,6 +120,7 @@ fn run_ilv(src: &str, sse2_only: bool) -> usize {
         fma: false,
         avx512bw: false,
         sse2_only,
+        ..WideCaps::BASE
     };
     run_loopvec(
         &mut f,
