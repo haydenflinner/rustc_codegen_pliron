@@ -2499,6 +2499,9 @@ fn avx2_wide_intrinsic_ok(n: &str, lane: u32) -> bool {
             | "pliron.vswizzle"
             | "pliron.vcvtt_s32"
             | "pliron.vsplat"
+            | "pliron.vconcat"
+            | "pliron.vextract_lo"
+            | "pliron.vextract_hi"
             | "pliron.vshl"
             | "pliron.vshr.u"
             | "pliron.vshr.s"
@@ -2577,7 +2580,12 @@ fn avx1_wide_op_ok(ctx: &Context, op: Ptr<Operation>, key: (TypeHandle, u64)) ->
     }
     if let Some(c) = Operation::get_op::<CallIntrinsicOp>(op, ctx) {
         let n = String::from(c.get_attr_llvm_intrinsic_name(ctx).unwrap().clone());
-        if n.starts_with("pliron.vshuffle.") || n == "pliron.vsplat" {
+        if n.starts_with("pliron.vshuffle.")
+            || matches!(
+                n.as_str(),
+                "pliron.vsplat" | "pliron.vconcat" | "pliron.vextract_lo" | "pliron.vextract_hi"
+            )
+        {
             return true;
         }
         return [
@@ -10092,6 +10100,15 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 .map(|x| if x.len() == 1 { x[0] } else { x[j] })
                 .collect()
         };
+        if name == "pliron.vconcat" && ops[0].len() == 1 && ops[1].len() == 1 && k == 2 {
+            return self.set(op, smallvec::smallvec![ops[0][0], ops[1][0]]);
+        }
+        if name == "pliron.vextract_lo" && ops[0].len() == 2 && k == 2 {
+            return self.set(op, smallvec::smallvec![ops[0][0]]);
+        }
+        if name == "pliron.vextract_hi" && ops[0].len() == 2 && k == 2 {
+            return self.set(op, smallvec::smallvec![ops[0][1]]);
+        }
         if let Some(hex) = name.strip_prefix("pliron.vshuffle.") {
             if hex.len() == 64 {
                 let mask = shuffle256_mask(hex);
@@ -10250,6 +10267,38 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     }
                 } else {
                     self.resize(a[0], t, false)
+                }
+            }
+            "pliron.vconcat" => {
+                let lo = if self.b.func.dfg.value_type(a[0]) == clt::I64X2 {
+                    a[0]
+                } else {
+                    self.bitcast_to(clt::I64X2, a[0])
+                };
+                let hi = if self.b.func.dfg.value_type(a[1]) == clt::I64X2 {
+                    a[1]
+                } else {
+                    self.bitcast_to(clt::I64X2, a[1])
+                };
+                let r = self.b.ins().x86_vconcat128(lo, hi);
+                if rt == clt::I64X4 {
+                    r
+                } else {
+                    self.bitcast_to(rt, r)
+                }
+            }
+            "pliron.vextract_lo" | "pliron.vextract_hi" => {
+                let v = if self.b.func.dfg.value_type(a[0]) == clt::I64X4 {
+                    a[0]
+                } else {
+                    self.bitcast_to(clt::I64X4, a[0])
+                };
+                let imm = u8::from(name == "pliron.vextract_hi");
+                let r = self.b.ins().x86_vextract128(v, imm);
+                if rt == clt::I64X2 {
+                    r
+                } else {
+                    self.bitcast_to(rt, r)
                 }
             }
             "pliron.vhigh_bits" => {

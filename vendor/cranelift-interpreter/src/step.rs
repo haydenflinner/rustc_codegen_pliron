@@ -1565,6 +1565,8 @@ where
         Opcode::X86VpshufdImm => unimplemented!("X86VpshufdImm"),
         Opcode::X86VshufpdImm => unimplemented!("X86VshufpdImm"),
         Opcode::X86VblendpdImm => unimplemented!("X86VblendpdImm"),
+        Opcode::X86Vconcat128 => unimplemented!("X86Vconcat128"),
+        Opcode::X86Vextract128 => unimplemented!("X86Vextract128"),
         Opcode::Blendv => unimplemented!("Blendv"),
         Opcode::X86Pmulhrsw => unimplemented!("X86Pmulhrsw"),
         Opcode::X86Pmaddubsw => unimplemented!("X86Pmaddubsw"),

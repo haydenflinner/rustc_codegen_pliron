@@ -71,3 +71,7 @@ opcodes can be declared. Changes, all in `src/shared/instructions.rs`:
   `a64_isb`): IEEE `minNum`/`maxNum` (`fminnm`/`fmaxnm`) on scalar and
   64/128-bit float vectors (`A64FNM`: `f16`/`f32`/`f64`, 1..8 lanes);
   produced only on aarch64.
+- `x86_vconcat128`/`x86_vextract128` (2026-12-26, `PLIRON_SIMD_VHALVES`; after
+  `a64_fmaxnm`): AVX 128-bit half concatenation (`(i64x2, i64x2) -> i64x4`,
+  `vinsertf128`) and half extraction (`(i64x4, imm8) -> i64x2`, 0-op low half /
+  `vextractf128` high half).

@@ -6544,3 +6544,10 @@ Adds inline 128-bit carryless multiply (`pclmulqdq` / `vpclmulqdq`) routed from
 `=0` off; `src/simd.rs`, `pliron-clif-lower/src/lower.rs`), replacing the
 out-of-line `__pliron_pliron_clmul64` stack-alloca stub. Test
 `pliron-clif-opt/tests/x64_pclmulqdq.rs`.
+
+## 2026-12-26: x64 AVX 128-bit half concat/extract (`PLIRON_SIMD_VHALVES`)
+
+`src/isa/x64/lower.isle`: lower `x86_vconcat128(lo, hi)` to `vinsertf128 $1`
+(folding a 128-bit memory operand on `hi` via `put_in_xmm_mem_128`), and
+`x86_vextract128(x, imm)` to a 0-instruction low-half alias (`imm == 0`) or
+`vextractf128 $1` (`imm & 1 == 1`). Test `pliron-clif-opt/tests/x64_vhalves.rs`.

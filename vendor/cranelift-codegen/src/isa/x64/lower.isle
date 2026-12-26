@@ -6158,6 +6158,16 @@
 (rule (lower (x86_vpshufd_imm $I32X8 x (u8_from_uimm8 imm)))
       (if-let true (use_avx2))
       (x64_vpshufd_yi x imm))
+;; PLIRON: AVX 128-bit half concat (`vinsertf128`) and extract (`lo` / `vextractf128`).
+(rule (lower (x86_vconcat128 _ lo hi))
+      (if-let true (has_avx))
+      (x64_vinsertf128_y (put_in_xmm lo) (put_in_xmm_mem_128 hi) 1))
+(rule 1 (lower (x86_vextract128 _ x (u8_from_uimm8 0)))
+      (if-let true (has_avx))
+      (put_in_xmm x))
+(rule (lower (x86_vextract128 _ x (u8_from_uimm8 imm)))
+      (if-let true (has_avx))
+      (x64_vextractf128_y (put_in_xmm x) (u8_and imm 1)))
 
 ;; A helper function to generate either the `pshufb` instruction or a libcall to
 ;; the `X86Pshufb` libcall. Note that the libcall is not exactly the most

@@ -1234,6 +1234,50 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     }
                     return Some(self.intrinsic(&sym, ret, &[a(0), a(1)]));
                 }
+                if pliron_cfg::env_is("PLIRON_SIMD_VHALVES", "1") {
+                    // 128 + 128 -> 256 half-aligned concatenation (`_mm256_set_m128i`,
+                    // `_mm256_castsi128_si256`): lower to `pliron.vconcat` instead of
+                    // scalar extract/insert chains.
+                    if self.exact_128(in_ty) && self.exact_256(ret) && ids.len() as u64 == 2 * n {
+                        let half_src = |slice: &[u64]| -> Option<pliron::value::Value> {
+                            if slice.iter().enumerate().all(|(j, &k)| k == j as u64) {
+                                Some(a(0))
+                            } else if slice.iter().enumerate().all(|(j, &k)| k == n + j as u64) {
+                                Some(a(1))
+                            } else {
+                                None
+                            }
+                        };
+                        let nu = n as usize;
+                        if let (Some(lo), Some(hi)) = (half_src(&ids[..nu]), half_src(&ids[nu..])) {
+                            return Some(self.intrinsic("pliron.vconcat", ret, &[lo, hi]));
+                        }
+                    }
+                    // 256 -> 128 half-aligned extraction (`_mm256_extracti128_si256`,
+                    // `_mm256_castsi256_si128`): lower to `pliron.vextract_{lo,hi}`.
+                    if self.exact_256(in_ty)
+                        && self.exact_128(ret)
+                        && n.is_multiple_of(2)
+                        && ids.len() as u64 == n / 2
+                    {
+                        let h = n / 2;
+                        let is_seq = |start: u64| {
+                            ids.iter().enumerate().all(|(j, &k)| k == start + j as u64)
+                        };
+                        if is_seq(0) {
+                            return Some(self.intrinsic("pliron.vextract_lo", ret, &[a(0)]));
+                        }
+                        if is_seq(h) {
+                            return Some(self.intrinsic("pliron.vextract_hi", ret, &[a(0)]));
+                        }
+                        if is_seq(n) {
+                            return Some(self.intrinsic("pliron.vextract_lo", ret, &[a(1)]));
+                        }
+                        if is_seq(n + h) {
+                            return Some(self.intrinsic("pliron.vextract_hi", ret, &[a(1)]));
+                        }
+                    }
+                }
                 let (xs, ys) = (self.arg_lanes(&args[0]), self.arg_lanes(&args[1]));
                 let mut out = Vec::new();
                 for k in ids {

@@ -4345,4 +4345,43 @@ pub(crate) fn define(
         .operands_in(&[Operand::new("x", A64FNM), Operand::new("y", A64FNM)])
         .operands_out(&[Operand::new("a", A64FNM)]),
     );
+    // PLIRON: AVX 128-bit half concatenation (`vinsertf128`) and extraction
+    // (`lo` / `vextractf128`) for 256-bit SIMD shuffles (`PLIRON_SIMD_VHALVES`).
+    // Appended at the end so all existing opcode numbers stay unchanged.
+    let I64x4_v = &TypeVar::new(
+        "I64x4_v",
+        "A SIMD vector type consisting of 4 lanes of 64-bit integers",
+        TypeSetBuilder::new()
+            .ints(64..64)
+            .simd_lanes(4..4)
+            .includes_scalars(false)
+            .build(),
+    );
+    ig.push(
+        Inst::new(
+            "x86_vconcat128",
+            r#"
+        AVX `vinsertf128`: concatenate two 128-bit vectors `(lo, hi)` into a
+        256-bit vector.
+            "#,
+            &formats.binary,
+        )
+        .operands_in(&[Operand::new("lo", I64x2), Operand::new("hi", I64x2)])
+        .operands_out(&[Operand::new("a", I64x4_v)]),
+    );
+    ig.push(
+        Inst::new(
+            "x86_vextract128",
+            r#"
+        AVX `vextractf128`: extract the low (`imm & 1 == 0`) or high
+        (`imm & 1 == 1`) 128-bit half of a 256-bit vector.
+            "#,
+            &formats.binary_imm8,
+        )
+        .operands_in(&[
+            Operand::new("x", I64x4_v),
+            Operand::new("imm", &imm.uimm8),
+        ])
+        .operands_out(&[Operand::new("a", I64x2)]),
+    );
 }
