@@ -701,6 +701,7 @@ pub fn selects(func: &mut Function) -> usize {
     let mut selconds: rustc_hash::FxHashSet<Value> = rustc_hash::FxHashSet::default();
     let implied = pliron_cfg::env_is("PLIRON_SELKNOWN_IMPL", "1");
     let kparam = implied && selknown_param();
+    let zero_truth = pliron_cfg::env_is("PLIRON_SELKNOWN2", "1");
     if pliron_cfg::env_is("PLIRON_SELKNOWN_COND", "1") {
         for &b in &blocks {
             for i in func.layout.block_insts(b) {
@@ -712,6 +713,15 @@ pub fn selects(func: &mut Function) -> usize {
     } else if selknown_vec() {
         vec_loop_conds(func, &cfg, &domtree, &mut selconds);
     }
+    let is_zero_const = |v: Value| -> bool {
+        let Some(k) = iconst(func, v) else { return false };
+        let bits = func.dfg.value_type(v).bits();
+        if bits == 0 || bits > 64 {
+            return false;
+        }
+        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        (k as u64 & mask) == 0
+    };
     for &b in &blocks {
         // Dominating branch: its single-predecessor successors.
         if let Some(t) = func.layout.last_inst(b)
@@ -728,6 +738,15 @@ pub fn selects(func: &mut Function) -> usize {
                             // `ne` true and taken: differs. `ne` false and not taken: differs.
                             Some((x, y, ne)) => {
                                 facts.push(((x, y), ne == taken, s));
+                                // `icmp ne/eq x, 0` also decides the truthiness of `x` itself
+                                // for `select x, a, b` in `s`'s dominated region.
+                                if zero_truth {
+                                    if is_zero_const(y) {
+                                        cfacts.push((x, ne == taken, s));
+                                    } else if is_zero_const(x) {
+                                        cfacts.push((y, ne == taken, s));
+                                    }
+                                }
                                 if implied && ne == taken {
                                     sel_implied(func, &cfg, x, y, s, &mut cfacts, 8);
                                     sel_implied(func, &cfg, y, x, s, &mut cfacts, 8);

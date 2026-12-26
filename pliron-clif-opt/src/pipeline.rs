@@ -5407,6 +5407,31 @@ fn s_selknown(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_selknown2(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let has_sel = p.clctx.func.layout.blocks().any(|b| {
+        p.clctx.func.layout.block_insts(b).any(|i| {
+            matches!(
+                p.clctx.func.dfg.insts[i],
+                InstructionData::Ternary {
+                    opcode: Opcode::Select,
+                    ..
+                }
+            )
+        })
+    });
+    if !has_sel {
+        return 0;
+    }
+    let k = crate::edgeknown::selects(&mut p.clctx.func);
+    if k > 0 {
+        an.invalidate(&p.clctx.func);
+        if p.dump {
+            p.dump("selknown2");
+        }
+    }
+    k
+}
+
 fn s_x64_loadsink(p: &mut Pipe, an: &mut Analysis) -> usize {
     if !p.target.is_x64() {
         return 0;
@@ -7869,6 +7894,9 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // edges into its header, and the header's own first test of the
         // carried value is then decided (regex `InstPtrs::next`).
         step("edgeknown", "edgeknown", Gate::Env("PLIRON_EDGEKNOWN"), s_edgeknown).needs(shape::MULTI),
+        // Late select folding after `looprot2`/`edgeknown` exposed `brif (icmp ne x, 0)`
+        // dominating `select x, a, b` (e.g. Rust `StepBy::next`). Opt-in: `PLIRON_SELKNOWN2=1`.
+        step("selknown2", "edgeknown", Gate::OptIn("PLIRON_SELKNOWN2"), s_selknown2).needs(shape::CONDBR),
         // The late refold expressed walked pointers as `base + idx`;
         // their exit tests still compare `base + idx + 1` with `base +
         // len`.
