@@ -164,6 +164,17 @@ pub const DEFAULT_ON: &[&str] = &[
     // zstd -0.02M). Off switches: `=0` (`PLIRON_INLINE_DROPLIM=64` prior cap).
     "PLIRON_X64_ATOMIC_ORDER",
     "PLIRON_MASK01_NICHE",
+    // 2026-12-26 (`docs/history/2026-12-26-wasm-simd.md`): flatten small pure
+    // short-circuit cascades in `ifconv2` (gated on `p.simd && p.flags.loopvec`)
+    // and vectorize first-order recurrences (`p_{i+1} = lane_expr(i)`) in
+    // `loopvec` via 128-bit `shuffle`. wasm32 SIMD `k_split_ws` 2.09x -> 0.34x
+    // (6.4x faster, geomean 0.606x -> 0.570x, 0 mismatches), smoke+std 8,581
+    // fns 0 bad under `PLIRON_VERIFY=full`, native `zstd` 0.9937x clean,
+    // scalar wasm32 untouched (`p.simd == false`). Tests
+    // `cascade_flattens_nested_pure_loop` and
+    // `for_param_vectorizes_word_count_and_delta`. Off switches: `=0`.
+    "PLIRON_IFCONV_CASCADE",
+    "PLIRON_VEC_FOR",
     // 2026-12-26 (`docs/history/2026-12-26-wasm-simd.md`): reject `loopvec`
     // candidates that combine strided lane-gather stream(s) (`splat` +
     // `insertlane`) with ordered scalar-fold reduction(s) (`extractlane` +
