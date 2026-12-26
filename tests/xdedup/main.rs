@@ -21,20 +21,26 @@ pub mod common {
         while i < 16 {
             let t = x.rotate_left(((i.wrapping_mul(5).wrapping_add(k)) & 63) as u32);
             acc ^= t.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            if acc & 15 == 0 {
-                x = x.wrapping_add(acc >> 17);
-            } else if acc & 15 == 5 {
-                x = x.wrapping_sub(i.wrapping_mul(31));
-            } else if acc & 15 == 9 {
-                x = x.rotate_right(11) ^ k;
-            } else {
-                x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-            }
-            if i == k {
-                acc = acc.wrapping_add(x ^ 0x1234_5678_9abc_def0);
+            match acc & 7 {
+                0 => x = x.wrapping_add(acc >> 17),
+                1 => x = x.wrapping_sub(i.wrapping_mul(31)),
+                2 => x = x.rotate_right(11) ^ k,
+                3 => acc = acc.wrapping_add(t ^ 0x1234_5678_9abc_def0),
+                4 => x = x.wrapping_mul(0xff51_afd7_ed55_8ccd).rotate_left(13),
+                5 => acc = acc.rotate_right(7).wrapping_sub(x),
+                6 => {
+                    x ^= acc.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+                    if i == k {
+                        acc ^= std::hint::black_box(x);
+                    }
+                }
+                _ => x = x.wrapping_mul(0x94d0_49bb_1331_11eb),
             }
             if x == 0xdead_beef {
                 return std::hint::black_box(acc.wrapping_add(1));
+            }
+            if acc == 0xcafe_babe {
+                return std::hint::black_box(x.wrapping_add(k));
             }
             i += 1;
         }
@@ -65,7 +71,7 @@ pub mod common {
 }
 
 macro_rules! cgu_mod {
-    ($m:ident, $c:expr, $k:expr, $n:expr) => {
+    ($m:ident, $c:expr, $k:expr, $n:expr, $drop_tag:ident) => {
         pub mod $m {
             #[inline(never)]
             pub fn filler(v: &mut [u64]) -> u64 {
@@ -87,34 +93,52 @@ macro_rules! cgu_mod {
 
             #[inline(never)]
             pub fn call_const(sel: usize) -> u64 {
-                let mut vec = Vec::with_capacity(sel + 3);
-                vec.push(crate::common::shared_work($c, $k));
-                vec.push(crate::common::shared_work($c, $k + 1));
-                vec.push(crate::common::shared_work($c, $k + 2));
-                vec.push(crate::common::shared_work($c, $k + 3));
-                let p = crate::common::shared_pair($c, $k);
-                let mut h = p[0] ^ p[1] ^ p[2] ^ p[3];
-                for x in vec {
-                    h ^= crate::common::sink(x);
+                #[cfg(not(all(drop_first, $drop_tag)))]
+                {
+                    let mut vec = Vec::with_capacity(sel + 3);
+                    vec.push(crate::common::shared_work($c, $k));
+                    vec.push(crate::common::shared_work($c, $k + 1));
+                    vec.push(crate::common::shared_work($c, $k + 2));
+                    vec.push(crate::common::shared_work($c, $k + 3));
+                    let mut names = Vec::with_capacity(sel + 2);
+                    names.push(format!("{}-{sel}", $c));
+                    names.push(format!("{}-{}", $k, sel + 1));
+                    let p = crate::common::shared_pair($c, $k);
+                    let mut h = p[0] ^ p[1] ^ p[2] ^ p[3] ^ names.iter().map(|s| s.len() as u64).sum::<u64>();
+                    for x in vec {
+                        h ^= crate::common::sink(x);
+                    }
+                    h
                 }
-                h
+                #[cfg(all(drop_first, $drop_tag))]
+                {
+                    let _ = sel;
+                    crate::common::sink($c ^ $k)
+                }
             }
 
             #[inline(never)]
             pub fn call_dyn(x: u64) -> u64 {
-                let r1 = crate::common::shared_work(x, $k);
-                let r2 = crate::common::shared_work(x.wrapping_add(5), $k + 4);
-                let p = crate::common::shared_pair(x, r1);
-                crate::common::sink(r1 ^ r2 ^ p[0] ^ p[2])
+                #[cfg(not(all(drop_first, $drop_tag)))]
+                {
+                    let r1 = crate::common::shared_work(x, $k);
+                    let r2 = crate::common::shared_work(x.wrapping_add(5), $k + 4);
+                    let p = crate::common::shared_pair(x, r1);
+                    crate::common::sink(r1 ^ r2 ^ p[0] ^ p[2])
+                }
+                #[cfg(all(drop_first, $drop_tag))]
+                {
+                    crate::common::sink(x ^ $k)
+                }
             }
         }
     };
 }
 
-cgu_mod!(m_a, 42u64, 1u64, 1);
-cgu_mod!(m_b, 99u64, 2u64, 3);
-cgu_mod!(m_c, 77u64, 3u64, 5);
-cgu_mod!(m_d, 123u64, 4u64, 7);
+cgu_mod!(m_a, 42u64, 1u64, 1, drop_a);
+cgu_mod!(m_b, 99u64, 2u64, 3, drop_b);
+cgu_mod!(m_c, 77u64, 3u64, 5, drop_c);
+cgu_mod!(m_d, 123u64, 4u64, 7, drop_d);
 
 fn main() {
     let n = std::env::args().count() + 4;

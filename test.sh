@@ -2100,6 +2100,38 @@ t_xdedup() {
   PLIRON_REPART=0 PLIRON_XDEDUP=1 PLIRON_CACHE_DIR="$d/cache" \
     rustc $BE --edition 2021 -O -C codegen-units=8 tests/xdedup/main.rs --extern dep="$d/libdep.rlib" -o "$d/legacy$exe" 2>"$d/legacy.log" || return 1
   "$d/legacy$exe" | diff --strip-trailing-cr - "$d/expected" || return 1
+
+  # Must-fail cache-key probe: dropping the adopt digest from key B
+  # (`PLIRON_UNSAFE_CGUCACHE_NODIGEST=1`) lets a non-owner replay a stale Import
+  # when the earlier owner stops surviving (leaving 0 owners and failing
+  # `verify_crate`). Normal `PLIRON_XDEDUP=1` must pass every edit and match
+  # stock.
+  mkdir -p "$d/cache-nodig" "$d/cache-ok"
+  PLIRON_XDEDUP=1 PLIRON_REPART=0 PLIRON_UNSAFE_CGUCACHE_NODIGEST=1 PLIRON_CACHE_DIR="$d/cache-nodig" \
+    rustc $BE --edition 2021 -O -C codegen-units=8 tests/xdedup/main.rs --extern dep="$d/libdep.rlib" -o "$d/nd-base$exe" 2>"$d/nd-base.log" || return 1
+  PLIRON_XDEDUP=1 PLIRON_REPART=0 PLIRON_CACHE_DIR="$d/cache-ok" \
+    rustc $BE --edition 2021 -O -C codegen-units=8 tests/xdedup/main.rs --extern dep="$d/libdep.rlib" -o "$d/ok-base$exe" 2>"$d/ok-base.log" || return 1
+  local tag nodig_failed=0
+  for tag in drop_a drop_b drop_c drop_d; do
+    rustc --edition 2021 -O -C codegen-units=8 --cfg drop_first --cfg "$tag" \
+      tests/xdedup/main.rs --extern dep="$d/libdep-stock.rlib" -o "$d/nd-stock-$tag$exe" 2>/dev/null || return 1
+    PLIRON_XDEDUP=1 PLIRON_REPART=0 PLIRON_CACHE_DIR="$d/cache-ok" \
+      rustc $BE --edition 2021 -O -C codegen-units=8 --cfg drop_first --cfg "$tag" \
+      tests/xdedup/main.rs --extern dep="$d/libdep.rlib" -o "$d/ok-$tag$exe" 2>"$d/ok-$tag.log" || return 1
+    "$d/nd-stock-$tag$exe" >"$d/exp-$tag" || return 1
+    "$d/ok-$tag$exe" | diff --strip-trailing-cr - "$d/exp-$tag" || return 1
+    if ! PLIRON_XDEDUP=1 PLIRON_REPART=0 PLIRON_UNSAFE_CGUCACHE_NODIGEST=1 PLIRON_CACHE_DIR="$d/cache-nodig" \
+      rustc $BE --edition 2021 -O -C codegen-units=8 --cfg drop_first --cfg "$tag" \
+      tests/xdedup/main.rs --extern dep="$d/libdep.rlib" -o "$d/nd-$tag$exe" 2>"$d/nd-$tag.log"; then
+      if grep -q 'PLIRON_XDEDUP election verifier FAILED' "$d/nd-$tag.log"; then
+        nodig_failed=1
+      fi
+    fi
+  done
+  [ "$nodig_failed" = 1 ] || {
+    echo "xdedup: PLIRON_UNSAFE_CGUCACHE_NODIGEST=1 did not fail verifier on any owner-drop edit" >&2
+    return 1
+  }
 }
 
 t_cacheident() {
