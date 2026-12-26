@@ -560,12 +560,12 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         crate::pliron_x64_knob(&ON, "PLIRON_MASKZX")
     }
 
-    /// PLIRON (`PLIRON_X64_ZEXT_BITOPS=1`, opt-in): `uextend.i64` of 32-bit
-    /// `ctz`/`ctz_nonzero`/`clz`/`popcnt`/`bswap` needs no `movl`.
+    /// PLIRON (`PLIRON_X64_ZEXT_BITOPS`, default on, `=0` off): `uextend.i64`
+    /// of 32-bit `ctz`/`ctz_nonzero`/`clz`/`popcnt`/`bswap` needs no `movl`.
     #[inline]
     fn pliron_x64_zext_bitops(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_ZEXT_BITOPS").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_ZEXT_BITOPS").is_none_or(|v| v != "0"))
     }
 
     /// PLIRON (`PLIRON_X64_PACKUSDW`, default on, `=0` disables): use the
@@ -2071,7 +2071,7 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
 
     fn pliron_x64_vpandn_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_VPANDN").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_VPANDN").is_none_or(|v| v != "0"))
     }
 
     fn pliron_vec_xor_all_ones(&mut self, val: Value) -> Option<Value> {
@@ -3525,12 +3525,12 @@ fn pliron_x64_test_narrow() -> bool {
     *ON.get_or_init(|| std::env::var_os("PLIRON_X64_TEST_NARROW").is_none_or(|v| v != "0"))
 }
 
-/// PLIRON (`PLIRON_X64_VPBROADCAST_CONST=1`, opt-in): constant-pool byte
-/// amode for `vpbroadcastb ymm/xmm, byte ptr [rip+disp]` instead of
+/// PLIRON (`PLIRON_X64_VPBROADCAST_CONST`, default on, `=0` off): constant-pool
+/// byte amode for `vpbroadcastb ymm/xmm, byte ptr [rip+disp]` instead of
 /// `mov r, imm; vmovq xmm, r; vpbroadcastb`.
 fn pliron_x64_vpbroadcast_const_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("PLIRON_X64_VPBROADCAST_CONST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("PLIRON_X64_VPBROADCAST_CONST").is_none_or(|v| v != "0"))
 }
 
 fn pliron_test_eff_mask(ty: Type, src: &GprMemImm) -> Option<u64> {

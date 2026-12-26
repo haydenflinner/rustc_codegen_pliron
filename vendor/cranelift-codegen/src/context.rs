@@ -290,7 +290,13 @@ impl Context {
         // `tls_value`/`symbol_value`/`func_addr` out of the loop its
         // only uses sit in, buying it a loop-spanning live range (and
         // regalloc2 boundary moves on every region crossing).
-        self.remat_sink(isa.triple().architecture == target_lexicon::Architecture::X86_64);
+        // Default off on x86-64 too since 2026-12-26 (`PLIRON_REMATSINK=1`
+        // restores sinking): with `PLIRON_ELABKEEP_SYM` keeping lookup-table
+        // bases hoisted, sinking `symbol_value` into every use block in a
+        // loop emitted duplicate `leaq (%rip)` per iteration (`httparse`
+        // x86-64 -2.12M alone, -5.24M with `BUNROLL_REL`; `image` -0.74M,
+        // `tokio` -0.12M; 10/10 popular crates within +0.01%).
+        self.remat_sink(false);
         let is_windows = isa.triple().operating_system == target_lexicon::OperatingSystem::Windows;
         crate::machinst::vcode::PLIRON_SPLIT_BLOCK.with(|c| c.set(None));
         crate::machinst::vcode::PLIRON_SPLIT_SRET.with(|c| *c.borrow_mut() = None);
@@ -311,7 +317,7 @@ impl Context {
             static X64_CONST_EDGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if opt_level != OptLevel::None
                 && *X64_CONST_EDGE
-                    .get_or_init(|| std::env::var("PLIRON_X64_CONST_EDGE").as_deref() == Ok("1"))
+                    .get_or_init(|| std::env::var("PLIRON_X64_CONST_EDGE").as_deref() != Ok("0"))
             {
                 static X64_EXIT_CONST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 if *X64_EXIT_CONST

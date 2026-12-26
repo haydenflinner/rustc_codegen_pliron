@@ -531,15 +531,16 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
     /// 22-instruction runtime variable shift (`httparse` `1u128 << 11` / `15`).
     fn pliron_i128_const_shift_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_I128_CONST_SHIFT").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_I128_CONST_SHIFT").as_deref() != Ok("0"))
     }
 
-    /// PLIRON (`PLIRON_I128_BAND_UEXT=1`, opt-in): narrow `band.i128` with a
-    /// zero-upper-64 operand (`uextend.i128` or `iconcat lo, 0`) to a 64-bit
-    /// `band.i64`, and cancel matching zero-upper-64 `eq`/`ne` comparisons.
+    /// PLIRON (`PLIRON_I128_BAND_UEXT`, default on, `=0` off): narrow
+    /// `band.i128` with a zero-upper-64 operand (`uextend.i128` or
+    /// `iconcat lo, 0`) to a 64-bit `band.i64`, and cancel matching
+    /// zero-upper-64 `eq`/`ne` comparisons.
     fn pliron_i128_band_uext_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_I128_BAND_UEXT").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_I128_BAND_UEXT").as_deref() != Ok("0"))
     }
 
     fn pliron_i128_shl_half(&mut self, lo: u64, hi: u64, amt: u64, want_hi: bool) -> u64 {

@@ -6182,6 +6182,57 @@ materialized `icmp ne (band x, 2^k), 0` (and its `uextend`) to a single
 since 2026-12-26 (`PLIRON_A64_BIT_TST=0` off): tokio -0.41M alone (-0.60M
 combined with `PLIRON_A64_BIT_UBFX`).
 
+### `PLIRON_I128_CONST_SHIFT`: constant-fold `i128` shifts in egraph
+
+`opts.rs` (`pliron_i128_const_shift_on`, `pliron_i128_shl_half`,
+`pliron_i128_ushr_half`, `pliron_mask_ty_u64`), `opts/pliron.isle` (4 flat
+`ishl`/`ushr` `$I128` rules for `uextend` and `iconcat` constant pairs).
+Test `pliron-clif-opt/tests/i128_const_shift.rs`. Keyed in
+`stepcache.rs::VENDOR_KNOBS`. Default on since 2026-12-26 (`=0` off):
+httparse x86-64 -16.46M alone (drops 44-insn runtime `shl_i128` block and
+all 6 `cmove`s).
+
+### `PLIRON_I128_BAND_UEXT`: narrow zero-upper-64 `band.i128` and `eq`/`ne`
+
+`opts.rs` (`pliron_i128_band_uext_on`), `opts/pliron.isle` (subsuming
+`band.i128` rules for `uextend.i128` / `iconcat _, 0` and matching `eq`/`ne`
+cancellations). Test `pliron-clif-opt/tests/i128_band_uext.rs`. Keyed in
+`stepcache.rs::VENDOR_KNOBS`. Default on since 2026-12-26 (`=0` off):
+httparse x86-64 -6.52M (eliminates `std::is_x86_feature_detected!` `i128`
+constants live across `callq match_header_value_vectored`).
+
+### `PLIRON_X64_VPBROADCAST_CONST`: memory-operand `vpbroadcastb` for constants
+
+`isa/x64/lower.isle` (priority 7 `splat $I8X16`, priority 9 `splat $I8X32`),
+`isa/x64/lower/isle.rs` (`pliron_x64_vpbroadcast_const_on`,
+`pliron_x64_const_byte_amode`). Test
+`pliron-clif-opt/tests/x64_vpbroadcast_const.rs`. Default on since
+2026-12-26 (`=0` off): httparse x86-64 -3.70M alone (4 `vpbroadcastb (%rip)`
+instead of 12 `mov; vmovq; vpbroadcastb` insns).
+
+### `PLIRON_X64_VPANDN`: AVX2 256-bit `vpandn` for `band(bnot/bxor(-1), x)`
+
+`isa/x64/lower.isle` (priorities 27–32), `isa/x64/lower/isle.rs`
+(`pliron_x64_vpandn_on`, `pliron_vec_xor_all_ones` peeling `Bitcast`
+`LoadNoOffset`). Test `pliron-clif-opt/tests/x64_vpandn.rs`. Default on since
+2026-12-26 (`=0` off): httparse x86-64 -2.12M alone (eliminates `vpxor` and
+the `0xff` broadcast in `avx2::match_header_value_vectored`).
+
+### `PLIRON_X64_ZEXT_BITOPS`: omit `movl` after 32-bit bitops and `bswap`
+
+`isa/x64/inst.isle` (`value32_zeros_upper32` for `ctz`, `ctz_nonzero`,
+`clz`, `popcnt`, `bswap` `$I32`), `isa/x64/lower/isle.rs`
+(`pliron_x64_zext_bitops`). Test `pliron-clif-opt/tests/x64_zext_bitops.rs`.
+Default on since 2026-12-26 (`=0` off): httparse x86-64 -0.68M alone.
+
+### `PLIRON_X64_CONST_EDGE` default-on, `PLIRON_REMATSINK` default-off
+
+`context.rs`: `PLIRON_X64_CONST_EDGE` defaults on (`=0` off) and
+`remat_sink` defaults off on x86-64 too (`PLIRON_REMATSINK=1` restores
+sinking). Combined with `PLIRON_BUNROLL_REL` and the five rules above:
+httparse x86-64 `170.54M -> 127.26M` (`1.3643x -> 1.0181x`, -43.28M),
+9/10 popular crates flat or better (`csv` +0.04M = +0.008%).
+
 - `a64_fminnm`/`a64_fmaxnm` (`PLIRON_A64_FMINMAXNM`, opt-in, 2026-12-26):
   aarch64 `FPUOp2::{MaxNm,MinNm}` and `VecALUOp::{Fmaxnm,Fminnm}` lowering
   `a64_fmaxnm`/`a64_fminnm` to single `fmaxnm`/`fminnm` instructions on scalar

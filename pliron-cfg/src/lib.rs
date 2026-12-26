@@ -712,6 +712,12 @@ pub const DEFAULT_ON: &[&str] = &[
     // `PLIRON_CMPCANCEL_SUB=0`, `PLIRON_BUNROLL_UB=0`.
     "PLIRON_CMPCANCEL_SUB",
     "PLIRON_BUNROLL_UB",
+    // 2026-12-26: bounded unroll of relative pointer/value IVs (`base + off`
+    // under `eq`/`ne`, exact in modular arithmetic), late round after
+    // `looprot2`. httparse x86-64 -10.34M alone (8-byte TOKEN_MAP loop
+    // unrolls into straight-line shrq+testb); 10/10 popular crates flat or
+    // better. Off switch: `PLIRON_BUNROLL_REL=0`.
+    "PLIRON_BUNROLL_REL",
     // 2026-12-21: on wasm `-O` (`small && hot > 1`), raise the cold inline
     // threshold from `limit.min(160)` to `limit.min(320)` and exempt from
     // `loopy` when a callee has `ci.nwarm == 0` (only cold/panic callees),

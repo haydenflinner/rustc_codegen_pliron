@@ -815,7 +815,7 @@ column; instructions take the minimum over rounds.
 | arrow (polars slot) | 1.355x (1.132x⋄, **1.058x**❖) | 1.010x (0.942x⋄, **0.905x**❖) | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, 1.267x‖, 1.175x⋄, 1.095x⋄, 1.091x‡‡, **1.0325x**❖) |
 | csv | 1.093x | 0.984x | 1.097x (**1.036x**‡‡) |
 | sha2 | 1.511x (**1.013x**★) | 1.016x (1.021x★, wall **0.970x**★) | 1.250x (**0.9849x**★) |
-| httparse | 1.173x (**1.016x**✦) | 0.943x (**0.768x**✦) | 1.187x (**1.028x**✦) |
+| httparse | 1.173x (**1.016x**✦) | 0.943x (**0.768x**✦) | 1.187x (**1.028x**✦; x86-64: 1.364x → **1.018x**◈) |
 | tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, 1.0809x♭, 1.077x‡‡, 1.033x§§, **1.029x**¶¶) |
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
@@ -1108,6 +1108,20 @@ remaining exit merge's `brif` to `jump` (-4.44M). 10/10 popular crates flat or
 better, checksums equal, `smoke`+`std` 8,581 fns 0 bad under
 `PLIRON_VERIFY=full`. Remaining +2.84M is largely `TOKEN_MAP`/`HEADER_VALUE_MAP`
 GOT loads deliberately capped by `PLIRON_ELABKEEP_SYMLIM=256`.
+
+◈ 2026-12-26 (`docs/history/2026-12-26-httparse-x64.md`): `httparse` x86-64
+exact callgrind (`big-vps`, self counts, setup excluded) **1.3643x -> 1.0181x**
+(`170.54M -> 127.26M` vs LLVM `125.00M`, **-43.28M** / **-95.0%** of gap;
+`avx2::match_header_value_vectored` now `-1.20M` below LLVM,
+`avx2::match_uri_vectored` `-0.26M` below LLVM), via default-on
+`PLIRON_I128_CONST_SHIFT` (-16.46M solo), `PLIRON_BUNROLL_REL` (-10.34M solo),
+`PLIRON_I128_BAND_UEXT` (-6.52M combined), `PLIRON_X64_VPBROADCAST_CONST`
+(-3.70M solo), `PLIRON_X64_VPANDN` (-2.12M solo), `PLIRON_X64_ZEXT_BITOPS`
+(-0.68M solo), `PLIRON_X64_CONST_EDGE` (-3.16M combined), and
+`PLIRON_REMATSINK` default off (-2.12M solo, -5.24M with `BUNROLL_REL`;
+`=1` restores). 9/10 popular crates flat or better on x86-64 (`ripgrep`
+`-0.41M`, `image` `-0.74M`, `tokio` `-0.16M`, `zstd` `0.00M`, `csv` `+0.04M`
+= `+0.008%`), 60/60 checksums equal.
 
 ‡‡ 2026-12-26 (`docs/history/2026-12-26-csv-attrib.md`): csv attributed at
 1.0982x (572.22M vs 521.05M, +51.18M; 75.8% in `<csv_core::reader::Reader>::read_record`).
