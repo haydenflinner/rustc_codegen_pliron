@@ -132,11 +132,6 @@ fn make_u16_to_u32_widen_clif() -> String {
 }
 
 fn run_slp(clif: &str) -> Function {
-    if std::env::var_os("PLIRON_SLP_WIDEN2").is_none() {
-        // SAFETY: `PLIRON_SLP_WIDEN2=0` overrides this to verify the test
-        // fails without the transform.
-        unsafe { std::env::set_var("PLIRON_SLP_WIDEN2", "1"); }
-    }
     let mut f = parse_functions(clif).unwrap().remove(0);
     let mut an = Analysis::default();
     let na = FxHashSet::default();

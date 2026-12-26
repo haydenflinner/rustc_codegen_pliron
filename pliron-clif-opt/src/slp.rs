@@ -125,11 +125,12 @@ impl Uses<'_> {
 /// Max recursion depth when packing operand trees.
 const MAX_DEPTH: usize = 16;
 
-/// `PLIRON_SLP_WIDEN2` (opt-in): pack 32-byte (2-vector) contiguous store
-/// groups (`16x i16`, `8x i32`, `4x i64`) whose operand trees widen a 128-bit
-/// narrow vector (`uextend`/`sextend` from `i8x16`/`i16x8`/`i32x4`, including
-/// `popcnt.i8x16`) into one narrow vector tree + `uwiden_low`/`uwiden_high`
-/// (or `swiden_*`) feeding two 128-bit vector stores.
+/// `PLIRON_SLP_WIDEN2` (default on since 2026-12-26, `=0` off): pack 32-byte
+/// (2-vector) contiguous store groups (`16x i16`, `8x i32`, `4x i64`) whose
+/// operand trees widen a 128-bit narrow vector (`uextend`/`sextend` from
+/// `i8x16`/`i16x8`/`i32x4`, including `popcnt.i8x16`) into one narrow vector
+/// tree + `uwiden_low`/`uwiden_high` (or `swiden_*`) feeding two 128-bit
+/// vector stores.
 fn slp_widen2_on() -> bool {
     pliron_cfg::env_is("PLIRON_SLP_WIDEN2", "1")
 }

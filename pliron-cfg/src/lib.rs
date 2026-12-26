@@ -221,6 +221,21 @@ pub const DEFAULT_ON: &[&str] = &[
     // checksums equal, smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`.
     // Test `latch_eq_inv.rs`. Off switch: `PLIRON_LATCH_EQ_INV=0`.
     "PLIRON_LATCH_EQ_INV",
+    // 2026-12-26 (`docs/history/2026-12-26-arrow-round2.md`): `SLP_WIDEN2`
+    // extends store-seeded SLP (`slp.rs`) to pack 32-byte (2-vector)
+    // contiguous store groups (`16x i16`, `8x i32`, `4x i64`) whose trees
+    // widen a 128-bit narrow vector (`uextend`/`sextend` from `i8x16`/`i16x8`/
+    // `i32x4`, including `popcnt.i8x16`) into one narrow vector tree +
+    // `uwiden_low`/`uwiden_high` (or `swiden_*`) feeding two 128-bit vector
+    // stores (AArch64 `uaddw`/`uaddw2` + `cnt.16b`), and adds a lazy
+    // non-escaping stack-slot reachability proof (`slot_disjoint_from_ptr`)
+    // covering local slots scanned by loop-carried pointer params. arrow
+    // exact: `UnalignedBitChunk::count_ones` 1.74M -> 74k (-1.67M, 23.6x),
+    // total 145.80M -> 144.11M (1.0469x -> 1.0347x); 9/9 popular crates flat
+    // or better (`image` -0.48M), checksums equal, smoke+std 8,581 fns 0 bad
+    // under `PLIRON_VERIFY=full`. Test `slp_widen2.rs`.
+    // Off switch: `PLIRON_SLP_WIDEN2=0`.
+    "PLIRON_SLP_WIDEN2",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`
