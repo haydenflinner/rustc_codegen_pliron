@@ -1635,10 +1635,16 @@ fn try_forward_sret(
             let mut hits: Vec<Ptr<Operation>> = Vec::new();
             let mut over = false;
             // One lookup per op: `true` for a `dst` marker, `false` for a
-            // writer (a marker is never a writer).
+            // writer that alone covers all of `[0, n)`. Partial writers must
+            // NOT cut the scan: an earlier writer to other bytes may sit
+            // ahead of a `dst` marker (`syn::pat::parsing::multi_pat_impl`:
+            // `^entry` stores bytes `[56, 64)`, `^tail` starts `dst`'s
+            // lifetime and writes `[0, 56)` before copying `[0, 64)`).
             let mut stop: FxHashMap<Ptr<Operation>, bool> = FxHashMap::default();
-            for &w in &wset {
-                stop.insert(w, false);
+            for &(w, lo, hi) in &writers {
+                if lo == 0 && hi >= n {
+                    stop.insert(w, false);
+                }
             }
             for &d in &dmarks {
                 stop.insert(d, true);
@@ -1671,6 +1677,52 @@ fn try_forward_sret(
                 if !cut {
                     stack.extend(b.preds(ctx).into_iter().map(|p| (p, None)));
                 }
+            }
+            // Filter out markers that no writer can actually reach (e.g.
+            // `lifetime.start(dst); w_part1; w_part2; copy` outside a loop),
+            // so skipping partial writers above does not drop valid bounds.
+            if !over && !hits.is_empty() {
+                let mut wstack: Vec<(Ptr<BasicBlock>, Option<Ptr<Operation>>)> = Vec::new();
+                let mut wseen: FxHashSet<(Ptr<BasicBlock>, Option<Ptr<Operation>>)> =
+                    FxHashSet::default();
+                let mut true_hits: Vec<Ptr<Operation>> = Vec::new();
+                'wcheck: for h in hits {
+                    wstack.clear();
+                    wseen.clear();
+                    if let Some(hb) = h.deref(ctx).get_parent_block() {
+                        wstack.push((hb, Some(h)));
+                    }
+                    let mut reached = false;
+                    while let Some((b, upto)) = wstack.pop() {
+                        if !wseen.insert((b, upto)) {
+                            continue;
+                        }
+                        ops.clear();
+                        b.deref(ctx).extend_vec(ctx, &mut ops);
+                        let end = upto
+                            .and_then(|u| ops.iter().position(|&o| o == u))
+                            .unwrap_or(ops.len());
+                        for &o in ops[..end].iter().rev() {
+                            steps += 1;
+                            if steps > 8192 {
+                                over = true;
+                                break 'wcheck;
+                            }
+                            if wset.contains(&o) {
+                                reached = true;
+                                break;
+                            }
+                        }
+                        if reached {
+                            break;
+                        }
+                        wstack.extend(b.preds(ctx).into_iter().map(|p| (p, None)));
+                    }
+                    if reached {
+                        true_hits.push(h);
+                    }
+                }
+                hits = true_hits;
             }
             if over || !hits.is_empty() {
                 // `PLIRON_MEMCPYOPT_MOVEMARK=1` (opt-in): the usual shape
@@ -3878,6 +3930,12 @@ mod tests {
                 if Operation::is_op::<AllocaOp>(o, &ctx) {
                     st.allocas.insert(o.deref(&ctx).get_result(&ctx, 0), (8, 8));
                 }
+                if Operation::is_op::<GetElementPtrOp>(o, &ctx) {
+                    st.consts.insert(
+                        o.deref(&ctx).get_operand(&ctx, 1),
+                        crate::state::ConstVal::Bits(4),
+                    );
+                }
                 if Operation::is_op::<CallIntrinsicOp>(o, &ctx) {
                     if o.deref(&ctx).get_num_operands() == 2 {
                         st.intrinsics.insert(o, "llvm.lifetime.start".to_string());
@@ -3966,6 +4024,39 @@ mod tests {
     fn dst_marker_before_writer_kept() {
         let n = dst_markers_after_forward(&format!("{LT}            llvm.store *tmp <- v;\n{MC}"));
         assert_eq!(n, 1);
+    }
+
+    /// Regression for the `syn::pat::parsing::multi_pat_impl` miscompile
+    /// (`cssparser-macros` L522 / proc_macro UAF): an early partial write
+    /// in `^entry` (`[4, 8)`) sits ahead of `lifetime.start(dst)` in
+    /// `^tail`, while a second partial write (`[0, 4)`) sits between the
+    /// marker and the copy. Walking backward from the copy must not stop
+    /// at the partial writer `[0, 4)` and miss the marker between `[4, 8)`
+    /// and the copy.
+    #[test]
+    fn dst_marker_between_early_and_partial_writers_dropped() {
+        TEST_MOVEMARK.with(|c| c.set(Some(false)));
+        let n = dst_markers_after_forward(&format!(
+            "            four = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;\n            v32 = llvm.constant <builtin.integer <7: i32>> : builtin.integer i32;\n            p4 = llvm.gep <builtin.integer i8> (tmp, four)[OperandIdx(1)] : llvm.ptr (0);\n            llvm.store *p4 <- v32;\n            llvm.br ^tail()\n          ^tail():\n{LT}            llvm.store *tmp <- v32;\n{MC}"
+        ));
+        TEST_MOVEMARK.with(|c| c.set(None));
+        assert_eq!(
+            n, 0,
+            "dst's lifetime.start sits after the early partial write and before the copy"
+        );
+    }
+
+    /// Safe counterpart: when all partial writers sit strictly after
+    /// `lifetime.start(dst)` with no cycle back to the marker, the marker
+    /// still bounds `dst` correctly and must be preserved.
+    #[test]
+    fn dst_marker_before_partial_writers_kept() {
+        TEST_MOVEMARK.with(|c| c.set(Some(false)));
+        let n = dst_markers_after_forward(&format!(
+            "            four = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;\n            v32 = llvm.constant <builtin.integer <7: i32>> : builtin.integer i32;\n{LT}            llvm.store *tmp <- v32;\n            p4 = llvm.gep <builtin.integer i8> (tmp, four)[OperandIdx(1)] : llvm.ptr (0);\n            llvm.store *p4 <- v32;\n{MC}"
+        ));
+        TEST_MOVEMARK.with(|c| c.set(None));
+        assert_eq!(n, 1, "dst's lifetime.start ahead of all partial writers was dropped");
     }
 
     // ---- `PLIRON_MEMCPYOPT_NOALIASDST`: the copy goes to `*p`, `p` a
