@@ -7,11 +7,6 @@ use cranelift_codegen::ir::{Function, Opcode};
 use cranelift_codegen::settings::{self, Configurable};
 
 fn optimize(clif: &str) -> Function {
-    if std::env::var_os("PLIRON_BAND_NEGBOOL").is_none() {
-        // SAFETY: `PLIRON_BAND_NEGBOOL=0` overrides this to verify the test
-        // fails without the transform.
-        unsafe { std::env::set_var("PLIRON_BAND_NEGBOOL", "1"); }
-    }
     let mut b = settings::builder();
     b.set("opt_level", "speed").unwrap();
     let flags = settings::Flags::new(b);

@@ -507,7 +507,7 @@
       (if-let c (pliron_bool_mask_cond ty m))
       (select ty c x y))
 
-;;;; PLIRON (`PLIRON_BAND_NEGBOOL`, opt-in):
+;;;; PLIRON (`PLIRON_BAND_NEGBOOL`, default on since 2026-12-26, `=0` off):
 ;; Branchless zero-or-value mask `x & -cond` -> `select(cond, x, 0)` when
 ;; `cond` is a 0/1 `icmp` (`pliron_bool_mask_cond`). Lowers to `cmp/tst; csel`
 ;; instead of `cmp; cset; neg; and` (e.g. arrow's `filter_bits_compress`).

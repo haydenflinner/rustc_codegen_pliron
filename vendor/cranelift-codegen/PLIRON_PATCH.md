@@ -6157,4 +6157,8 @@ instead of `cmp/tst; csel` (2 insns). Under `PLIRON_BAND_NEGBOOL=1` (keyed in
 `stepcache.rs::VENDOR_KNOBS`), `band(x, m)` where `m` is `ineg(uextend(icmp))`,
 `ineg(icmp)` (`i8`), or `bmask(icmp)` rewrites non-subsumingly to
 `select(c, x, 0)` (preserving `PLIRON_XORSEL`'s `band` match in the eclass).
-Opt-in. Test `pliron-clif-opt/tests/band_negbool.rs`.
+Test `pliron-clif-opt/tests/band_negbool.rs`. Default on since 2026-12-26
+(`PLIRON_BAND_NEGBOOL=0` off): arrow exact `1.0347x -> 1.0325x` (`-0.31M` in
+`filter_bits_compress`), 9/9 popular crates flat or better (`image`, `zstd`,
+`csv`, `ripgrep` all down), checksums equal, smoke+std 8,581 fns 0 bad under
+`PLIRON_VERIFY=full`.

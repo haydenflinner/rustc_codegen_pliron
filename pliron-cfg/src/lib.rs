@@ -236,6 +236,17 @@ pub const DEFAULT_ON: &[&str] = &[
     // under `PLIRON_VERIFY=full`. Test `slp_widen2.rs`.
     // Off switch: `PLIRON_SLP_WIDEN2=0`.
     "PLIRON_SLP_WIDEN2",
+    // 2026-12-26 (`docs/history/2026-12-26-arrow-round2.md`): vendored
+    // `PLIRON_BAND_NEGBOOL` (`opts/pliron.isle` default on, `=0` off; listed
+    // here for env-matrix visibility) rewrites `x & -cond` (`ineg(uextend(icmp))`,
+    // `ineg(icmp)` for `i8`, or `bmask(icmp)`) non-subsumingly to
+    // `select(cond, x, 0)` while preserving `PLIRON_XORSEL`'s `band` match in
+    // the eclass. arrow exact: `filter_bits_compress` 3.39M -> 3.08M (-0.31M),
+    // total 144.11M -> 143.81M (1.0347x -> 1.0325x); 9/9 popular crates flat
+    // or better, checksums equal, smoke+std 8,581 fns 0 bad under
+    // `PLIRON_VERIFY=full`. Test `band_negbool.rs`.
+    // Off switch: `PLIRON_BAND_NEGBOOL=0`.
+    "PLIRON_BAND_NEGBOOL",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`
