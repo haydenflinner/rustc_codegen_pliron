@@ -6162,3 +6162,21 @@ Test `pliron-clif-opt/tests/band_negbool.rs`. Default on since 2026-12-26
 `filter_bits_compress`), 9/9 popular crates flat or better (`image`, `zstd`,
 `csv`, `ripgrep` all down), checksums equal, smoke+std 8,581 fns 0 bad under
 `PLIRON_VERIFY=full`.
+
+### `PLIRON_A64_BIT_UBFX`: `icmp ne (band x, 2^k), 0` as `ubfx`
+
+`isa/aarch64/lower.isle` (`match_icmp_band_bit_ubfx`, `uextend_icmp_band_bit`,
+`icmp_band_bit`), `isa/aarch64/lower/isle.rs` (`pliron_a64_bit_ubfx`). Lowers
+materialized `icmp ne (band x, 2^k), 0` (and its `uextend`) to a single
+`ubfm` (`ubfx rd, rn, #k, #1`) instead of `and; cmp #0; cset`. Test
+`pliron-clif-opt/tests/aarch64_bit_ubfx.rs`. Default on since 2026-12-26
+(`PLIRON_A64_BIT_UBFX=0` off): tokio -0.36M alone.
+
+### `PLIRON_A64_BIT_TST`: `is_nonzero (band x, imm_logic)` as `tst`
+
+`isa/aarch64/inst.isle` (`is_nonzero` rules 16–19), `isa/aarch64/lower/isle.rs`
+(`pliron_bit_tst_imm`). Lowers single-use `band x, k` under `is_nonzero`
+(when `k` fits `ImmLogic`) directly to `tst` (`ands xzr`/`wzr`) instead of
+`and; cmp #0`. Test `pliron-clif-opt/tests/aarch64_bit_tst.rs`. Default on
+since 2026-12-26 (`PLIRON_A64_BIT_TST=0` off): tokio -0.41M alone (-0.60M
+combined with `PLIRON_A64_BIT_UBFX`).

@@ -7716,7 +7716,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // to that successor (`PLIRON_LOADSINK=1`): guardsink's walk for
         // loads alone.
         step("loadsink", "loadsink", Gate::OptIn("PLIRON_LOADSINK"), s_loadsink).needs(shape::CONDBR),
-        step("loadsink_ret", "loadsink", Gate::OptIn("PLIRON_LOADSINK_RET"), s_loadsink_ret).needs(shape::CONDBR),
+        step("loadsink_ret", "loadsink", Gate::Env("PLIRON_LOADSINK_RET"), s_loadsink_ret).needs(shape::CONDBR),
         // `acc + a + b + c` chains rooted at a block param keep only
         // one add on the loop-carried edge; runs late so it sees the
         // final chain shapes.
@@ -8159,7 +8159,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // `uextend`s of a dirty narrow integer on aarch64. Placed after
         // `egraph2` so the egraph does not fold `icmp (uextend v), k` back
         // to narrow `icmp v, k` (which re-materializes a `uxtb` per site).
-        step("shareuext", "shareuext", Gate::OptIn("PLIRON_SHARE_UEXT"), s_shareuext),
+        step("shareuext", "shareuext", Gate::Env("PLIRON_SHARE_UEXT"), s_shareuext),
         step("constsink", "constsink", Gate::OptIn("PLIRON_CONSTSINK"), s_constsink)
             .needs(shape::ICONST),
         // Last: static branch hints for emission-time placement

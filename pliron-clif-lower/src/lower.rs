@@ -243,7 +243,7 @@ pub fn make_sig(ctx: &Context, fn_ty: TypeHandle, exts: &Exts, cc: CallConv) -> 
         _ => p,
     };
     let tail_ret_uext =
-        cc == CallConv::Tail && pliron_cfg::env_is("PLIRON_TAILCC_RET_UEXT", "1");
+        cc == CallConv::Tail && crate::pass_enabled("PLIRON_TAILCC_RET_UEXT");
     for (i, a) in args.iter().enumerate() {
         let lv = leaves(ctx, *a);
         let e = exts.params.get(i).copied().unwrap_or_default();
