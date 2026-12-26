@@ -1481,6 +1481,11 @@
 (decl pure pliron_x64_bt_sym () bool)
 (extern constructor pliron_x64_bt_sym pliron_x64_bt_sym)
 
+;; pliron: gate for `(fcvt_from_uint $F32X4 (uwiden_{low,high} $I32X4 _))` ->
+;; `cvtdq2ps` (opt-in: `PLIRON_X64_FCVT_UWIDEN=1`).
+(decl pure pliron_x64_fcvt_uwiden () bool)
+(extern constructor pliron_x64_fcvt_uwiden pliron_x64_fcvt_uwiden)
+
 ;; pliron: true when `flags` marks a non-SeqCst `atomic_store` that may omit
 ;; `mfence` on x86-TSO (`PLIRON_X64_ATOMIC_ORDER=1` in lowering).
 (decl pure pliron_mem_no_fence (MemFlagsData) bool)

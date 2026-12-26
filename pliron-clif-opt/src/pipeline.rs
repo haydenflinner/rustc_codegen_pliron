@@ -6317,7 +6317,7 @@ fn s_demanded(p: &mut Pipe, an: &mut Analysis) -> usize {
 fn s_satclamp(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = {
         let (cfg, dt) = an.cfg_dt(&p.clctx.func);
-        crate::satclamp::run(&mut p.clctx.func, cfg, dt)
+        crate::satclamp::run_with(&mut p.clctx.func, cfg, dt, &p.target)
     };
     if k > 0 {
         an.invalidate(&p.clctx.func);

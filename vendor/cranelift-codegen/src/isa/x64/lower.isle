@@ -4613,10 +4613,21 @@
 
 ;; When AVX512VL and AVX512F are available,
 ;; `fcvt_from_uint` can be lowered to a single instruction.
-(rule 2 (lower (fcvt_from_uint $F32X4 src))
+(rule 3 (lower (fcvt_from_uint $F32X4 src))
       (if-let true (has_avx512vl))
       (if-let true (has_avx512f))
       (x64_vcvtudq2ps src))
+
+;; PLIRON (`PLIRON_X64_FCVT_UWIDEN=1`, opt-in): an `$I32X4` zero-extended
+;; from `$I16X8` has every lane in `[0, 65535]` (sign bit guaranteed 0), so
+;; `fcvt_from_uint.f32x4` equals `fcvt_from_sint.f32x4` (`cvtdq2ps`),
+;; avoiding the 9-instruction SSE2 split-and-double sequence.
+(rule 2 (lower (fcvt_from_uint $F32X4 src @ (uwiden_low $I32X4 _)))
+      (if-let true (pliron_x64_fcvt_uwiden))
+      (x64_cvtdq2ps src))
+(rule 2 (lower (fcvt_from_uint $F32X4 src @ (uwiden_high $I32X4 _)))
+      (if-let true (pliron_x64_fcvt_uwiden))
+      (x64_cvtdq2ps src))
 
 ;; Converting packed unsigned integers to packed floats
 ;; requires a few steps. There is no single instruction

@@ -111,6 +111,12 @@ fn vec_on() -> bool {
     *ON
 }
 
+fn x64_narrow_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SATCLAMP_X64_NARROW", "1"));
+    *ON
+}
+
 /// A vector of zeros: `splat 0` or an all-zero `vconst`.
 fn vzero(func: &Function, v: Value) -> bool {
     let v = func.dfg.resolve_aliases(v);
@@ -124,10 +130,91 @@ fn vzero(func: &Function, v: Value) -> bool {
     }
 }
 
+/// On x86-64, `lower.isle` rules 4/5 fold
+/// `ireduce.{i8,i16}(umin(umax(fcvt_to_uint_sat.i32 f, 0), 255|65535))` into
+/// branchless `maxss 0; minss max; cvttss2si` (4 insns vs 9 branchy insns for
+/// bare `fcvt_to_uint_sat.i32`). Collect those `(umax, umin)` pairs so
+/// `satclamp` does not defeat them on x86-64.
+fn collect_x64_narrow_clamps(
+    func: &Function,
+) -> rustc_hash::FxHashSet<cranelift_codegen::ir::Inst> {
+    use cranelift_codegen::ir::types;
+    let mut keep = rustc_hash::FxHashSet::default();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            let InstructionData::Unary { opcode: Opcode::Ireduce, arg } = func.dfg.insts[i]
+            else {
+                continue;
+            };
+            let max_k = match func.dfg.value_type(func.dfg.first_result(i)) {
+                types::I8 => 0xff,
+                types::I16 => 0xffff,
+                _ => continue,
+            };
+            let umin_v = func.dfg.resolve_aliases(arg);
+            let Some(ValueDef::Result(umin_i, 0)) = func.dfg.try_value_def(umin_v) else {
+                continue;
+            };
+            let InstructionData::Binary { opcode: Opcode::Umin, args: [p, q] } =
+                func.dfg.insts[umin_i]
+            else {
+                continue;
+            };
+            let umax_v = match (iconst(func, p), iconst(func, q)) {
+                (_, Some(k)) if k == max_k => func.dfg.resolve_aliases(p),
+                (Some(k), _) if k == max_k => func.dfg.resolve_aliases(q),
+                _ => continue,
+            };
+            let Some(ValueDef::Result(umax_i, 0)) = func.dfg.try_value_def(umax_v) else {
+                continue;
+            };
+            let InstructionData::Binary { opcode: Opcode::Umax, args: [a, c] } =
+                func.dfg.insts[umax_i]
+            else {
+                continue;
+            };
+            let cvt_v = match (iconst(func, a), iconst(func, c)) {
+                (_, Some(0)) => func.dfg.resolve_aliases(a),
+                (Some(0), _) => func.dfg.resolve_aliases(c),
+                _ => continue,
+            };
+            let Some(ValueDef::Result(cvt_i, 0)) = func.dfg.try_value_def(cvt_v) else {
+                continue;
+            };
+            if matches!(
+                func.dfg.insts[cvt_i],
+                InstructionData::Unary { opcode: Opcode::FcvtToUintSat, .. }
+            ) && func.dfg.value_type(cvt_v) == types::I32
+            {
+                keep.insert(umin_i);
+                keep.insert(umax_i);
+            }
+        }
+    }
+    keep
+}
+
 pub fn run(func: &mut Function, cfg: &ControlFlowGraph, dt: &DominatorTree) -> usize {
+    run_with(func, cfg, dt, &pliron_cfg::target::Target::host())
+}
+
+pub fn run_with(
+    func: &mut Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    target: &pliron_cfg::target::Target,
+) -> usize {
+    let keep_x64 = if target.is_x64() && x64_narrow_on() {
+        collect_x64_narrow_clamps(func)
+    } else {
+        rustc_hash::FxHashSet::default()
+    };
     let mut rewrites = Vec::new();
     for b in func.layout.blocks() {
         for i in func.layout.block_insts(b) {
+            if keep_x64.contains(&i) {
+                continue;
+            }
             let InstructionData::Binary { opcode: op @ (Opcode::Umax | Opcode::Umin), args: [p, q] } =
                 func.dfg.insts[i]
             else {

@@ -6419,3 +6419,13 @@ when the shifted mask fits AArch64 `ImmLogic`, and gates on
 single-use `band` conditions feeding multi-use `select` chains
 (`acc = select(cond, acc + v, acc)`) still fuse into `tst` and drop dead
 `lsr`/`and` instructions. Test `pliron-clif-opt/tests/a64_tst_shift.rs`.
+
+### `PLIRON_X64_FCVT_UWIDEN`: `fcvt_from_uint.f32x4(uwiden_{low,high})` -> `cvtdq2ps`
+
+`isa/x64/inst.isle`, `isa/x64/lower/isle.rs`, `isa/x64/lower.isle` (opt-in
+`=1`, keyed in `stepcache.rs::VENDOR_KNOBS`). On x86-64 without AVX-512VL/F,
+an `$I32X4` zero-extended from `$I16X8` via `uwiden_low` or `uwiden_high` has
+every lane in `[0, 65535]` (sign bit 0), so `fcvt_from_uint.f32x4` equals
+`fcvt_from_sint.f32x4` (`x64_cvtdq2ps`), replacing the 9-instruction SSE2
+split-and-double sequence with a single instruction (the `$F32X4` twin of the
+existing `$F64X2` `uwiden_low` rule). Test `pliron-clif-opt/tests/x64_image_fcvt.rs`.
