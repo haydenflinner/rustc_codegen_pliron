@@ -1796,12 +1796,13 @@ fn counted_on() -> bool {
     *ON
 }
 
-/// `PLIRON_PUNROLL_COUNTED_CARRY=1` (opt-in): a branchless carry-stepping
-/// counted loop — a header parameter `p` updated on the latch backedge by
-/// `iadd(p, uextend(icmp ...))` or `select(icmp ..., p + 1, p)` — unrolls
-/// even when its trip count is unknown. Covers `branchless_partition` /
-/// compact / count loops (e.g. `rayon::slice::sort::recurse`) without
-/// unrolling unrelated short table loops (e.g. `fdeflate::read_compressed`).
+/// `PLIRON_PUNROLL_COUNTED_CARRY` (default on since 2026-12-26, `=0` off): a
+/// branchless carry-stepping counted loop — a header parameter `p` updated on
+/// the latch backedge by `iadd(p, uextend(icmp ...))` or
+/// `select(icmp ..., p + 1, p)` — unrolls even when its trip count is unknown.
+/// Covers `branchless_partition` / compact / count loops (e.g.
+/// `rayon::slice::sort::recurse`) without unrolling unrelated short table
+/// loops (e.g. `fdeflate::read_compressed`).
 fn counted_carry_on() -> bool {
     static ON: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_COUNTED_CARRY", "1"));

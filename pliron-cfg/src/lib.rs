@@ -2031,6 +2031,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // explicit-simd128 long fills. Collateral neutral: regex -66,
     // html +6, json -785, blind-sig noise. `PLIRON_PUNROLL_FILL=0` off.
     "PLIRON_PUNROLL_FILL",
+    // 2026-12-26: branchless carry-stepping counted loops (`p' = p +
+    // uextend(icmp ...)` or `select(icmp ..., p + 1, p)`) unroll even
+    // when their trip count is unknown (e.g. `rayon::slice::sort`'s
+    // `branchless_partition`). Paired with `PLIRON_X64_SELCARRY_MEM`
+    // and `PLIRON_X64_BOR_SHL_LEA` on x86-64 exact callgrind: rayon
+    // 76.76M -> 66.25M (1.1451x -> 0.9883x LLVM), ripgrep -1.68M,
+    // zstd -22.6k, blake3 -3.4k, csv -104, httparse -7, image 0
+    // (avoids fdeflate::read_compressed +661k from PUNROLL_COUNTED=1).
+    // `PLIRON_PUNROLL_COUNTED_CARRY=0` off.
+    "PLIRON_PUNROLL_COUNTED_CARRY",
     // 2026-11-29: zero-operand symbol materializations keep their
     // out-of-loop hoist, discriminated by loop size (SYMLIM=256) and
     // use-block count (SYMU=2). Compression -60,727 exact; estbc beats
