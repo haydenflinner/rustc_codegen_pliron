@@ -4588,14 +4588,63 @@
 
 ;; Rules for `br_table` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule (lower_branch (br_table idx @ (value_type ty) _) (jump_table_targets default_target jt_targets))
+(decl pure pliron_x64_jt_branch_ok (u32) bool)
+(extern constructor pliron_x64_jt_branch_ok pliron_x64_jt_branch_ok)
+(decl pure partial x64_btsub_pre (u64 Type u64 u64) u64)
+(extern constructor x64_btsub_pre x64_btsub_pre)
+(decl pure x64_jt_pad_targets (MachLabel BoxVecMachLabel u64) BoxVecMachLabel)
+(extern constructor x64_jt_pad_targets x64_jt_pad_targets)
+
+(decl x64_emit_checked_jt (Type Gpr MachLabel BoxVecMachLabel) SideEffectNoResult)
+(rule 1 (x64_emit_checked_jt ty idx_reg default_target jt_targets)
+      (if-let true (pliron_x64_jt_branch_ok (jump_table_size jt_targets)))
+      (jmp_table_seq_checked ty idx_reg default_target jt_targets true))
+(rule 0 (x64_emit_checked_jt ty idx_reg default_target jt_targets)
       (let ((jt_size u32 (jump_table_size jt_targets))
             (size_reg Reg (imm ty jt_size))
-            (idx_reg Gpr (extend_to_gpr idx $I64 (ExtendKind.Zero)))
             (clamped_idx Reg (with_flags_reg
               (x64_cmp ty idx_reg size_reg)
               (cmove ty (CC.B) idx_reg size_reg))))
-      (emit_side_effect (jmp_table_seq ty clamped_idx default_target jt_targets))))
+        (jmp_table_seq ty clamped_idx default_target jt_targets)))
+
+(rule (lower_branch (br_table idx @ (value_type ty) _) (jump_table_targets default_target jt_targets))
+      (let ((idx_reg Gpr (extend_to_gpr idx $I64 (ExtendKind.Zero))))
+      (emit_side_effect (x64_emit_checked_jt ty idx_reg default_target jt_targets))))
+
+;; PLIRON (`PLIRON_X64_SWITCH_PRETEST=1`, opt-in): pad the table front with `s`
+;; copies of `default_target` and index by the raw narrow value `c` so the
+;; `(c - s) mod W` subtraction disappears. Pass `$I32` (never `$I8`/`$I16`)
+;; so `s + n == W` cannot wrap in the fallback `imm`/`cmp`.
+(rule 3 (lower_branch (br_table idx @ (maybe_uextend inner @ (isub ty @ (fits_in_16 _) c (u64_from_iconst j)))
+                                jt)
+                      (jump_table_targets default_target jt_targets))
+      (if-let false (jump_table_default_dead jt))
+      (if-let false (value_has_multiple_uses idx))
+      (if-let false (value_has_multiple_uses inner))
+      (if-let s (x64_btsub_pre 0 ty j (jump_table_size jt_targets)))
+      (let ((padded BoxVecMachLabel (x64_jt_pad_targets default_target jt_targets s))
+            (idx_reg Gpr (extend_to_gpr c $I64 (ExtendKind.Zero))))
+      (emit_side_effect (x64_emit_checked_jt $I32 idx_reg default_target padded))))
+(rule 4 (lower_branch (br_table idx @ (maybe_uextend inner @ (iadd ty @ (fits_in_16 _) c (u64_from_iconst j)))
+                                jt)
+                      (jump_table_targets default_target jt_targets))
+      (if-let false (jump_table_default_dead jt))
+      (if-let false (value_has_multiple_uses idx))
+      (if-let false (value_has_multiple_uses inner))
+      (if-let s (x64_btsub_pre 1 ty j (jump_table_size jt_targets)))
+      (let ((padded BoxVecMachLabel (x64_jt_pad_targets default_target jt_targets s))
+            (idx_reg Gpr (extend_to_gpr c $I64 (ExtendKind.Zero))))
+      (emit_side_effect (x64_emit_checked_jt $I32 idx_reg default_target padded))))
+(rule 5 (lower_branch (br_table idx @ (maybe_uextend inner @ (iadd ty @ (fits_in_16 _) (u64_from_iconst j) c))
+                                jt)
+                      (jump_table_targets default_target jt_targets))
+      (if-let false (jump_table_default_dead jt))
+      (if-let false (value_has_multiple_uses idx))
+      (if-let false (value_has_multiple_uses inner))
+      (if-let s (x64_btsub_pre 1 ty j (jump_table_size jt_targets)))
+      (let ((padded BoxVecMachLabel (x64_jt_pad_targets default_target jt_targets s))
+            (idx_reg Gpr (extend_to_gpr c $I64 (ExtendKind.Zero))))
+      (emit_side_effect (x64_emit_checked_jt $I32 idx_reg default_target padded))))
 
 ;; PLIRON: an index already masked below the table size needs no clamp.
 (rule 1 (lower_branch (br_table idx @ (value_type ty) _) (jump_table_targets default_target jt_targets))

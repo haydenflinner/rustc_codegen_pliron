@@ -168,7 +168,8 @@
                     (tmp1 WritableReg)
                     (tmp2 WritableReg)
                     (default_target MachLabel)
-                    (targets BoxVecMachLabel))
+                    (targets BoxVecMachLabel)
+                    (branch_bound bool))
 
        ;; Traps if the condition code is set.
        (TrapIf (cc CC)
@@ -1990,6 +1991,12 @@
 (rule (value32_zeros_upper32 (uload16 _ _ _ _))
       (if-let true (pliron_x64_zextload))
       true)
+(decl pure pliron_x64_zext_uext32 () bool)
+(extern constructor pliron_x64_zext_uext32 pliron_x64_zext_uext32)
+(rule (value32_zeros_upper32 (uextend $I32 _))
+      (if-let true (pliron_x64_zext_uext32))
+      true)
+
 (rule (value32_zeros_upper32 (uload32 _ _ _ _)) true)
 ;; PLIRON (`PLIRON_MASKZX`, default on for an x86-64 build, `=0` off): every
 ;; `vhigh_bits` lowering leaves a
@@ -4451,6 +4458,10 @@
 ;; worse.)
 (decl jmp_table_seq (Type Gpr MachLabel BoxVecMachLabel) SideEffectNoResult)
 (rule (jmp_table_seq ty idx default_target jt_targets)
+      (jmp_table_seq_checked ty idx default_target jt_targets false))
+
+(decl jmp_table_seq_checked (Type Gpr MachLabel BoxVecMachLabel bool) SideEffectNoResult)
+(rule (jmp_table_seq_checked ty idx default_target jt_targets branch_bound)
       (let (
             ;; This temporary is used as a signed integer of 64-bits (to hold
             ;; addresses).
@@ -4463,7 +4474,7 @@
             (tmp2 WritableGpr (temp_writable_gpr)))
 
           (SideEffectNoResult.Inst
-            (MInst.JmpTableSeq idx tmp1 tmp2 default_target jt_targets))))
+            (MInst.JmpTableSeq idx tmp1 tmp2 default_target jt_targets branch_bound))))
 
 ;;;; Comparisons ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 

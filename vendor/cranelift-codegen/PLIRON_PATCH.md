@@ -6563,3 +6563,20 @@ along a short backedge path and no later/reachable use reads the param before
 `hdr` redefines it. Eliminates the per-iteration `movdqa` accumulator copy in
 reduction loops such as `image::horizontal_sample` and `resize`. Test
 `pliron-clif-opt/tests/x64_twoaddr_accum.rs`.
+
+### x64 `br_table` opt-in knobs (`PLIRON_X64_SWITCH_PRETEST`, `PLIRON_X64_JT_BRANCH`, `PLIRON_X64_ZEXT_UEXT32`)
+
+`isa/x64/{inst.isle,inst/emit.rs,lower.isle,lower/isle.rs}`, all default-off,
+keyed in `pliron-clif-opt/src/stepcache.rs::VENDOR_KNOBS`:
+- `PLIRON_X64_ZEXT_UEXT32=1`: treat `uextend.i32` as zeroing bits 32..63 in
+  `value32_zeros_upper32`, dropping the redundant `movl r32, r32` before
+  `br_table`.
+- `PLIRON_X64_SWITCH_PRETEST=1`: x64 port of aarch64's `PLIRON_SWITCH_PRETEST`
+  (`x64_btsub_pre` / `x64_jt_pad_targets`, `PLIRON_SWITCH_PRETEST_PAD` default
+  64), passing `$I32` to the fallback clamp so `s + n == W` cannot wrap.
+- `PLIRON_X64_JT_BRANCH=1`: adds `branch_bound: bool` to `Inst::JmpTableSeq`;
+  when true, emits `cmpq $n, idx; one_way_jmp(CC::NB, default_target)` (without
+  `add_cond_branch`) and omits the trailing `default_target` table slot instead
+  of the `mov; cmp; cmovb` clamp.
+
+Test `pliron-clif-opt/tests/x64_switch_pretest.rs` (x86-64 only).

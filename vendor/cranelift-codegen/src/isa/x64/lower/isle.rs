@@ -693,6 +693,78 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON.get_or_init(|| std::env::var_os("PLIRON_X64_NARROWAND").is_none_or(|v| v != "0"))
     }
 
+    /// PLIRON (`PLIRON_X64_ZEXT_UEXT32=1`, opt-in): treat `uextend.i32` as
+    /// zeroing the upper 32 bits of its 64-bit destination register on x64
+    /// (every `uextend.i32` lowering writes a 32-bit GPR), dropping the
+    /// redundant `mov r32, r32` emitted before `br_table` and similar uses.
+    #[inline]
+    fn pliron_x64_zext_uext32(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_ZEXT_UEXT32").is_some_and(|v| v == "1"))
+    }
+
+    /// PLIRON (`PLIRON_X64_JT_BRANCH=1`, opt-in): emit `cmpq $n, idx; jae default`
+    /// inside `JmpTableSeq` instead of a branchless `mov; cmp; cmovb` clamp,
+    /// skipping the indirect table trip for out-of-range indices.
+    #[inline]
+    fn pliron_x64_jt_branch_ok(&mut self, jt_size: u32) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("PLIRON_X64_JT_BRANCH").is_some_and(|v| v == "1")) {
+            return false;
+        }
+        jt_size > 0 && jt_size <= i32::MAX as u32
+    }
+
+    /// PLIRON (`PLIRON_X64_SWITCH_PRETEST=1`, opt-in): x64 port of aarch64's
+    /// `PLIRON_SWITCH_PRETEST`. Matches `uextend((c - s) mod W)` (or negative
+    /// `iadd`) feeding a checked `br_table`, pads the front of the jump table
+    /// with `s` copies of `default`, and indexes directly with `c` so the
+    /// subtraction disappears. Padding is capped by `PLIRON_SWITCH_PRETEST_PAD`
+    /// (default 64).
+    fn x64_btsub_pre(&mut self, op: u64, ty: Type, j: u64, n: u64) -> Option<u64> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| {
+            std::env::var_os("PLIRON_X64_SWITCH_PRETEST").is_some_and(|v| v == "1")
+        }) {
+            return None;
+        }
+        static PAD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let pad = *PAD.get_or_init(|| {
+            std::env::var("PLIRON_SWITCH_PRETEST_PAD")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(64)
+        });
+        if ty.bits() > 16 {
+            return None;
+        }
+        let w = 1u64 << ty.bits();
+        let j = j & (w - 1);
+        let s = match op {
+            0 => j,
+            1 if j >= w / 2 => w - j,
+            _ => return None,
+        };
+        if s == 0 || s > 0xfff || s + n > w || s > pad {
+            return None;
+        }
+        Some(s)
+    }
+
+    /// PLIRON: `pad` copies of `default` in front of jump table entries,
+    /// paired with `x64_btsub_pre`.
+    fn x64_jt_pad_targets(
+        &mut self,
+        default: MachLabel,
+        targets: &BoxVecMachLabel,
+        pad: u64,
+    ) -> BoxVecMachLabel {
+        let mut v = Vec::with_capacity(targets.len() + pad as usize);
+        v.extend(std::iter::repeat(default).take(pad as usize));
+        v.extend(targets.iter().copied());
+        Box::new(v)
+    }
+
     /// PLIRON (`PLIRON_X64_PACKSSDWBIAS`, default on, `=0` disables): use
     /// the signed-saturating `packssdw` bias trick for clamped f32x4 to
     /// u16x8 narrowing when SSE4.1 `packusdw` is unavailable.

@@ -812,8 +812,26 @@ pub(crate) fn emit(
             tmp2,
             ref targets,
             ref default_target,
+            branch_bound,
             ..
         } => {
+            // PLIRON (`PLIRON_X64_JT_BRANCH=1`): branch directly to
+            // `default_target` when `idx >=u targets.len()` instead of
+            // emitting a `mov; cmp; cmovb` clamp and taking the indirect
+            // table trip for out-of-range indices. `one_way_jmp` does not
+            // enroll in `MachBuffer`'s conditional-branch inversion.
+            if branch_bound {
+                let jt_size = u32::try_from(targets.len()).expect("x64 jt_size fits in u32");
+                if let Ok(imm8) = i8::try_from(jt_size) {
+                    asm::inst::cmpq_mi_sxb::new(Gpr::unwrap_new(idx), imm8)
+                        .emit(sink, info, state);
+                } else {
+                    let imm32 = i32::try_from(jt_size).expect("x64 jt_size fits in i32");
+                    asm::inst::cmpq_mi::new(Gpr::unwrap_new(idx), imm32)
+                        .emit(sink, info, state);
+                }
+                one_way_jmp(sink, CC::NB, *default_target);
+            }
             // This sequence is *one* instruction in the vcode, and is expanded only here at
             // emission time, because we cannot allow the regalloc to insert spills/reloads in
             // the middle; we depend on hardcoded PC-rel addressing below.
@@ -877,11 +895,15 @@ pub(crate) fn emit(
                 asm::inst::addq_rm::new(tmp1, tmp2).emit(sink, info, state);
                 asm::inst::jmpq_m::new(tmp1.to_reg()).emit(sink, info, state);
                 sink.defer_jump_table(MachDeferredJumpTable {
-                    targets: targets
-                        .iter()
-                        .chain(core::iter::once(default_target))
-                        .copied()
-                        .collect(),
+                    targets: if branch_bound {
+                        targets.iter().copied().collect()
+                    } else {
+                        targets
+                            .iter()
+                            .chain(core::iter::once(default_target))
+                            .copied()
+                            .collect()
+                    },
                     table_use,
                     format: MachDeferredJumpTableFormat::SignedTable32,
                 });
@@ -924,11 +946,15 @@ pub(crate) fn emit(
                 asm::inst::addq_rm::new(tmp1, tmp2).emit(sink, info, state);
                 asm::inst::jmpq_m::new(tmp1.to_reg()).emit(sink, info, state);
                 sink.defer_jump_table(MachDeferredJumpTable {
-                    targets: targets
-                        .iter()
-                        .chain(core::iter::once(default_target))
-                        .copied()
-                        .collect(),
+                    targets: if branch_bound {
+                        targets.iter().copied().collect()
+                    } else {
+                        targets
+                            .iter()
+                            .chain(core::iter::once(default_target))
+                            .copied()
+                            .collect()
+                    },
                     table_use,
                     format: MachDeferredJumpTableFormat::Narrow {
                         base_use,
@@ -966,7 +992,8 @@ pub(crate) fn emit(
                 // Emit jump table (table of 32-bit offsets).
                 sink.bind_label(start_of_jumptable, state.ctrl_plane_mut());
                 let jt_off = sink.cur_offset();
-                for &target in targets.iter().chain(core::iter::once(default_target)) {
+                let tail = (!branch_bound).then_some(default_target);
+                for &target in targets.iter().chain(tail) {
                     let word_off = sink.cur_offset();
                     // off_into_table is an addend here embedded in the label to be later patched at
                     // the end of codegen. The offset is initially relative to this jump table entry;

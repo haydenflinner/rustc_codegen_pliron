@@ -17,7 +17,7 @@
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{Block, Function, InstBuilder, InstructionData, Opcode, Value, ValueDef};
+use cranelift_codegen::ir::{Block, Function, Inst, InstBuilder, InstructionData, Opcode, Value, ValueDef};
 use cranelift_codegen::loop_analysis::{Loop, LoopAnalysis};
 
 fn def_block(func: &Function, v: Value) -> Option<Block> {
@@ -28,8 +28,15 @@ fn def_block(func: &Function, v: Value) -> Option<Block> {
     }
 }
 
+fn peel_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_IVCMP_PEEL", "1"));
+    *ON
+}
+
 pub fn run(func: &mut Function, dt: &DominatorTree, la: &LoopAnalysis) -> usize {
     let mut n = 0;
+    let peel = peel_on();
     // Non-address uses per value. The rewrite pays when the sum's other
     // uses are load/store addresses (they fold `p + d` into a reg+reg
     // amode for free; num-bigint-dig's `z` pointer). When the sum is also
@@ -74,6 +81,38 @@ pub fn run(func: &mut Function, dt: &DominatorTree, la: &LoopAnalysis) -> usize 
         let inv = |func: &Function, v: Value| {
             iconst(func, v).is_some() || def_block(func, v).is_some_and(|b| !la.is_in_loop(b, lp))
         };
+        let inv_dom_pre = |func: &Function, v: Value| {
+            iconst(func, v).is_some()
+                || def_block(func, v)
+                    .is_some_and(|b| !la.is_in_loop(b, lp) && dt.block_dominates(b, pre))
+        };
+        let is_param_in_loop = |func: &Function, v: Value| {
+            matches!(
+                func.dfg.value_def(func.dfg.resolve_aliases(v)),
+                ValueDef::Param(pb, _) if la.is_in_loop(pb, lp)
+            )
+        };
+        let find_step = |func: &Function, b: Block, before: Inst, p: Value, c: i64| -> Option<Value> {
+            let p = func.dfg.resolve_aliases(p);
+            for u in func.layout.block_insts(b) {
+                if u == before {
+                    break;
+                }
+                if let InstructionData::Binary {
+                    opcode: Opcode::Iadd,
+                    args: ua,
+                } = func.dfg.insts[u]
+                {
+                    let (u0, u1) = (func.dfg.resolve_aliases(ua[0]), func.dfg.resolve_aliases(ua[1]));
+                    if (u0 == p && iconst(func, u1) == Some(c))
+                        || (u1 == p && iconst(func, u0) == Some(c))
+                    {
+                        return Some(func.dfg.first_result(u));
+                    }
+                }
+            }
+            None
+        };
         let blocks: Vec<Block> = func.layout.blocks().filter(|&b| la.is_in_loop(b, lp)).collect();
         for b in blocks {
             for i in func.layout.block_insts(b).collect::<Vec<_>>() {
@@ -83,7 +122,7 @@ pub fn run(func: &mut Function, dt: &DominatorTree, la: &LoopAnalysis) -> usize 
                 if !matches!(cond, IntCC::Equal | IntCC::NotEqual) {
                     continue;
                 }
-                let mut hit = None;
+                let mut hit: Option<(Value, Value, Value, Option<i64>)> = None;
                 for (s, other) in [(args[0], args[1]), (args[1], args[0])] {
                     if !inv(func, other) {
                         continue;
@@ -103,10 +142,57 @@ pub fn run(func: &mut Function, dt: &DominatorTree, la: &LoopAnalysis) -> usize 
                         // param): moving the test onto a derived value
                         // (`-p`, `p + k`) cascades and hides the plain
                         // pointer compare later passes form (parse_only).
-                        let x_iv = matches!(func.dfg.value_def(func.dfg.resolve_aliases(x)),
-                            ValueDef::Param(pb, _) if la.is_in_loop(pb, lp));
-                        if x_iv && inv(func, a) {
-                            hit = Some((x, a, other));
+                        if is_param_in_loop(func, x) && inv(func, a) {
+                            hit = Some((x, a, other, None));
+                            break;
+                        }
+                        // `PLIRON_IVCMP_PEEL=1` (opt-in): peel one constant
+                        // `iadd` from `s = (p + c) + a` or `s = (p + a) + c`
+                        // (`ivptr::run_index` leaves `icmp ne (i + base) + 1, end`
+                        // in `from_iter`'s `to_ascii_lowercase` loop). Reuse an
+                        // existing `p + c` in this block when present; otherwise
+                        // fold `- c` into the preheader bound `(other - a) - c`.
+                        if peel && inv_dom_pre(func, other) {
+                            let xv = func.dfg.resolve_aliases(x);
+                            if let ValueDef::Result(xd, _) = func.dfg.value_def(xv)
+                                && let InstructionData::Binary {
+                                    opcode: Opcode::Iadd,
+                                    args: xa,
+                                } = func.dfg.insts[xd]
+                            {
+                                // Case 1: `a` is invariant base, `x = p + c`.
+                                if inv_dom_pre(func, a) {
+                                    for (p, cv) in [(xa[0], xa[1]), (xa[1], xa[0])] {
+                                        if is_param_in_loop(func, p)
+                                            && let Some(c) = iconst(func, cv)
+                                        {
+                                            if let Some(step) = find_step(func, b, i, p, c) {
+                                                hit = Some((step, a, other, None));
+                                            } else {
+                                                hit = Some((p, a, other, Some(c)));
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                // Case 2: `a` is constant `c`, `x = p + base`.
+                                if hit.is_none()
+                                    && let Some(c) = iconst(func, a)
+                                {
+                                    for (p, base) in [(xa[0], xa[1]), (xa[1], xa[0])] {
+                                        if is_param_in_loop(func, p) && inv_dom_pre(func, base) {
+                                            if let Some(step) = find_step(func, b, i, p, c) {
+                                                hit = Some((step, base, other, None));
+                                            } else {
+                                                hit = Some((p, base, other, Some(c)));
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if hit.is_some() {
                             break;
                         }
                     }
@@ -114,7 +200,7 @@ pub fn run(func: &mut Function, dt: &DominatorTree, la: &LoopAnalysis) -> usize 
                         break;
                     }
                 }
-                let Some((x, a, other)) = hit else { continue };
+                let Some((x, a, other, extra_c)) = hit else { continue };
                 let ty = func.dfg.value_type(other);
                 // No i128 `iconst`; the shape is pointer/index width anyway.
                 if ty.bits() > 64 {
@@ -126,7 +212,11 @@ pub fn run(func: &mut Function, dt: &DominatorTree, la: &LoopAnalysis) -> usize 
                     _ => v,
                 };
                 let (o, a) = (here(other, &mut cur), here(a, &mut cur));
-                let t = cur.ins().isub(o, a);
+                let mut t = cur.ins().isub(o, a);
+                if let Some(c) = extra_c {
+                    let cv = cur.ins().iconst(ty, c);
+                    t = cur.ins().isub(t, cv);
+                }
                 if let InstructionData::IntCompare { args, .. } = &mut func.dfg.insts[i] {
                     *args = [x, t];
                 }
