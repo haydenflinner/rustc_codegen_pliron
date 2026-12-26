@@ -2149,6 +2149,32 @@
 ;; per-lane mask of either all ones or zeroes. rather than 0 or 1.
 (rule uextend_icmp_int 1 (lower (uextend (fits_in_64 _) (icmp _ cond x @ (value_type (ty_int _)) y)))
       (lower_cond_result_bool (emit_icmp cond x y)))
+
+;; PLIRON (`PLIRON_A64_BIT_UBFX=1`, opt-in): materialize `icmp ne (band x, 2^k), 0`
+;; (and its `uextend`) as one `ubfm` (`ubfx rd, rn, #k, #1`) instead of
+;; `and; cmp; cset` / `tst; cset`. `ubfm` zeroes all upper bits.
+(decl pure pliron_a64_bit_ubfx () bool)
+(extern constructor pliron_a64_bit_ubfx pliron_a64_bit_ubfx)
+
+(type BandBitUbfx (enum (Extract (ty Type) (val Value) (bit u8))))
+(decl pure partial match_icmp_band_bit_ubfx (Value Value) BandBitUbfx)
+(rule 0 (match_icmp_band_bit_ubfx (band _ x @ (value_type (fits_in_64 ty)) (u64_from_iconst n)) (u64_from_iconst 0))
+      (if-let bit (test_and_compare_bit_const ty n))
+      (BandBitUbfx.Extract ty x bit))
+(rule 1 (match_icmp_band_bit_ubfx (band _ (u64_from_iconst n) x @ (value_type (fits_in_64 ty))) (u64_from_iconst 0))
+      (if-let bit (test_and_compare_bit_const ty n))
+      (BandBitUbfx.Extract ty x bit))
+(rule 2 (match_icmp_band_bit_ubfx (u64_from_iconst 0) (band _ x @ (value_type (fits_in_64 ty)) (u64_from_iconst n)))
+      (if-let bit (test_and_compare_bit_const ty n))
+      (BandBitUbfx.Extract ty x bit))
+(rule 3 (match_icmp_band_bit_ubfx (u64_from_iconst 0) (band _ (u64_from_iconst n) x @ (value_type (fits_in_64 ty))))
+      (if-let bit (test_and_compare_bit_const ty n))
+      (BandBitUbfx.Extract ty x bit))
+
+(rule uextend_icmp_band_bit 2 (lower (uextend (fits_in_64 _) (icmp _ (IntCC.NotEqual) a b)))
+      (if-let true (pliron_a64_bit_ubfx))
+      (if-let (BandBitUbfx.Extract ty x bit) (match_icmp_band_bit_ubfx a b))
+      (ubfm (operand_size ty) (put_in_reg x) bit bit))
 (rule 2 (lower (uextend (fits_in_64 _) (fcmp _ cond x @ (value_type $F16) y)))
       (lower_cond_result_bool (emit_fcmp cond x y)))
 (rule 1 (lower (uextend (fits_in_64 _) (fcmp _ cond x @ (value_type $F32) y)))
@@ -3611,6 +3637,12 @@
         (rn Reg (put_in_reg x))
         (rm Reg (put_in_reg y)))
    (vec_cmp rn rm in_ty cond)))
+
+;; PLIRON (`PLIRON_A64_BIT_UBFX=1`, opt-in): see `uextend_icmp_band_bit`.
+(rule icmp_band_bit 4 (lower (icmp _ (IntCC.NotEqual) a @ (value_type (ty_int _)) b))
+      (if-let true (pliron_a64_bit_ubfx))
+      (if-let (BandBitUbfx.Extract ty x bit) (match_icmp_band_bit_ubfx a b))
+      (ubfm (operand_size ty) (put_in_reg x) bit bit))
 
 (rule icmp_int -2 (lower (icmp _ cond x @ (value_type (ty_int _)) y))
   (lower_cond_result_bool (emit_icmp cond x y)))

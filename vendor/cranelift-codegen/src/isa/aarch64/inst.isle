@@ -5929,6 +5929,29 @@
   (if-let mi (imm_logic_from_u64 $I32 m))
   (CondResult.Cond (tst_imm $I32 (lo_reg y) mi) (Cond.Ne)))
 
+;; PLIRON (`PLIRON_A64_BIT_TST=1`, opt-in): `is_nonzero (band x, k)` (and
+;; hence `icmp eq/ne (band x, k), 0` -> `tst; cset` / `tst; csel`) tests `x`
+;; directly with `tst` instead of `and; cmp #0`. Single-use only so a shared
+;; `band` isn't duplicated.
+(decl pure partial pliron_bit_tst_imm (Type u64) ImmLogic)
+(extern constructor pliron_bit_tst_imm pliron_bit_tst_imm)
+(rule 16 (is_nonzero val @ (band (fits_in_32 ty) x (u64_from_iconst k)))
+  (if-let false (value_has_multiple_uses val))
+  (if-let mi (pliron_bit_tst_imm ty k))
+  (CondResult.Cond (tst_imm $I32 (lo_reg x) mi) (Cond.Ne)))
+(rule 17 (is_nonzero val @ (band (fits_in_32 ty) (u64_from_iconst k) x))
+  (if-let false (value_has_multiple_uses val))
+  (if-let mi (pliron_bit_tst_imm ty k))
+  (CondResult.Cond (tst_imm $I32 (lo_reg x) mi) (Cond.Ne)))
+(rule 18 (is_nonzero val @ (band $I64 x (u64_from_iconst k)))
+  (if-let false (value_has_multiple_uses val))
+  (if-let mi (pliron_bit_tst_imm $I64 k))
+  (CondResult.Cond (tst_imm $I64 x mi) (Cond.Ne)))
+(rule 19 (is_nonzero val @ (band $I64 (u64_from_iconst k) x))
+  (if-let false (value_has_multiple_uses val))
+  (if-let mi (pliron_bit_tst_imm $I64 k))
+  (CondResult.Cond (tst_imm $I64 x mi) (Cond.Ne)))
+
 ;; Use of the flags output of `uadd_overflow` can produce a `Cond` and
 ;; give an opportunistic def of the other output.
 (rule 4

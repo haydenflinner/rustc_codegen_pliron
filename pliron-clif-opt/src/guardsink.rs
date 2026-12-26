@@ -44,8 +44,21 @@ fn movable(func: &Function, i: Inst, loads_only: bool) -> Option<bool> {
     Some(false)
 }
 
+pub fn run_loads(func: &mut Function) -> usize {
+    run_with(func, true, false)
+}
+
+/// `PLIRON_LOADSINK_RET=1` (step `loadsink_ret`): `run_loads`, restricted to
+/// branches where the sibling successor returns immediately without calls or
+/// loops. Avoids splitting live work across non-returning arms (such as
+/// `zstd`'s `encode_sequences`) while still eliminating wasted loads on early
+/// returns (such as tokio's `<RestoreOnPending as Drop>::drop`).
+pub fn run_loads_ret(func: &mut Function) -> usize {
+    run_with(func, true, true)
+}
+
 pub fn run(func: &mut Function) -> usize {
-    run_with(func, false)
+    run_with(func, false, false)
 }
 
 /// Loads of `b` that have a pair partner in `b`: same base value, same
@@ -87,11 +100,20 @@ fn pair_loads(func: &Function, b: Block) -> FxHashSet<Inst> {
 /// on entry and the payload byte only on the arm that stores it back: the
 /// `ldrb` ran on the 440k of 560k calls that return at once, and its value
 /// held a register across the arm. LLVM loads it in the arm.
-pub fn run_loads(func: &mut Function) -> usize {
-    run_with(func, true)
+fn is_leaf_return(func: &Function, b: Block) -> bool {
+    let Some(last) = func.layout.last_inst(b) else {
+        return false;
+    };
+    if func.dfg.insts[last].opcode() != Opcode::Return {
+        return false;
+    }
+    func.layout.block_insts(b).all(|i| {
+        let op = func.dfg.insts[i].opcode();
+        !op.is_call() && !op.can_store() && !op.other_side_effects()
+    })
 }
 
-fn run_with(func: &mut Function, loads_only: bool) -> usize {
+fn run_with(func: &mut Function, loads_only: bool, ret_sibling_only: bool) -> usize {
     let cfg = ControlFlowGraph::with_function(func);
     let dt = DominatorTree::with_function(func, &cfg);
     let mut la = LoopAnalysis::new();
@@ -113,9 +135,14 @@ fn run_with(func: &mut Function, loads_only: bool) -> usize {
         if succ[0] == succ[1] {
             continue;
         }
-        let target_ok: Vec<bool> = succ
-            .iter()
-            .map(|&s| single_pred(s) == Some(b) && la.is_loop_header(s).is_none() && la.innermost_loop(s) == la.innermost_loop(b))
+        let target_ok: Vec<bool> = (0..2)
+            .map(|k| {
+                let s = succ[k];
+                single_pred(s) == Some(b)
+                    && la.is_loop_header(s).is_none()
+                    && la.innermost_loop(s) == la.innermost_loop(b)
+                    && (!ret_sibling_only || is_leaf_return(func, succ[1 - k]))
+            })
             .collect();
         if !target_ok.iter().any(|&x| x) {
             continue;

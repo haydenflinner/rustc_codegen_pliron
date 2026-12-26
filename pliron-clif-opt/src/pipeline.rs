@@ -5143,6 +5143,34 @@ fn s_loadsink(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_loadsink_ret(p: &mut Pipe, an: &mut Analysis) -> usize {
+    if an.shape_bits(&p.clctx.func) & shape::LOAD == 0 {
+        return 0;
+    }
+    let k = crate::guardsink::run_loads_ret(&mut p.clctx.func);
+    if k > 0 {
+        an.invalidate(&p.clctx.func);
+        if p.dump {
+            p.dump("loadsink_ret");
+        }
+    }
+    k
+}
+
+fn s_shareuext(p: &mut Pipe, an: &mut Analysis) -> usize {
+    if !p.target.is_aarch64() {
+        return 0;
+    }
+    let k = crate::shareuext::run(&mut p.clctx.func);
+    if k > 0 {
+        an.invalidate(&p.clctx.func);
+        if p.dump {
+            p.dump("shareuext");
+        }
+    }
+    k
+}
+
 fn s_coldstore(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = crate::guardsink::cold_stores(&mut p.clctx.func);
     if k > 0 {
@@ -7688,6 +7716,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // to that successor (`PLIRON_LOADSINK=1`): guardsink's walk for
         // loads alone.
         step("loadsink", "loadsink", Gate::OptIn("PLIRON_LOADSINK"), s_loadsink).needs(shape::CONDBR),
+        step("loadsink_ret", "loadsink", Gate::OptIn("PLIRON_LOADSINK_RET"), s_loadsink_ret).needs(shape::CONDBR),
         // `acc + a + b + c` chains rooted at a block param keep only
         // one add on the loop-carried edge; runs late so it sees the
         // final chain shapes.
@@ -8126,6 +8155,11 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // block still dominating its uses (never a deeper loop nest):
         // no new instructions, only shorter live ranges. Opt-in:
         // `PLIRON_CONSTSINK=1`.
+        // Share one `uextend.i32` across multiple unsigned compares / wide
+        // `uextend`s of a dirty narrow integer on aarch64. Placed after
+        // `egraph2` so the egraph does not fold `icmp (uextend v), k` back
+        // to narrow `icmp v, k` (which re-materializes a `uxtb` per site).
+        step("shareuext", "shareuext", Gate::OptIn("PLIRON_SHARE_UEXT"), s_shareuext),
         step("constsink", "constsink", Gate::OptIn("PLIRON_CONSTSINK"), s_constsink)
             .needs(shape::ICONST),
         // Last: static branch hints for emission-time placement

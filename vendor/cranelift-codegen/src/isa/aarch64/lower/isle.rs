@@ -2442,6 +2442,34 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         *ON.get_or_init(|| std::env::var("PLIRON_BAND_EQ_BIT").as_deref() != Ok("0"))
     }
 
+    /// PLIRON (`PLIRON_A64_BIT_UBFX=1`, opt-in): `ubfx` for `icmp ne (band x, 2^k), 0`.
+    fn pliron_a64_bit_ubfx(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_BIT_UBFX").as_deref() == Ok("1"))
+    }
+
+    /// PLIRON (`PLIRON_A64_BIT_TST=1`, opt-in): `tst` for `is_nonzero (band x, k)`.
+    fn pliron_bit_tst_imm(&mut self, ty: Type, k: u64) -> Option<ImmLogic> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_A64_BIT_TST").as_deref() == Ok("1")) {
+            return None;
+        }
+        let bits = ty.bits();
+        if bits > 64 {
+            return None;
+        }
+        let mask = if bits == 64 {
+            k
+        } else {
+            k & ((1u64 << bits) - 1)
+        };
+        if mask == 0 {
+            return None;
+        }
+        let wide = if bits <= 32 { I32 } else { I64 };
+        ImmLogic::maybe_from_u64(mask, wide)
+    }
+
     /// PLIRON (`PLIRON_CARRYCMP=1`, opt-in): the carry-check idiom
     /// `icmp ult (a+b), a` (and the `uge`/`ugt`/`ule` mirrors) is the
     /// carry-out of `a+b` — return the `Cond` that reads it off the `cmn`

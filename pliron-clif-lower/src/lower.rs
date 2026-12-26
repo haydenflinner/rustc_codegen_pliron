@@ -242,6 +242,8 @@ pub fn make_sig(ctx: &Context, fn_ty: TypeHandle, exts: &Exts, cc: CallConv) -> 
         ArgExt::Sext if t.is_int() && t.bits() < 32 => p.sext(),
         _ => p,
     };
+    let tail_ret_uext =
+        cc == CallConv::Tail && pliron_cfg::env_is("PLIRON_TAILCC_RET_UEXT", "1");
     for (i, a) in args.iter().enumerate() {
         let lv = leaves(ctx, *a);
         let e = exts.params.get(i).copied().unwrap_or_default();
@@ -270,8 +272,18 @@ pub fn make_sig(ctx: &Context, fn_ty: TypeHandle, exts: &Exts, cc: CallConv) -> 
     };
     for (_, t) in lv {
         let p = AbiParam::new(t);
-        sig.returns
-            .push(if single { apply(p, ret_ext, t) } else { p });
+        let p = if single { apply(p, ret_ext, t) } else { p };
+        let p = if tail_ret_uext
+            && t.is_int()
+            && t.bits() < 32
+            && p.extension == cranelift_codegen::ir::ArgumentExtension::None
+            && (!single || ret_ext != ArgExt::Sext)
+        {
+            p.uext()
+        } else {
+            p
+        };
+        sig.returns.push(p);
     }
     sig
 }

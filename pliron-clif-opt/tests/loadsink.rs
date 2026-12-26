@@ -131,3 +131,28 @@ block2:
     let f = run(src);
     assert_eq!(block_of_load(&f, "v0+1"), "block3", "{}", f.display());
 }
+
+#[test]
+fn loadsink_ret_sinks_only_past_leaf_return() {
+    let mut f: Function = cranelift_reader::parse_functions(SRC).unwrap().remove(0);
+    pliron_clif_opt::guardsink::run_loads_ret(&mut f);
+    cranelift_codegen::verifier::verify_function(
+        &f,
+        &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+    )
+    .unwrap();
+    assert_eq!(block_of_load(&f, "v0+1"), "block1", "{}", f.display());
+
+    let nonleaf = SRC.replace(
+        "block2:\n    return v0\n",
+        "block2:\n    store.i64 notrap v0, v1\n    return v0\n",
+    );
+    let mut g: Function = cranelift_reader::parse_functions(&nonleaf).unwrap().remove(0);
+    pliron_clif_opt::guardsink::run_loads_ret(&mut g);
+    cranelift_codegen::verifier::verify_function(
+        &g,
+        &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+    )
+    .unwrap();
+    assert_eq!(block_of_load(&g, "v0+1"), "block0", "{}", g.display());
+}
