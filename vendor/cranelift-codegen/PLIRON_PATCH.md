@@ -6369,3 +6369,15 @@ always write a 32-bit W-register (`Iadd`, `Isub`, `Ineg`, `Imul`, `Ishl`,
 `Ushr`, `Sshr`, `Bnot`, `Udiv`, `Sdiv`, `Urem`, `Srem`), architecturally
 zeroing bits 32..63 so a subsequent `uextend.i64` emits no redundant
 `mov w, w`. Test `pliron-clif-opt/tests/uext32_alu.rs`.
+
+### `PLIRON_A64_DIV_NONZERO`: elide redundant `cbz; udf` div-by-zero trap when guarded
+
+`machinst/lower.rs` (`Lower::div_guarded_nonzero`), `isa/aarch64/lower.isle`
+(`put_nonzero_in_reg`), `isa/aarch64/lower/isle.rs` (`pliron_a64_div_nonzero`;
+opt-in `=1`, keyed in `stepcache.rs::VENDOR_KNOBS`). On AArch64, hardware
+`udiv`/`sdiv` do not trap, so Cranelift inserts `cbz y, trap; udf` before every
+non-constant division/remainder even when Rust already emitted a dominating
+div-by-zero panic check. Walks up to 8 immediate dominators checking whether a
+dominating single-predecessor `brif` proves `val != 0` along the unique incoming
+edge; skips `trap_if_zero_divisor` when proven (`sdiv`/`srem` still keep their
+`MIN / -1` overflow check). Test `pliron-clif-opt/tests/a64_div_nonzero.rs`.

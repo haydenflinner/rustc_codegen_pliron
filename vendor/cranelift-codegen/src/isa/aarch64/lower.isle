@@ -1928,13 +1928,28 @@
 (rule (put_nonzero_in_reg (iconst _ (nonzero_u64_from_imm64 n)) (ExtType.Signed) ty)
       (imm ty (ImmExtend.Sign) n))
 
+;; PLIRON (`PLIRON_A64_DIV_NONZERO=1`, opt-in): divisor already proven nonzero
+;; by a dominating single-predecessor `brif` guard (e.g. Rust's own div-by-zero
+;; panic check) skips the redundant `cbz; udf` trap.
+(decl pure pliron_a64_div_nonzero (Value) bool)
+(extern constructor pliron_a64_div_nonzero pliron_a64_div_nonzero)
 (rule -1 (put_nonzero_in_reg val _ $I64)
+      (if-let true (pliron_a64_div_nonzero val))
+      (put_in_reg val))
+(rule -2 (put_nonzero_in_reg val (ExtType.Signed) (fits_in_32 _))
+      (if-let true (pliron_a64_div_nonzero val))
+      (put_in_reg_sext32 val))
+(rule -2 (put_nonzero_in_reg val (ExtType.Unsigned) (fits_in_32 _))
+      (if-let true (pliron_a64_div_nonzero val))
+      (put_in_reg_zext32 val))
+
+(rule -3 (put_nonzero_in_reg val _ $I64)
       (trap_if_zero_divisor (put_in_reg val) (operand_size $I64)))
 
-(rule -2 (put_nonzero_in_reg val (ExtType.Signed) (fits_in_32 _))
+(rule -4 (put_nonzero_in_reg val (ExtType.Signed) (fits_in_32 _))
       (trap_if_zero_divisor (put_in_reg_sext32 val) (operand_size $I32)))
 
-(rule -2 (put_nonzero_in_reg val (ExtType.Unsigned) (fits_in_32 _))
+(rule -4 (put_nonzero_in_reg val (ExtType.Unsigned) (fits_in_32 _))
       (trap_if_zero_divisor (put_in_reg_zext32 val) (operand_size $I32)))
 
 ;; Note that aarch64's `udiv` doesn't trap so to respect the semantics of

@@ -2909,6 +2909,15 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         i32_uext_clean(self.lower_ctx, val, &mut budget, &params)
     }
 
+    /// PLIRON (`PLIRON_A64_DIV_NONZERO=1`, opt-in): see `lower.isle` `put_nonzero_in_reg`.
+    fn pliron_a64_div_nonzero(&mut self, val: Value) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_A64_DIV_NONZERO").as_deref() == Ok("1")) {
+            return false;
+        }
+        self.lower_ctx.div_guarded_nonzero(val)
+    }
+
     /// PLIRON (`PLIRON_NARROWEXT` bit 64): `val`'s register is already zero
     /// above `bits`, so a narrow `ireduce` of it needs no `uxtb`/`uxth`.
     fn wide_clean(&mut self, bits: u64, val: Value) -> bool {

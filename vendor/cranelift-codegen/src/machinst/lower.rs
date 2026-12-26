@@ -2728,6 +2728,107 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         nonzero_target == cur_block
     }
 
+    /// PLIRON (`PLIRON_A64_DIV_NONZERO`): is `val` proven nonzero at `cur_inst`
+    /// by a dominating single-predecessor `brif` guard (e.g. Rust's own
+    /// panic-on-divide-by-zero check right before `udiv`/`urem`/`sdiv`/`srem`)?
+    /// Walks at most 8 immediate dominators (bounded O(1) per division).
+    pub(crate) fn div_guarded_nonzero(&mut self, val: Value) -> bool {
+        use crate::ir::condcodes::IntCC;
+
+        let Some(cur_inst) = self.cur_inst else {
+            return false;
+        };
+        let Some(cur_block) = self.f.layout.inst_block(cur_inst) else {
+            return false;
+        };
+        let val = self.f.dfg.resolve_aliases(val);
+
+        // Ensure lazy CFG + domtree are initialized.
+        let _ = self.postindex_dominates(cur_block, cur_block);
+
+        let iconst_u64 = |v: Value| -> Option<u64> {
+            let v = self.f.dfg.resolve_aliases(v);
+            let inst = self.f.dfg.value_def(v).inst()?;
+            match self.f.dfg.insts[inst] {
+                InstructionData::UnaryImm {
+                    opcode: crate::ir::Opcode::Iconst,
+                    imm,
+                } => Some(imm.bits() as u64),
+                _ => None,
+            }
+        };
+
+        let mut blk = cur_block;
+        for _ in 0..8 {
+            // Only a unique-predecessor block `blk` guarantees that every path
+            // from entry to `cur_block` traversed the edge `pred -> blk`.
+            let pred_inst = {
+                let cfg = self.analysis_cfg.as_ref().unwrap();
+                let mut preds = cfg.pred_iter(blk);
+                match (preds.next(), preds.next()) {
+                    (Some(p), None) => Some(p.inst),
+                    _ => None,
+                }
+            };
+            if let Some(pinst) = pred_inst
+                && let InstructionData::Brif { arg, blocks, .. } = self.f.dfg.insts[pinst]
+            {
+                let then_b = blocks[0].block(&self.f.dfg.value_lists);
+                let else_b = blocks[1].block(&self.f.dfg.value_lists);
+                if then_b != else_b {
+                    let arg = self.f.dfg.resolve_aliases(arg);
+                    // `brif val, blk, zero_blk`: taken edge guarantees `val != 0`.
+                    if arg == val && then_b == blk {
+                        return true;
+                    }
+                    if let Some(cinst) = self.f.dfg.value_def(arg).inst()
+                        && let InstructionData::IntCompare { cond, args, .. } =
+                            self.f.dfg.insts[cinst]
+                    {
+                        let a0 = self.f.dfg.resolve_aliases(args[0]);
+                        let a1 = self.f.dfg.resolve_aliases(args[1]);
+                        let on_then = then_b == blk;
+                        let on_else = else_b == blk;
+                        let proves_nz = if a0 == val {
+                            match (cond, iconst_u64(a1)) {
+                                (IntCC::Equal, Some(0)) => on_else,
+                                (IntCC::NotEqual, Some(0)) => on_then,
+                                (IntCC::UnsignedGreaterThan, Some(_)) => on_then,
+                                (IntCC::UnsignedGreaterThanOrEqual, Some(k)) if k >= 1 => on_then,
+                                (IntCC::UnsignedLessThan, Some(k)) if k >= 1 => on_else,
+                                (IntCC::UnsignedLessThanOrEqual, Some(_)) => on_else,
+                                _ => false,
+                            }
+                        } else if a1 == val {
+                            match (cond, iconst_u64(a0)) {
+                                (IntCC::Equal, Some(0)) => on_else,
+                                (IntCC::NotEqual, Some(0)) => on_then,
+                                (IntCC::UnsignedLessThan, Some(_)) => on_then,
+                                (IntCC::UnsignedLessThanOrEqual, Some(k)) if k >= 1 => on_then,
+                                (IntCC::UnsignedGreaterThan, Some(k)) if k >= 1 => on_else,
+                                (IntCC::UnsignedGreaterThanOrEqual, Some(_)) => on_else,
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if proves_nz {
+                            return true;
+                        }
+                    }
+                }
+            }
+            let Some(idom_blk) = self.postindex_dt.as_ref().unwrap().idom(blk) else {
+                break;
+            };
+            if idom_blk == blk {
+                break;
+            }
+            blk = idom_blk;
+        }
+        false
+    }
+
     /// PLIRON: the lazily-built set of narrow-clean blockparams for this
     /// function (aarch64 `narrow_uext_clean`). `build` computes it once.
     pub fn clean_blockparams(
