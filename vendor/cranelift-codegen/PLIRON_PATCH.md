@@ -5959,7 +5959,10 @@ and `rotl`/`rotr`), `opts.rs` (`pliron_rotvar_on`, `pliron_rotvar_k_ok`). Folds
 HD §2-11's `(x << s) | (x >>u (W - s))` (and `rotr` mirror) to `rotl`/`rotr`
 for scalar integer types (`i8..=i64`); exact for all `s` including multiples
 of `W`. Keyed in `stepcache.rs::VENDOR_KNOBS`. Test
-`pliron-clif-opt/tests/rotvar.rs`. Opt-in (`PLIRON_ROTVAR=1`).
+`pliron-clif-opt/tests/rotvar.rs`. Default on since 2026-12-26
+(`PLIRON_ROTVAR=0` off): `hd_rotl_var` aarch64 6 -> 3 (-3), x86-64 baseline
+9 -> 4 (-5), x86-64-v3 6 -> 4 (-2) — all at LLVM parity; `std` corpus
+5,427 fns 0 bad; `appbench-ext` flat.
 
 ### `PLIRON_ELABKEEP_EXACT`: `ELABKEEP`'s operand rule by loops, not blocks
 

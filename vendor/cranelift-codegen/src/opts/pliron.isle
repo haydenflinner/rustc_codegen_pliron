@@ -507,7 +507,7 @@
       (if-let c (pliron_bool_mask_cond ty m))
       (select ty c x y))
 
-;;;; PLIRON (`PLIRON_ROTVAR`, opt-in, `=1` on; HD §2-11):
+;;;; PLIRON (`PLIRON_ROTVAR`, default on since 2026-12-26, `=0` off; HD §2-11):
 ;; Variable rotate recognition `(x << s) | (x >>u (W - s)) -> rotl(x, s)`
 ;; (and `isub 0, s` / `ineg s`, commuted `bor`, and `rotr` mirror).
 ;; Exact for every shift amount `s` including multiples of `W` (when
