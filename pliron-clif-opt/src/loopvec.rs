@@ -3147,6 +3147,49 @@ fn plan(
     for r in reducs.iter_mut() {
         r.vb = vb;
     }
+    // `PLIRON_VEC_GATHER_COST=1`: reject loops combining strided lane-gather
+    // stream(s) (`splat` + `(vf-1)` `insertlane` per vector) with ordered
+    // scalar-fold reduction(s) (`vf` `extractlane` + `vf` serial scalar ops)
+    // when lane-crossing overhead meets or exceeds the ops saved by
+    // vectorization (e.g. `i-j-k` matmul `s += a[i*N+k] * b[k*N+j]`:
+    // 8 lane-crossing ops vs 6 saved ops per 4 lanes -> slower + 5.5x larger).
+    if gather_cost_on() {
+        let n_gather = streams
+            .iter()
+            .enumerate()
+            .filter(|&(si, s)| s.stride > 1 && ig_of[si].is_none())
+            .count();
+        let n_ord = reducs.iter().filter(|r| r.ordered && !r.last).count();
+        if n_gather > 0 && n_ord > 0 {
+            let n_contig = mems2
+                .iter()
+                .filter(|&&(_, si)| streams[si].stride == 1 || ig_of[si].is_some())
+                .count();
+            let n_vec_alu = other
+                .iter()
+                .filter(|&&i| {
+                    let op = func.dfg.insts[i].opcode();
+                    !matches!(
+                        op,
+                        Opcode::Iconst
+                            | Opcode::F32const
+                            | Opcode::F64const
+                            | Opcode::Brif
+                    ) && !reducs.iter().any(|r| r.ordered && r.upd == i)
+                        && func
+                            .dfg
+                            .inst_results(i)
+                            .first()
+                            .is_some_and(|&v| can_vec.contains(&func.dfg.resolve_aliases(v)))
+                })
+                .count();
+            let overhead = (n_gather + n_ord) * vf as usize;
+            let saved = (vf as usize - 1) * (n_contig + n_vec_alu);
+            if overhead >= saved {
+                why!(fname; "gather+ordered overhead {overhead} >= saved {saved}");
+            }
+        }
+    }
     // A provably-short strided trip count (< one vector group) would
     // emit a versioned vector clone that can never execute — keep the
     // scalar form alone in that case.
@@ -8070,6 +8113,117 @@ mod tests {
             }
         }
     }
+
+    /// `s += a[k] * b[k*64]` (i-j-k matmul inner loop): 1 contiguous load,
+    /// 1 stride-64 gather, 1 fmul, 1 ordered fadd. Per 4 lanes, vectorization
+    /// adds 4 pack ops + 4 extractlanes (8) to save 3 loads + 3 fmuls (6).
+    /// `PLIRON_VEC_GATHER_COST=1` rejects it while still allowing a gather +
+    /// ordered loop with enough vector ALU work to pay for the crossing.
+    #[test]
+    fn gather_ordered_cost_rejects_matmul() {
+        use cranelift_codegen::ir::AbiParam;
+        let build = |extra_alu: bool| {
+            let mut func = Function::new();
+            func.signature.params.push(AbiParam::new(types::I32));
+            func.signature.params.push(AbiParam::new(types::I32));
+            func.signature.returns.push(AbiParam::new(types::F32));
+            let mut bctx = FunctionBuilderContext::new();
+            {
+                let mut b = FunctionBuilder::new(&mut func, &mut bctx);
+                let entry = b.create_block();
+                let head = b.create_block();
+                let body = b.create_block();
+                let exit = b.create_block();
+                b.append_block_params_for_function_params(entry);
+                let a = b.block_params(entry)[0];
+                let bp = b.block_params(entry)[1];
+                b.append_block_param(head, types::I32); // k
+                b.append_block_param(head, types::F32); // s
+                b.append_block_param(exit, types::F32);
+
+                b.switch_to_block(entry);
+                let z = b.ins().iconst(types::I32, 0);
+                let n = b.ins().iconst(types::I32, 64);
+                let fz = b
+                    .ins()
+                    .f32const(cranelift_codegen::ir::immediates::Ieee32::with_bits(0));
+                b.ins().jump(head, &[z.into(), fz.into()]);
+
+                b.switch_to_block(head);
+                let k = b.block_params(head)[0];
+                let s = b.block_params(head)[1];
+                let go = b.ins().icmp(IntCC::UnsignedLessThan, k, n);
+                b.ins().brif(go, body, &[], exit, &[s.into()]);
+
+                b.switch_to_block(body);
+                let c4 = b.ins().iconst(types::I32, 4);
+                let c256 = b.ins().iconst(types::I32, 256);
+                let oa = b.ins().imul(k, c4);
+                let pa = b.ins().iadd(a, oa);
+                let ob = b.ins().imul(k, c256);
+                let pb = b.ins().iadd(bp, ob);
+                let xa = b
+                    .ins()
+                    .load(types::F32, MemFlagsData::new().with_notrap(), pa, 0);
+                let xb = b
+                    .ins()
+                    .load(types::F32, MemFlagsData::new().with_notrap(), pb, 0);
+                let mut prod = b.ins().fmul(xa, xb);
+                if extra_alu {
+                    let t1 = b.ins().fadd(prod, xa);
+                    let t2 = b.ins().fmul(t1, xb);
+                    prod = b.ins().fsub(t2, xa);
+                }
+                let s1 = b.ins().fadd(s, prod);
+                let k1 = b.ins().iadd_imm_s(k, 1);
+                b.ins().jump(head, &[k1.into(), s1.into()]);
+
+                b.switch_to_block(exit);
+                let r = b.block_params(exit)[0];
+                b.ins().return_(&[r]);
+                b.seal_all_blocks();
+            }
+            func
+        };
+
+        let on = gather_cost_on();
+        let mut f_matmul = build(false);
+        let mut an = crate::pipeline::Analysis::default();
+        let n = run(
+            &mut f_matmul,
+            &mut an,
+            "matmul_inner",
+            &FxHashSet::default(),
+            tcfg32(),
+            true,
+            false,
+            true,
+            &FxHashMap::default(),
+            WideCaps::BASE,
+        );
+        if on {
+            assert_eq!(n, 0, "matmul gather+ordered must stay scalar:\n{f_matmul}");
+        } else {
+            assert_eq!(n, 1, "expected baseline to vectorize:\n{f_matmul}");
+        }
+
+        // Positive control: 1 contig load + 4 ALU ops -> saved=15 > overhead=8.
+        let mut f_heavy = build(true);
+        let mut an2 = crate::pipeline::Analysis::default();
+        let n2 = run(
+            &mut f_heavy,
+            &mut an2,
+            "heavy_gather",
+            &FxHashSet::default(),
+            tcfg32(),
+            true,
+            false,
+            true,
+            &FxHashMap::default(),
+            WideCaps::BASE,
+        );
+        assert_eq!(n2, 1, "heavy gather+ordered must still vectorize:\n{f_heavy}");
+    }
 }
 
 fn maskcmp_on() -> bool {
@@ -8093,6 +8247,12 @@ fn onetrip_on() -> bool {
 fn shortunroll_on() -> bool {
     static ON: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_SHORTUNROLL", "1"));
+    *ON
+}
+
+fn gather_cost_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_GATHER_COST", "1"));
     *ON
 }
 
