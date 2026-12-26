@@ -55,6 +55,15 @@ pub const DEFAULT_ON: &[&str] = &[
     // clean (`image`, `httparse`, `rayon`, `zstd`, `csv` exact 0 delta).
     // Off switch: `PLIRON_INLINE_ALWAYS_TF=0`.
     "PLIRON_INLINE_ALWAYS_TF",
+    // 2026-12-26 (`docs/history/2026-12-26-tokio-x64-wave2.md`): tokio x86-64
+    // exact callgrind 1.1485x -> 1.1445x (288.12M -> 287.10M, -1.02M, .text
+    // -1,044 B), httparse 127.26M -> 126.90M (-360.0k, 1.0181x -> 1.0152x),
+    // arrow -262.2k (-17.8 KB .text), ripgrep -235.3k (-3.1 KB .text), csv
+    // -36.9k; 10/10 popular crates -1.91M total, -23.6 KB .text, 40/40
+    // checksums OK (`image` +11.6k / +0.002%, -744 B .text). Off switches:
+    // `=0`. (`PLIRON_X64_TLS_FS` flips default-on in `context.rs`.)
+    "PLIRON_STOREMERGE",
+    "PLIRON_TLS_IE_BIN",
     // 2026-12-26 (`docs/history/2026-12-26-tokio-x64.md`): tokio x86-64 exact
     // callgrind 1.1834x -> 1.1751x (-2.07M; with `PLIRON_INLINE_DROPLIM=256`
     // 1.1485x, -8.75M; `mfence` 309 -> 216 static, -0.72M dynamic); 10/10

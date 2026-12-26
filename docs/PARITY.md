@@ -815,8 +815,8 @@ column; instructions take the minimum over rounds.
 | arrow (polars slot) | 1.355x (1.132x⋄, **1.058x**❖) | 1.010x (0.942x⋄, **0.905x**❖) | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, 1.267x‖, 1.175x⋄, 1.095x⋄, 1.091x‡‡, **1.0325x**❖) |
 | csv | 1.093x | 0.984x | 1.097x (**1.036x**‡‡) |
 | sha2 | 1.511x (**1.013x**★) | 1.016x (1.021x★, wall **0.970x**★) | 1.250x (**0.9849x**★) |
-| httparse | 1.173x (**1.016x**✦) | 0.943x (**0.768x**✦) | 1.187x (**1.028x**✦; x86-64: 1.364x → **1.018x**◈) |
-| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, 1.0809x♭, 1.077x‡‡, 1.033x§§, **1.029x**¶¶; x86-64: 1.1834x → **1.1485x**◈◈) |
+| httparse | 1.173x (**1.016x**✦) | 0.943x (**0.768x**✦) | 1.187x (**1.028x**✦; x86-64: 1.364x → 1.018x◈ → **1.015x**◈◈◈) |
+| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, 1.0809x♭, 1.077x‡‡, 1.033x§§, **1.029x**¶¶; x86-64: 1.1834x → 1.1485x◈◈ → **1.1445x**◈◈◈) |
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
 (1.082x), exact **1.142x** (1.177x). Only image's code moved (exact
@@ -864,6 +864,14 @@ callgrind (`big-vps`, total summary) `1.1834x -> 1.1485x` (`296.87M -> 288.12M`,
 (`=64` restores prior cap). 10/10 popular crates flat or better (`-15.24M`
 total, 40/40 checksums OK: `tokio -8.75M`, `image -4.23M`, `arrow -2.05M`,
 `csv -0.13M`, `ripgrep -0.06M`, `zstd -0.02M`).
+
+◈◈◈ 2026-12-26 (`docs/history/2026-12-26-tokio-x64-wave2.md`): `tokio` x86-64 exact
+callgrind (`big-vps`, total summary) `1.1485x -> 1.1445x` (`288.12M -> 287.10M`,
+`-1.02M`, `.text -1,044 B`) and `httparse` x86-64 `1.0181x -> 1.0152x`
+(`127.26M -> 126.90M`, `-360.0k`) with `PLIRON_STOREMERGE`, `PLIRON_TLS_IE_BIN`,
+and `PLIRON_X64_TLS_FS` (default on, `=0` off; `ElfGd` guarded). 10/10 popular
+crates `-1.91M` total, `-23.6 KB` `.text`, 40/40 checksums exact (`arrow -262.2k`,
+`ripgrep -235.3k`, `csv -36.9k`, `image +11.6k / +0.002%`).
 
 ★ 2026-12-26 (`docs/history/2026-12-26-crypto-sha2-blake3.md`): `sha2` exact
 callgrind `1.2601x -> 0.9849x` (`273.86M -> 214.04M` vs LLVM `217.33M`,

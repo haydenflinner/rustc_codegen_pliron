@@ -253,10 +253,10 @@ pub(crate) fn build_isa(sess: &Session, tail_calls: bool) -> Arc<dyn TargetIsa> 
     };
     // `-Ztls-model=initial-exec` (bootstrap passes it for rustc itself): no
     // `__tls_get_addr` call per access. `PLIRON_TLS_IE=0` keeps general-dynamic.
-    // `PLIRON_TLS_IE_BIN=1` (opt-in) also enables `elf_ie` for pure
-    // `Executable` crates on x86-64 ELF, matching LLVM's executable TLS
+    // `PLIRON_TLS_IE_BIN` (default on, `=0` off) also enables `elf_ie` for
+    // pure `Executable` crates on x86-64 ELF, matching LLVM's executable TLS
     // promotion without affecting `rlib`/`dylib`/`cdylib`.
-    let bin_only_ie = env_is("PLIRON_TLS_IE_BIN", "1")
+    let bin_only_ie = pass_enabled("PLIRON_TLS_IE_BIN")
         && !sess.opts.crate_types.is_empty()
         && sess
             .opts

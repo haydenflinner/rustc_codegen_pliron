@@ -8163,8 +8163,8 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             .needs(shape::LOAD | shape::STORE),
         // Coalesce adjacent constant narrow integer stores into wider
         // little-endian stores (`2x i8 -> i16`, `4x i8 -> i32`, `8x i8 ->
-        // i64`) on x86-64. Opt-in: `PLIRON_STOREMERGE=1`.
-        step("storemerge", "storemerge", Gate::OptIn("PLIRON_STOREMERGE"), s_storemerge)
+        // i64`) on x86-64. Default on (`PLIRON_STOREMERGE=0` off).
+        step("storemerge", "storemerge", Gate::Env("PLIRON_STOREMERGE"), s_storemerge)
             .needs(shape::STORE),
         // Repeated invariant adjacent i64 store pairs (the unrolled
         // 20-byte ZopfliNode fill) -> one vector load feeding `store.i64x2`s.

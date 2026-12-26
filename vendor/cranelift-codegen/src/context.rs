@@ -8762,7 +8762,7 @@ impl Context {
         PLIRON_TLS_FS_VALS.with(|c| c.borrow_mut().clear());
 
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !elf_opt || !*ON.get_or_init(|| std::env::var("PLIRON_X64_TLS_FS").as_deref() == Ok("1"))
+        if !elf_opt || !*ON.get_or_init(|| std::env::var("PLIRON_X64_TLS_FS").as_deref() != Ok("0"))
         {
             return;
         }
