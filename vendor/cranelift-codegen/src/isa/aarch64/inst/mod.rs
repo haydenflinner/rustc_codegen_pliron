@@ -3325,6 +3325,9 @@ impl Inst {
             } => {
                 let (op, size) = match alu_op {
                     VecALUModOp::Bsl => ("bsl", VectorSize::Size8x16),
+                    // PLIRON (`PLIRON_A64_BITBIF`).
+                    VecALUModOp::Bit => ("bit", VectorSize::Size8x16),
+                    VecALUModOp::Bif => ("bif", VectorSize::Size8x16),
                     VecALUModOp::Fmla => ("fmla", size),
                     VecALUModOp::Fmls => ("fmls", size),
                     // Note: the real operand arrangement is .4s, .16b, .16b;

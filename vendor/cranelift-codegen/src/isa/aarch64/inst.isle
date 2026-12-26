@@ -2152,6 +2152,10 @@
   (enum
     ;; Bitwise select
     (Bsl)
+    ;; PLIRON (`PLIRON_A64_BITBIF`): bitwise insert if true (`Vd = (Vm & Vn) | (~Vm & Vd)`)
+    (Bit)
+    ;; PLIRON (`PLIRON_A64_BITBIF`): bitwise insert if false (`Vd = (~Vm & Vn) | (Vm & Vd)`)
+    (Bif)
     ;; Floating-point fused multiply-add vectors
     (Fmla)
     ;; Floating-point fused multiply-subtract vectors
@@ -4035,6 +4039,16 @@
 (decl bsl (Type Reg Reg Reg) Reg)
 (rule (bsl ty c x y)
       (vec_rrr_mod (VecALUModOp.Bsl) c x y (vector_size ty)))
+
+;; PLIRON (`PLIRON_A64_BITBIF`): `bit_vec` ties `rd` to false-arm `acc`
+;; (`(mask & src) | (~mask & acc)`); `bif_vec` ties `rd` to true-arm `acc`
+;; (`(~mask & src) | (mask & acc)`).
+(decl bit_vec (Type Reg Reg Reg) Reg)
+(rule (bit_vec ty acc src mask)
+      (vec_rrr_mod (VecALUModOp.Bit) acc src mask (vector_size ty)))
+(decl bif_vec (Type Reg Reg Reg) Reg)
+(rule (bif_vec ty acc src mask)
+      (vec_rrr_mod (VecALUModOp.Bif) acc src mask (vector_size ty)))
 
 ;; SDOT Vd.4S, Vn.16B, Vm.16B -- accumulates the 4-way i8 dot product into
 ;; `acc` (which is both source and destination). `a`/`b` are i8x16.

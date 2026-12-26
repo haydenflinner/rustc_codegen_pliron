@@ -2364,6 +2364,23 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
             .is_some_and(|i| self.lower_ctx.dfg().insts[i].opcode() == Opcode::Iconst)
     }
 
+    /// PLIRON (`PLIRON_A64_BITBIF`, opt-in): lower vector `bitselect` to
+    /// `bit`/`bif` instead of `bsl` when tying `rd` to a data arm avoids a
+    /// vector register copy (loop-carried accumulator updates or shared masks).
+    fn pliron_a64_bitbif(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_BITBIF").as_deref() == Ok("1"))
+    }
+
+    fn pliron_is_loop_param_update(&mut self, arm: Value) -> bool {
+        self.lower_ctx.is_loop_param_update(arm)
+    }
+
+    fn pliron_multi_use_mask_single_arm(&mut self, mask: Value, arm: Value) -> bool {
+        self.lower_ctx.value_has_multiple_uses(mask)
+            && self.lower_ctx.value_single_direct_use(arm)
+    }
+
     /// PLIRON (`PLIRON_A64_SHIFTREG`, default on, `=0` off): fold constant `ushr`/`sshr`
     /// into `orr`/`sub` (i32/i64).
     fn pliron_a64_shiftreg(&mut self) -> bool {

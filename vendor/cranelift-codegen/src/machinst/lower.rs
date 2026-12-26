@@ -2765,6 +2765,71 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         self.cur_inst.and_then(|i| self.f.layout.inst_block(i))
     }
 
+    /// PLIRON (`PLIRON_A64_BITBIF`): true when `arm` is a parameter of the
+    /// current instruction's block, `self.cur_inst`'s result feeds that exact
+    /// parameter slot on a self-loop back-edge, and no later instruction in
+    /// the block reads `arm`. Tying `rd` to `arm` (AArch64 `bit`/`bif`) then
+    /// updates the accumulator in place without a back-edge vector `mov`.
+    pub fn is_loop_param_update(&self, arm: Value) -> bool {
+        let Some(inst) = self.cur_inst else {
+            return false;
+        };
+        let Some(block) = self.f.layout.inst_block(inst) else {
+            return false;
+        };
+        let arm = self.f.dfg.resolve_aliases(arm);
+        let ValueDef::Param(pb, idx) = self.f.dfg.value_def(arm) else {
+            return false;
+        };
+        if pb != block {
+            return false;
+        }
+        let results = self.f.dfg.inst_results(inst);
+        if results.is_empty() {
+            return false;
+        }
+        let res = self.f.dfg.resolve_aliases(results[0]);
+        let Some(term) = self.f.layout.last_inst(block) else {
+            return false;
+        };
+        let feeds_same_param = self.f.dfg.insts[term]
+            .branch_destination(&self.f.dfg.jump_tables, &self.f.dfg.exception_tables)
+            .iter()
+            .any(|bc| {
+                bc.block(&self.f.dfg.value_lists) == block
+                    && bc
+                        .args(&self.f.dfg.value_lists)
+                        .nth(idx)
+                        .is_some_and(|a| match a {
+                            crate::ir::BlockArg::Value(v) => {
+                                self.f.dfg.resolve_aliases(v) == res
+                            }
+                            _ => false,
+                        })
+            });
+        if !feeds_same_param {
+            return false;
+        }
+        let mut cur = self.f.layout.next_inst(inst);
+        let mut steps = 0usize;
+        while let Some(ni) = cur {
+            steps += 1;
+            if steps > 64 {
+                return false;
+            }
+            if self
+                .f
+                .dfg
+                .inst_values(ni)
+                .any(|v| self.f.dfg.resolve_aliases(v) == arm)
+            {
+                return false;
+            }
+            cur = self.f.layout.next_inst(ni);
+        }
+        true
+    }
+
     /// PLIRON: whether the root instruction being lowered (not one merged
     /// into it) reads `val` as a direct argument, or is not an `icmp`.
     /// A rule that sinks `val`'s defining load into a compare it emits for

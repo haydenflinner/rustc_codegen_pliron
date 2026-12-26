@@ -6105,3 +6105,20 @@ since 2026-12-26 (`PLIRON_A64_ADDLSL1=0` off): arrow exact
 `1.0903x -> 1.0827x` (`-1.05M` in `searcher_kind_neon`), 9/9 popular crates
 flat or better (`zstd`, `image`, `csv`, `ripgrep`, `rayon` all down),
 checksums equal.
+
+### `PLIRON_A64_BITBIF`: use `bit`/`bif` for vector `bitselect` accumulator & shared-mask updates
+
+`isa/aarch64/inst.isle` (`VecALUModOp::{Bit,Bif}`, `bit_vec`, `bif_vec`),
+`isa/aarch64/inst/emit.rs` (encodings `0b001_01110_10_1`/`11_1`),
+`isa/aarch64/inst/mod.rs` (pretty-print), `machinst/lower.rs`
+(`Lower::is_loop_param_update`), `isa/aarch64/lower/isle.rs`
+(`pliron_a64_bitbif`, `pliron_is_loop_param_update`,
+`pliron_multi_use_mask_single_arm`), `isa/aarch64/lower.isle`
+(`lower_bitselect_vec`). Cranelift lowered all vector `bitselect` to `bsl`,
+whose tied operand is the mask (`rd == c`), forcing a back-edge
+`mov v_acc.16b, v_mask.16b` on every iteration of select-based vector
+accumulators (and a mask copy when a mask drives multiple selects). Under
+`PLIRON_A64_BITBIF=1`, `bitselect(c, x, y)` lowers to `bif(rd=x, rn=y, rm=c)`
+or `bit(rd=y, rn=x, rm=c)` whenever an arm is a loop-carried block parameter
+updated in place or a single-use arm with a multi-use mask. Opt-in. Test
+`pliron-clif-opt/tests/aarch64_bitbif.rs`.

@@ -3877,6 +3877,9 @@ impl MachInstEmit for Inst {
 
                 let (top11, bit15_10) = match alu_op {
                     VecALUModOp::Bsl => (0b001_01110_01_1, 0b000111),
+                    // PLIRON (`PLIRON_A64_BITBIF`): BIT (op2=10) and BIF (op2=11).
+                    VecALUModOp::Bit => (0b001_01110_10_1, 0b000111),
+                    VecALUModOp::Bif => (0b001_01110_11_1, 0b000111),
                     // PLIRON: f16 lanes use the fp16 three-same space.
                     VecALUModOp::Fmla if size.lane_size() == ScalarSize::Size16 => {
                         (0b000_01110_010, 0b000011)
