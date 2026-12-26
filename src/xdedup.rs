@@ -91,10 +91,19 @@ pub(crate) fn requested() -> bool {
 }
 
 /// True when `PLIRON_XDEDUP` may run for this crate.
+///
+/// Scoped to ELF and Mach-O: the unconditional object-symbol election verifier
+/// parses emitted `.o` bytes with `object`, which here is built with `elf` and
+/// `macho` only (no COFF). On Windows/COFF (and any other format) the knob is
+/// a safe no-op rather than running dedup without verification.
 pub(crate) fn active<'tcx>(tcx: TyCtxt<'tcx>) -> bool {
     requested()
         && tcx.sess.opts.optimize != OptLevel::No
         && !tcx.sess.target.is_like_wasm
+        && matches!(
+            tcx.sess.target.options.binary_format,
+            rustc_target::spec::BinaryFormat::Elf | rustc_target::spec::BinaryFormat::MachO
+        )
         && tcx.sess.opts.incremental.is_none()
         && pliron_cfg::pass_enabled("PLIRON_XFACTS")
         && !crate::env_set("PLIRON_HOT")

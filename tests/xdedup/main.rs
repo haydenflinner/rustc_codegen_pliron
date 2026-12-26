@@ -86,8 +86,30 @@ pub mod common {
     }
 }
 
+macro_rules! anchor_step {
+    ($h:ident, $c:expr) => {
+        $h = $h.wrapping_mul(0x9e37_79b9_7f4a_7c15 ^ $c).rotate_left(13);
+        $h ^= std::hint::black_box($h >> 7).wrapping_add($c);
+        $h = $h.wrapping_mul(0xff51_afd7_ed55_8ccd ^ $c).rotate_right(17);
+        $h ^= std::hint::black_box($h << 5).wrapping_sub($c);
+    };
+}
+
+macro_rules! anchor_block {
+    ($h:ident, $b:expr) => {
+        anchor_step!($h, $b + 1);
+        anchor_step!($h, $b + 2);
+        anchor_step!($h, $b + 3);
+        anchor_step!($h, $b + 4);
+        anchor_step!($h, $b + 5);
+        anchor_step!($h, $b + 6);
+        anchor_step!($h, $b + 7);
+        anchor_step!($h, $b + 8);
+    };
+}
+
 macro_rules! cgu_mod {
-    ($m:ident, $c:expr, $k:expr, $n:expr, $drop_tag:ident) => {
+    ($m:ident, $c:expr, $k:expr, $n:expr, $drop_tag:ident, $anchor:expr) => {
         pub mod $m {
             #[inline(never)]
             pub fn filler(v: &mut [u64]) -> u64 {
@@ -103,6 +125,24 @@ macro_rules! cgu_mod {
                         v[i] = h;
                     }
                     i += 1;
+                }
+                if $anchor {
+                    anchor_block!(h, 0x10);
+                    anchor_block!(h, 0x20);
+                    anchor_block!(h, 0x30);
+                    anchor_block!(h, 0x40);
+                    anchor_block!(h, 0x50);
+                    anchor_block!(h, 0x60);
+                    anchor_block!(h, 0x70);
+                    anchor_block!(h, 0x80);
+                    anchor_block!(h, 0x90);
+                    anchor_block!(h, 0xa0);
+                    anchor_block!(h, 0xb0);
+                    anchor_block!(h, 0xc0);
+                    anchor_block!(h, 0xd0);
+                    anchor_block!(h, 0xe0);
+                    anchor_block!(h, 0xf0);
+                    anchor_block!(h, 0x100);
                 }
                 h
             }
@@ -151,10 +191,16 @@ macro_rules! cgu_mod {
     };
 }
 
-cgu_mod!(m_a, 42u64, 1u64, 1, drop_a);
-cgu_mod!(m_b, 99u64, 2u64, 3, drop_b);
-cgu_mod!(m_c, 77u64, 3u64, 5, drop_c);
-cgu_mod!(m_d, 123u64, 4u64, 7, drop_d);
+// Keep `m_a`'s CGU strictly largest (via `$anchor = true` in `filler`) even
+// under `--cfg drop_first --cfg drop_a`, so rustc's size-sorted CGU numbering
+// keeps `m_a` as `cgu.0` and leaves `m_b..m_d` at unchanged CGU names/ordinals
+// on ELF (where key A hashes the CGU name because of `.file`). That makes the
+// `PLIRON_UNSAFE_CGUCACHE_NODIGEST` probe deterministically hit key A for
+// non-owners on both ELF and Mach-O.
+cgu_mod!(m_a, 42u64, 1u64, 1, drop_a, true);
+cgu_mod!(m_b, 99u64, 2u64, 3, drop_b, false);
+cgu_mod!(m_c, 77u64, 3u64, 5, drop_c, false);
+cgu_mod!(m_d, 123u64, 4u64, 7, drop_d, false);
 
 fn main() {
     let n = std::env::args().count() + 4;
