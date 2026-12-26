@@ -6608,3 +6608,29 @@ Test `pliron-clif-opt/tests/x64_switch_pretest.rs` (x86-64 only).
   outside `Jump`/`Brif` entry edges into a dedicated preheader block outside
   the loop and exclude cloned constants from `max_livein`.
 - Covered by `pliron-clif-opt/tests/x64_tokio_wave3.rs`.
+
+### `PLIRON_X64_TWOADDR_DEFBLK`: tie integer commutative 2-addr ops to in-block dead rhs over loop-invariant lhs
+
+`isa/x64/lower.isle`, `isa/x64/lower/isle.rs`, `machinst/lower.rs`
+(`value_is_loop_invariant_in`, lazy `block_loop_depth`; keyed in
+`stepcache.rs::VENDOR_KNOBS`). Extends `pliron_twoaddr_tie_rhs` for `band`,
+`bor`, `bxor`, and `imul`: using direct use counts (`value_direct_uses`) so a
+multi-use consumer does not transitively mark a dead operand `Multiple`, ties
+the destination to single-direct-use in-block `y` when `x` is strictly loop-
+invariant (`loop_depth(def_x) < loop_depth(cur)`). Eliminates the per-byte
+`mov + imul` copy of `hash_mul` in `memchr::memmem::searcher::searcher_kind_avx2`
+without disturbing same-loop accumulator coalescing. Test
+`pliron-clif-opt/tests/x64_twoaddr_defblk.rs`.
+
+### `PLIRON_EXIT_OFFPARAM`: drop dead in-loop constant-offset loop-exit params
+
+`src/context.rs` (`Context::exit_offparam`, called right after `exit_post`;
+keyed in `stepcache.rs::VENDOR_KNOBS`). At a loop-exit merge block `b` (non-
+forwarder, `2..=16` params), if param `j` equals param `i` plus the same
+constant `k` (mod 2^w) on every incoming edge and on at least one deeper-loop
+predecessor `arg_j` is an in-loop `iadd`/`isub` whose only uses are on those
+dropped exit edges, drops param `j`, materializes `p_j = p_i + k` once at entry
+to `b`, and removes the now-dead in-loop `iadd`/`isub`. Eliminates dead midpoint
+pointer arithmetic in 2x-unrolled loops such as `core::slice::sort::unstable::
+quicksort` (`v_mid = cur + 16` alongside `v_next = cur + 32`). Test
+`pliron-clif-opt/tests/exit_offparam.rs`.

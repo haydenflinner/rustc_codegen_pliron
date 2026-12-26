@@ -376,6 +376,7 @@ impl Context {
         // (`amode_split`).
         let burr_blocks = if opt_level != OptLevel::None {
             self.exit_post();
+            self.exit_offparam();
             self.load_interleave();
             self.burr_schedule()
         } else {
@@ -8069,6 +8070,313 @@ impl Context {
         }
         if n > 0 && std::env::var_os("PLIRON_EXITPOST_DEBUG").is_some() {
             eprintln!("exitpost {}: {} exit reads", self.func.name, n);
+        }
+    }
+
+    /// PLIRON (`PLIRON_EXIT_OFFPARAM=1`, opt-in): at a loop-exit merge block
+    /// `b`, if block parameter `j` equals parameter `i` plus the same constant
+    /// `k` (mod 2^w) on every incoming edge, and on at least one deeper-loop
+    /// predecessor `arg_j` is an in-loop `iadd`/`isub` whose only uses are on
+    /// these dropped exit edges, drop parameter `j` and materialize
+    /// `p_j = p_i + k` once at entry to `b`.
+    /// Eliminates dead-in-loop midpoint address calculations left behind by
+    /// 2x-unrolled loops (e.g. `quicksort`'s `v_mid = cur + 16` alongside
+    /// `v_next = cur + 32`, where the pre-loop edge passes `base + 16` and
+    /// `base + 32`). Runs after `egraph` so the egraph cannot fold it back.
+    fn exit_offparam(&mut self) {
+        use crate::cursor::{Cursor, FuncCursor};
+        use crate::ir::{Block, BlockArg, BlockCall, Inst, InstBuilder, InstructionData, Opcode, Value};
+        use crate::FxHashMap;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("PLIRON_EXIT_OFFPARAM").is_some_and(|v| v == "1")) {
+            return;
+        }
+        if self.func.layout.num_blocks() == 0 {
+            return;
+        }
+        self.func.dfg.resolve_all_aliases();
+        self.compute_cfg();
+        self.compute_loop_analysis();
+
+        let entry = self.func.layout.entry_block();
+        let mut incoming: FxHashMap<Block, Vec<(Block, Inst, usize)>> = FxHashMap::default();
+        let mut total_uses: FxHashMap<Value, u32> = FxHashMap::default();
+
+        for b in self.func.layout.blocks() {
+            for inst in self.func.layout.block_insts(b) {
+                for v in self.func.dfg.inst_values(inst) {
+                    *total_uses.entry(self.func.dfg.resolve_aliases(v)).or_insert(0) += 1;
+                }
+            }
+            let Some(t) = self.func.layout.last_inst(b) else { continue };
+            let f = &self.func;
+            for (k, bc) in f.dfg.insts[t]
+                .branch_destination(&f.dfg.jump_tables, &f.dfg.exception_tables)
+                .iter()
+                .enumerate()
+            {
+                let tb = bc.block(&f.dfg.value_lists);
+                let np = f.dfg.num_block_params(tb);
+                if (2..=16).contains(&np) {
+                    incoming.entry(tb).or_default().push((b, t, k));
+                }
+            }
+        }
+
+        let peel_off = |func: &crate::ir::Function, mut v: Value| -> (Value, u64) {
+            let mut off: u64 = 0;
+            for _ in 0..2 {
+                v = func.dfg.resolve_aliases(v);
+                let Some(di) = func.dfg.value_def(v).inst() else { break };
+                let InstructionData::Binary { opcode, args } = func.dfg.insts[di] else { break };
+                let konst = |x: Value| -> Option<u64> {
+                    let x = func.dfg.resolve_aliases(x);
+                    match func.dfg.insts[func.dfg.value_def(x).inst()?] {
+                        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => {
+                            Some(imm.bits() as u64)
+                        }
+                        _ => None,
+                    }
+                };
+                match opcode {
+                    Opcode::Iadd => {
+                        if let Some(c) = konst(args[1]) {
+                            off = off.wrapping_add(c);
+                            v = args[0];
+                        } else if let Some(c) = konst(args[0]) {
+                            off = off.wrapping_add(c);
+                            v = args[1];
+                        } else {
+                            break;
+                        }
+                    }
+                    Opcode::Isub => {
+                        if let Some(c) = konst(args[1]) {
+                            off = off.wrapping_sub(c);
+                            v = args[0];
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            (func.dfg.resolve_aliases(v), off)
+        };
+
+        let const_diff = |func: &crate::ir::Function, a: Value, b: Value, mask: u64| -> Option<u64> {
+            let (ba, oa) = peel_off(func, a);
+            let (bb, ob) = peel_off(func, b);
+            if ba == bb {
+                return Some(ob.wrapping_sub(oa) & mask);
+            }
+            let konst = |x: Value| -> Option<u64> {
+                match func.dfg.insts[func.dfg.value_def(x).inst()?] {
+                    InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => {
+                        Some(imm.bits() as u64)
+                    }
+                    _ => None,
+                }
+            };
+            if let (Some(ca), Some(cb)) = (konst(ba), konst(bb)) {
+                return Some(cb.wrapping_add(ob).wrapping_sub(ca.wrapping_add(oa)) & mask);
+            }
+            None
+        };
+
+        let is_in_loop_pure_addsub = |func: &crate::ir::Function,
+                                      la: &crate::loop_analysis::LoopAnalysis,
+                                      v: Value,
+                                      target_lvl: usize|
+         -> Option<Inst> {
+            let di = func.dfg.value_def(v).inst()?;
+            let db = func.layout.inst_block(di)?;
+            if la.loop_level(db).level() <= target_lvl {
+                return None;
+            }
+            match func.dfg.insts[di] {
+                InstructionData::Binary { opcode: Opcode::Iadd | Opcode::Isub, .. } => Some(di),
+                _ => None,
+            }
+        };
+
+        let mut blocks: Vec<Block> = incoming.keys().copied().collect();
+        blocks.sort_unstable();
+        let mut any_changed = false;
+
+        for b in blocks {
+            if Some(b) == entry {
+                continue;
+            }
+            let (Some(first), Some(last)) = (self.func.layout.first_inst(b), self.func.layout.last_inst(b)) else {
+                continue;
+            };
+            if first == last {
+                continue;
+            }
+            let target_lvl = self.loop_analysis.loop_level(b).level();
+            let edges = &incoming[&b];
+            if !edges.iter().any(|&(pb, _, _)| self.loop_analysis.loop_level(pb).level() > target_lvl) {
+                continue;
+            }
+            let params: Vec<Value> = self.func.dfg.block_params(b).to_vec();
+            let args: Vec<Vec<Option<Value>>> = edges
+                .iter()
+                .map(|&(_, t, k)| {
+                    let f = &self.func;
+                    let bc = f.dfg.insts[t]
+                        .branch_destination(&f.dfg.jump_tables, &f.dfg.exception_tables)[k];
+                    bc.args(&f.dfg.value_lists)
+                        .map(|a| match a {
+                            BlockArg::Value(v) => Some(f.dfg.resolve_aliases(v)),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
+            if args.iter().any(|a| a.len() != params.len()) {
+                continue;
+            }
+
+            let mut dead = vec![false; params.len()];
+            let mut plan: Vec<(usize, usize, u64, Vec<Inst>)> = Vec::new();
+
+            let kills_loop_insts = |drop_idx: usize| -> Vec<Inst> {
+                let mut drop_uses: FxHashMap<Value, u32> = FxHashMap::default();
+                for a in &args {
+                    if let Some(v) = a[drop_idx] {
+                        *drop_uses.entry(v).or_insert(0) += 1;
+                    }
+                }
+                let mut dead_insts: Vec<Inst> = Vec::new();
+                for (ei, &(pb, _, _)) in edges.iter().enumerate() {
+                    if self.loop_analysis.loop_level(pb).level() <= target_lvl {
+                        continue;
+                    }
+                    let Some(v) = args[ei][drop_idx] else { continue };
+                    if total_uses.get(&v).copied().unwrap_or(0) != drop_uses.get(&v).copied().unwrap_or(0) {
+                        continue;
+                    }
+                    if let Some(di) = is_in_loop_pure_addsub(&self.func, &self.loop_analysis, v, target_lvl) {
+                        if !dead_insts.contains(&di) {
+                            dead_insts.push(di);
+                        }
+                    }
+                }
+                dead_insts
+            };
+
+            for i in 0..params.len() {
+                if dead[i] {
+                    continue;
+                }
+                let ty = self.func.dfg.value_type(params[i]);
+                if ty != crate::ir::types::I32 && ty != crate::ir::types::I64 {
+                    continue;
+                }
+                let mask = if ty.bits() == 64 { u64::MAX } else { (1u64 << ty.bits()) - 1 };
+                for j in i + 1..params.len() {
+                    if dead[i] || dead[j] || self.func.dfg.value_type(params[j]) != ty {
+                        continue;
+                    }
+                    let mut diff: Option<u64> = None;
+                    let mut ok = true;
+                    for a in &args {
+                        let (Some(va), Some(vb)) = (a[i], a[j]) else {
+                            ok = false;
+                            break;
+                        };
+                        let Some(d) = const_diff(&self.func, va, vb, mask) else {
+                            ok = false;
+                            break;
+                        };
+                        match diff {
+                            None => diff = Some(d),
+                            Some(prev) if prev != d => {
+                                ok = false;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let Some(k) = (if ok { diff } else { None }) else { continue };
+                    if k == 0 {
+                        continue;
+                    }
+                    let kills_j = kills_loop_insts(j);
+                    if !kills_j.is_empty() {
+                        dead[j] = true;
+                        plan.push((i, j, k, kills_j));
+                        continue;
+                    }
+                    let kills_i = kills_loop_insts(i);
+                    if !kills_i.is_empty() {
+                        dead[i] = true;
+                        let neg_k = k.wrapping_neg() & mask;
+                        plan.push((j, i, neg_k, kills_i));
+                        break;
+                    }
+                }
+            }
+
+            if plan.is_empty() {
+                continue;
+            }
+            any_changed = true;
+
+            // Materialize each dropped param as `p_keep + k` at entry to `b`.
+            let mut repl: Vec<(Value, Value)> = Vec::with_capacity(plan.len());
+            let mut to_remove_insts: Vec<Inst> = Vec::new();
+            for &(keep_idx, drop_idx, k, ref dead_insts) in &plan {
+                let p_keep = params[keep_idx];
+                let p_drop = params[drop_idx];
+                let ty = self.func.dfg.value_type(p_keep);
+                let mut cur = FuncCursor::new(&mut self.func).at_inst(first);
+                let kc = cur.ins().iconst(ty, k as i64);
+                let v_new = cur.ins().iadd(p_keep, kc);
+                repl.push((p_drop, v_new));
+                for &di in dead_insts {
+                    if !to_remove_insts.contains(&di) {
+                        to_remove_insts.push(di);
+                    }
+                }
+            }
+
+            // Drop dead argument positions from every incoming edge.
+            for &(_, t, k) in edges {
+                let dfg = &mut self.func.dfg;
+                let old: Vec<BlockArg> = {
+                    let d = dfg.insts[t].branch_destination(&dfg.jump_tables, &dfg.exception_tables);
+                    d[k].args(&dfg.value_lists).collect()
+                };
+                let kept: Vec<BlockArg> = old
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(n, _)| !dead[*n])
+                    .map(|(_, a)| a)
+                    .collect();
+                let nb = BlockCall::new(b, kept.into_iter(), &mut dfg.value_lists);
+                let d = dfg.insts[t].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables);
+                d[k] = nb;
+            }
+
+            // Remove dropped block params and alias them to their entry materializations.
+            for &(p_drop, v_new) in repl.iter().rev() {
+                self.func.dfg.remove_block_param(p_drop);
+                self.func.dfg.change_to_alias(p_drop, v_new);
+            }
+
+            // Remove the now-unused in-loop iadd/isub instructions.
+            for di in to_remove_insts {
+                if self.func.layout.inst_block(di).is_some() {
+                    self.func.layout.remove_inst(di);
+                }
+            }
+        }
+
+        if any_changed {
+            self.func.dfg.resolve_all_aliases();
         }
     }
 

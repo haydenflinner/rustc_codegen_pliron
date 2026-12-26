@@ -306,6 +306,11 @@ pub struct Lower<'func, I: VCodeInst> {
     /// relaxation (`try_postindex` in the aarch64 lower).
     postindex_dt: Option<crate::dominator_tree::DominatorTree>,
 
+    /// PLIRON (`PLIRON_X64_TWOADDR_DEFBLK`): lazy per-block loop depth
+    /// (`LoopAnalysis::loop_level`), computed only when an in-block single-use
+    /// commutative operand meets a cross-block operand.
+    block_loop_depth: Option<SecondaryMap<Block, u8>>,
+
     /// PLIRON: lazily-built set of blockparams whose every incoming
     /// blockcall arg is provably narrow-clean (aarch64
     /// `narrow_uext_clean`; built by `clean_blockparams` there).
@@ -598,6 +603,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             pending_out_movs: smallvec![],
             analysis_cfg: None,
             postindex_dt: None,
+            block_loop_depth: None,
             narrow_clean_params: None,
             flags,
         })
@@ -3162,6 +3168,37 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             ValueDef::Param(b, _) => Some(b),
             _ => None,
         }
+    }
+
+    /// PLIRON (`PLIRON_X64_TWOADDR_DEFBLK`): true when `val` is defined in a
+    /// block at strictly lower loop depth than `block`, so `val` is loop-
+    /// invariant across `block`'s loop backedge and cannot be a loop-carried
+    /// accumulator of that loop.
+    pub fn value_is_loop_invariant_in(&mut self, val: Value, block: Block) -> bool {
+        let Some(def_b) = self.value_def_block(val) else {
+            return false;
+        };
+        if def_b == block {
+            return false;
+        }
+        if self.block_loop_depth.is_none() {
+            let f = self.f;
+            let cfg = self
+                .analysis_cfg
+                .get_or_insert_with(|| crate::flowgraph::ControlFlowGraph::with_function(f));
+            let dt = self
+                .postindex_dt
+                .get_or_insert_with(|| crate::dominator_tree::DominatorTree::with_function(f, cfg));
+            let mut la = crate::loop_analysis::LoopAnalysis::new();
+            la.compute(f, cfg, dt);
+            let mut depths = SecondaryMap::with_default(0u8);
+            for b in f.layout.blocks() {
+                depths[b] = la.loop_level(b).level().min(u8::MAX as usize) as u8;
+            }
+            self.block_loop_depth = Some(depths);
+        }
+        let depths = self.block_loop_depth.as_ref().unwrap();
+        depths[block] > depths[def_b]
     }
 
     /// PLIRON: is `val` used by at most one instruction

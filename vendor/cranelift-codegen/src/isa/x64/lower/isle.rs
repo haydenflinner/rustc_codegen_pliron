@@ -1016,6 +1016,37 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON && self.pliron_not_iconst(val) && self.sinkable_load(val).is_none()
     }
 
+    /// pliron (`PLIRON_X64_TWOADDR` + opt-in `PLIRON_X64_TWOADDR_DEFBLK`):
+    /// tie a commutative integer two-address op (`imul`, `band`, `bor`, `bxor`)
+    /// to `y` instead of `x` when `y` is a single-use register operand and
+    /// either `x` has multiple uses, or (under `PLIRON_X64_TWOADDR_DEFBLK=1`,
+    /// using direct use counts so a multi-use consumer doesn't transitively
+    /// mask a single-use operand) `y` has one direct use defined in the
+    /// current block while `x` is loop-invariant in that block (`loop_depth(x)
+    /// < loop_depth(cur)`). Restricting `x` to strictly shallower loop depth
+    /// guarantees `x` is live across the loop backedge (copy unavoidable if
+    /// tied to `x`) and never disrupts same-loop accumulator coalescing.
+    #[inline]
+    fn pliron_twoaddr_tie_rhs(&mut self, x: Value, y: Value) -> bool {
+        if !self.pliron_twoaddr_reg_operand(y) {
+            return false;
+        }
+        if !self.value_has_multiple_uses(y) && self.value_has_multiple_uses(x) {
+            return true;
+        }
+        static DEFBLK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_TWOADDR_DEFBLK").as_deref() == Ok("1")
+        });
+        if !*DEFBLK || !self.lower_ctx.value_single_direct_use(y) {
+            return false;
+        }
+        let Some(cur) = self.lower_ctx.cur_inst_block() else {
+            return false;
+        };
+        self.lower_ctx.value_def_block(y) == Some(cur)
+            && self.lower_ctx.value_is_loop_invariant_in(x, cur)
+    }
+
     /// pliron (`PLIRON_X64_TWOADDR_F`, default on, `=0` off): tie a commutative SSE
     /// `fadd`/`fmul` destination to `y` instead of `x` when `y` dies here
     /// (one use, defined in this block, a register operand) and `x` lives

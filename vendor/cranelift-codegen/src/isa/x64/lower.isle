@@ -651,6 +651,9 @@
 (decl pure pliron_twoaddr_reg_operand (Value) bool)
 (extern constructor pliron_twoaddr_reg_operand pliron_twoaddr_reg_operand)
 
+(decl pure pliron_twoaddr_tie_rhs (Value Value) bool)
+(extern constructor pliron_twoaddr_tie_rhs pliron_twoaddr_tie_rhs)
+
 ;; pliron: commutative two-address ops should tie their destination to
 ;; the operand that dies here. When `x` is multi-use but `y` is not,
 ;; emitting `and y,x` lets regalloc reuse/overwrite `y` instead of
@@ -658,9 +661,7 @@
 ;; RMI operand (`pliron_twoaddr_reg_operand`), where they are free.
 (rule 4 (lower (band ty x y))
       (if (ty_int_ref_scalar_64 ty))
-      (if-let true (value_has_multiple_uses x))
-      (if-let false (value_has_multiple_uses y))
-      (if-let true (pliron_twoaddr_reg_operand y))
+      (if-let true (pliron_twoaddr_tie_rhs x y))
       (x64_and ty y x))
 
 ;; f32 and f64
@@ -861,9 +862,7 @@
 
 (rule 4 (lower (bor ty x y))
       (if (ty_int_ref_scalar_64 ty))
-      (if-let true (value_has_multiple_uses x))
-      (if-let false (value_has_multiple_uses y))
-      (if-let true (pliron_twoaddr_reg_operand y))
+      (if-let true (pliron_twoaddr_tie_rhs x y))
       (x64_or ty y x))
 
 ;; f32 and f64
@@ -1027,9 +1026,7 @@
 
 (rule 2 (lower (bxor ty x y))
       (if (ty_int_ref_scalar_64 ty))
-      (if-let true (value_has_multiple_uses x))
-      (if-let false (value_has_multiple_uses y))
-      (if-let true (pliron_twoaddr_reg_operand y))
+      (if-let true (pliron_twoaddr_tie_rhs x y))
       (x64_xor ty y x))
 
 ;; f32 and f64
@@ -1582,9 +1579,7 @@
 ;; three-operand immediate encoding.
 (rule 9 (lower (imul (ty_32_or_64 ty) x y))
          (if-let true (pliron_not_iconst x))
-         (if-let true (value_has_multiple_uses x))
-         (if-let false (value_has_multiple_uses y))
-         (if-let true (pliron_twoaddr_reg_operand y))
+         (if-let true (pliron_twoaddr_tie_rhs x y))
          (x64_imul ty y x))
 
 (rule -4 (lower (imul (ty_int_ref_16_to_64 ty) x (i32_from_iconst y)))
