@@ -42,6 +42,19 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-26 (`docs/history/2026-12-26-x64-inline-always-tf.md`): allow
+    // `#[inline]`/`#[inline(always)]` `#[target_feature]` leaf wrappers (the
+    // real `core::core_arch` shape) and `#[inline(always)]` non-feature
+    // wrappers blocked from inlining them in bottom-up `ALWAYS_ONLY` (e.g.
+    // `blake3::avx2::round`) past the raw-op `PLIRON_INLINE_CALLER_MAX` cap
+    // up to 16x, charging accepted leaf wrappers as 1 op instead of pre-SROA
+    // scaffolding. Never weakens `tf::inline_ok`. x86-64 exact callgrind:
+    // `blake3` 273.90M -> 35.22M (9.42x -> 1.21x, -238.68M; `_mm256_` syms
+    // 20 -> 0, `hash8` 98 KB -> 10.3 KB, `callq` 1,154 -> 13, `reject (cap)`
+    // 2,294 -> 8); `ripgrep` -0.72M; 10/10 popular crates equal checksums and
+    // clean (`image`, `httparse`, `rayon`, `zstd`, `csv` exact 0 delta).
+    // Off switch: `PLIRON_INLINE_ALWAYS_TF=0`.
+    "PLIRON_INLINE_ALWAYS_TF",
     // 2026-12-26 (`docs/history/2026-12-26-tokio-x64.md`): tokio x86-64 exact
     // callgrind 1.1834x -> 1.1751x (-2.07M; with `PLIRON_INLINE_DROPLIM=256`
     // 1.1485x, -8.75M; `mfence` 309 -> 216 static, -0.72M dynamic); 10/10
