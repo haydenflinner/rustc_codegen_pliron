@@ -2373,7 +2373,14 @@ fn icmpoff(
 /// tree — `x + k != C` → `x != C - k`, `a - b != 0` → `a != b`, and the
 /// `len - (-ptr) - d - 1 != 0` chains rustc's parse/decode loops build
 /// become `a + K != b`: one compare, no negation plumbing.
-fn icmpk(pos: &mut FuncCursor, inst: Inst, cc: IntCC, x: Value, c: i64) -> bool {
+fn icmpk(
+    pos: &mut FuncCursor,
+    inst: Inst,
+    cc: IntCC,
+    x: Value,
+    c: i64,
+    shared_isub: Option<&FxHashSet<Value>>,
+) -> bool {
     if !matches!(cc, IntCC::Equal | IntCC::NotEqual) {
         return false;
     }
@@ -2384,6 +2391,22 @@ fn icmpk(pos: &mut FuncCursor, inst: Inst, cc: IntCC, x: Value, c: i64) -> bool 
     }
     // `c` comes in as the raw `iconst` bits — sign-extend at `ty`.
     let c = sext(c as u64, ty.bits());
+    // Opt-in `PLIRON_ICMPK_KEEP_SHARED=1`: keep `icmp eq/ne (isub a, b), c`
+    // when `c != 0` and the `isub` has >= 2 uses (e.g. multi-arm slice length
+    // dispatch `len == 2`, `len == 4`, `len == 3`), rather than turning one
+    // shared `sub` into N unshared `lea [a - c]` instructions.
+    if c != 0
+        && let Some(shared) = shared_isub
+        && shared.contains(&x)
+        && pos
+            .func
+            .dfg
+            .value_def(x)
+            .inst()
+            .is_some_and(|d| pos.func.dfg.insts[d].opcode() == Opcode::Isub)
+    {
+        return false;
+    }
     let Some((terms, mut koff, consumed)) = lin_flat(pos.func, x, c.wrapping_neg()) else {
         return false;
     };
@@ -9523,7 +9546,7 @@ pub fn run(func: &mut Function, x64: bool) -> usize {
                     // — `x+k != C` → `x != C-k`, `a-b != 0` → `a != b`.
                     if icmpk_on
                         && matches!(cc, IntCC::Equal | IntCC::NotEqual)
-                        && icmpk(&mut pos, inst, cc, x, k)
+                        && icmpk(&mut pos, inst, cc, x, k, None)
                     {
                         n += 1;
                         continue;
@@ -11557,6 +11580,73 @@ fn eval_cmp(func: &mut Function, v: Value, cc: IntCC, k: u64, w: u32, depth: u32
         return None;
     }
     let d = func.dfg.value_def(v).inst()?;
+    // Opt-in `PLIRON_SELORD_BSWAP=1`: `iadd(b, c)` / `isub(b, c)` / `isub(c, b)`
+    // where `b` is 0/1 takes only two values (`0±c`, `1±c`), e.g. the
+    // `iadd(uext(x >u K), -1)` arm of egraph-lowered `memcmp`/`Ord::cmp`.
+    if pliron_cfg::env_is("PLIRON_SELORD_BSWAP", "1")
+        && let InstructionData::Binary {
+            opcode: op @ (Opcode::Iadd | Opcode::Isub),
+            args,
+        } = func.dfg.insts[d]
+    {
+        let hit = match op {
+            Opcode::Iadd => {
+                if let Some(kv) = iconst(func, args[1])
+                    && is01(func, args[0], 4)
+                {
+                    Some((args[0], kv as u64, (kv as u64).wrapping_add(1)))
+                } else if let Some(kv) = iconst(func, args[0])
+                    && is01(func, args[1], 4)
+                {
+                    Some((args[1], kv as u64, (kv as u64).wrapping_add(1)))
+                } else {
+                    None
+                }
+            }
+            Opcode::Isub => {
+                if let Some(kv) = iconst(func, args[1])
+                    && is01(func, args[0], 4)
+                {
+                    Some((
+                        args[0],
+                        0u64.wrapping_sub(kv as u64),
+                        1u64.wrapping_sub(kv as u64),
+                    ))
+                } else if let Some(kv) = iconst(func, args[0])
+                    && is01(func, args[1], 4)
+                {
+                    Some((args[1], kv as u64, (kv as u64).wrapping_sub(1)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((b, v0, v1)) = hit {
+            let b = func.dfg.resolve_aliases(b);
+            let t0 = cc_eval(cc, v0, k, w);
+            let t1 = cc_eval(cc, v1, k, w);
+            if let Some((x, y, m, src)) = bool_mask(func, b, 4) {
+                let m2 = (if t0 { !m } else { 0 } | if t1 { m } else { 0 }) & OC_ALL;
+                if m2 == m
+                    && let Some(s) = src
+                {
+                    return Some(CmpVal::V(s, false));
+                }
+                return Some(match m2 {
+                    0 => CmpVal::K(false),
+                    OC_ALL => CmpVal::K(true),
+                    m => CmpVal::P(x, y, m),
+                });
+            }
+            return Some(match (t0, t1) {
+                (false, false) => CmpVal::K(false),
+                (true, true) => CmpVal::K(true),
+                (false, true) => CmpVal::V(b, false),
+                (true, false) => CmpVal::V(b, true),
+            });
+        }
+    }
     let InstructionData::Ternary {
         opcode: Opcode::Select,
         args,
@@ -11613,6 +11703,10 @@ fn sel_cmp(func: &mut Function, c: Value, ea: CmpVal, eb: CmpVal) -> Option<CmpV
 /// `icmp ne` next to the one it replaced.
 pub(crate) struct CmpReuse {
     imap: FxHashMap<(IntCC, Value, Value), Vec<Inst>>,
+    /// For `PLIRON_SELORD_BSWAP`: `icmp eq/ne x, K` indexed by masked `K` bits
+    /// so `bswap(x) == bswap(K)` can alias directly to a dominating compare
+    /// with a different `iconst` Value ID (letting `edgeknown::retests` fire).
+    eq_k: FxHashMap<(IntCC, Value, u64), Vec<Inst>>,
     dt: DominatorTree,
 }
 
@@ -11621,6 +11715,8 @@ impl CmpReuse {
         use cranelift_codegen::dominator_tree::DominatorTree;
         let cfg = ControlFlowGraph::with_function(func);
         let mut imap: FxHashMap<(IntCC, Value, Value), Vec<Inst>> = FxHashMap::default();
+        let mut eq_k: FxHashMap<(IntCC, Value, u64), Vec<Inst>> = FxHashMap::default();
+        let bswap_on = pliron_cfg::env_is("PLIRON_SELORD_BSWAP", "1");
         for b in func.layout.blocks() {
             for i in func.layout.block_insts(b) {
                 if let InstructionData::IntCompare {
@@ -11630,20 +11726,59 @@ impl CmpReuse {
                     ..
                 } = func.dfg.insts[i]
                 {
-                    imap.entry((
-                        cond,
-                        func.dfg.resolve_aliases(args[0]),
-                        func.dfg.resolve_aliases(args[1]),
-                    ))
-                    .or_default()
-                    .push(i);
+                    let a0 = func.dfg.resolve_aliases(args[0]);
+                    let a1 = func.dfg.resolve_aliases(args[1]);
+                    imap.entry((cond, a0, a1)).or_default().push(i);
+                    if bswap_on && matches!(cond, IntCC::Equal | IntCC::NotEqual) {
+                        let mask = umax_ty(func.dfg.value_type(a0));
+                        if let Some(k) = iconst(func, a1) {
+                            eq_k.entry((cond, a0, (k as u64) & mask))
+                                .or_default()
+                                .push(i);
+                        } else if let Some(k) = iconst(func, a0) {
+                            eq_k.entry((cond, a1, (k as u64) & mask))
+                                .or_default()
+                                .push(i);
+                        }
+                    }
                 }
             }
         }
         Self {
             imap,
+            eq_k,
             dt: DominatorTree::with_function(func, &cfg),
         }
+    }
+
+    fn get_eq_k(&self, func: &Function, cc: IntCC, x: Value, k: i64, at: Inst) -> Option<Value> {
+        let mask = umax_ty(func.dfg.value_type(x));
+        let ku = (k as u64) & mask;
+        for &ci in self.eq_k.get(&(cc, x, ku))? {
+            if func.layout.inst_block(ci).is_none() {
+                continue;
+            }
+            let InstructionData::IntCompare {
+                opcode: Opcode::Icmp,
+                cond: c2,
+                args,
+                ..
+            } = func.dfg.insts[ci]
+            else {
+                continue;
+            };
+            if c2 != cc || !self.dt.try_dominates(ci, at, &func.layout) {
+                continue;
+            }
+            let a0 = func.dfg.resolve_aliases(args[0]);
+            let a1 = func.dfg.resolve_aliases(args[1]);
+            let ok = (a0 == x && iconst(func, a1).is_some_and(|c| (c as u64) & mask == ku))
+                || (a1 == x && iconst(func, a0).is_some_and(|c| (c as u64) & mask == ku));
+            if ok {
+                return Some(func.dfg.first_result(ci));
+            }
+        }
+        None
     }
 
     /// A dominating `icmp cc x, y` already producing this compare.
@@ -11708,6 +11843,49 @@ fn mkcmp(
     Some(v)
 }
 
+/// Unwrap `bswap` under `icmp eq/ne`: `bswap(x) == K` -> `x == bswap(K)`,
+/// `bswap(x) == bswap(y)` -> `x == y` (widths 16/32/64).
+fn unwrap_bswap_eq(func: &Function, x: Value, y: Value) -> Option<(Value, Option<Value>, Option<i64>)> {
+    let x = func.dfg.resolve_aliases(x);
+    let y = func.dfg.resolve_aliases(y);
+    let bits = func.dfg.value_type(x).bits();
+    if !matches!(bits, 16 | 32 | 64) {
+        return None;
+    }
+    let bswap_arg = |v: Value| -> Option<Value> {
+        let d = func.dfg.value_def(v).inst()?;
+        match func.dfg.insts[d] {
+            InstructionData::Unary {
+                opcode: Opcode::Bswap,
+                arg,
+            } => Some(func.dfg.resolve_aliases(arg)),
+            _ => None,
+        }
+    };
+    let swap = |k: i64| -> i64 {
+        match bits {
+            16 => (k as u16).swap_bytes() as i16 as i64,
+            32 => (k as u32).swap_bytes() as i32 as i64,
+            64 => (k as u64).swap_bytes() as i64,
+            _ => unreachable!(),
+        }
+    };
+    if let (Some(a), Some(b)) = (bswap_arg(x), bswap_arg(y)) {
+        return Some((a, Some(b), None));
+    }
+    if let Some(a) = bswap_arg(x)
+        && let Some(k) = iconst(func, y)
+    {
+        return Some((a, None, Some(swap(k))));
+    }
+    if let Some(b) = bswap_arg(y)
+        && let Some(k) = iconst(func, x)
+    {
+        return Some((b, None, Some(swap(k))));
+    }
+    None
+}
+
 /// `icmp cc x, K` where `x` is a bool chain or a `select` of
 /// evaluable arms — rewrite/alias to the collapsed form.
 pub(crate) fn selord_icmp(
@@ -11717,6 +11895,43 @@ pub(crate) fn selord_icmp(
     args: [Value; 2],
     reuse: &mut Option<CmpReuse>,
 ) -> bool {
+    let bswap_on = pliron_cfg::env_is("PLIRON_SELORD_BSWAP", "1");
+    if bswap_on
+        && matches!(cond, IntCC::Equal | IntCC::NotEqual)
+        && let Some((a, b, sk)) = unwrap_bswap_eq(pos.func, args[0], args[1])
+    {
+        let r = reuse.get_or_insert_with(|| CmpReuse::new(pos.func));
+        if let Some(k) = sk
+            && let Some(existing) = r.get_eq_k(pos.func, cond, a, k, inst)
+        {
+            let old = pos.func.dfg.first_result(inst);
+            pos.func.dfg.clear_results(inst);
+            pos.remove_inst_and_step_back();
+            pos.func.dfg.change_to_alias(old, existing);
+            return true;
+        }
+        let rhs = match (b, sk) {
+            (Some(b), _) => b,
+            (None, Some(k)) => {
+                let ty = pos.func.dfg.value_type(a);
+                pos.ins().iconst(ty, k)
+            }
+            _ => unreachable!(),
+        };
+        if let Some(existing) = r.get(pos.func, cond, a, rhs, inst) {
+            let old = pos.func.dfg.first_result(inst);
+            pos.func.dfg.clear_results(inst);
+            pos.remove_inst_and_step_back();
+            pos.func.dfg.change_to_alias(old, existing);
+        } else {
+            pos.func.dfg.insts[inst] = InstructionData::IntCompare {
+                opcode: Opcode::Icmp,
+                cond,
+                args: [a, rhs],
+            };
+        }
+        return true;
+    }
     let (cond, x, k) = if let Some(k) = iconst(pos.func, args[1]) {
         (cond, args[0], k)
     } else if let Some(k) = iconst(pos.func, args[0]) {
@@ -11790,9 +12005,34 @@ pub(crate) fn selord_icmp(
     let (Some(ea), Some(eb)) = (ea, eb) else {
         return false;
     };
-    let Some(cv) = sel_cmp(pos.func, pos.func.dfg.resolve_aliases(sa[0]), ea, eb) else {
+    let Some(mut cv) = sel_cmp(pos.func, pos.func.dfg.resolve_aliases(sa[0]), ea, eb) else {
         return false;
     };
+    if bswap_on
+        && let CmpVal::P(x, y, m) = cv
+        && let Some(cc2 @ (IntCC::Equal | IntCC::NotEqual)) = mask_cc(m)
+        && let Some((a, b, sk)) = unwrap_bswap_eq(pos.func, x, y)
+    {
+        let r = reuse.get_or_insert_with(|| CmpReuse::new(pos.func));
+        if let Some(k) = sk
+            && let Some(existing) = r.get_eq_k(pos.func, cc2, a, k, inst)
+        {
+            let old = pos.func.dfg.first_result(inst);
+            pos.func.dfg.clear_results(inst);
+            pos.remove_inst_and_step_back();
+            pos.func.dfg.change_to_alias(old, existing);
+            return true;
+        }
+        let rhs = match (b, sk) {
+            (Some(b), _) => b,
+            (None, Some(k)) => {
+                let ty = pos.func.dfg.value_type(a);
+                pos.ins().iconst(ty, k)
+            }
+            _ => unreachable!(),
+        };
+        cv = CmpVal::P(a, rhs, if cc2 == IntCC::Equal { OC_EQ } else { !OC_EQ & OC_ALL });
+    }
     let Some(res) = mkcmp(pos, cv, reuse, inst) else {
         return false;
     };
@@ -12360,6 +12600,39 @@ fn post_sweep(func: &mut Function, x64: bool) -> usize {
         return n;
     }
     let mut reuse = None;
+    let shared_isub: Option<FxHashSet<Value>> =
+        (icmpk_on && pliron_cfg::env_is("PLIRON_ICMPK_KEEP_SHARED", "1")).then(|| {
+            let mut cnt: FxHashMap<Value, u32> = FxHashMap::default();
+            for b in func.layout.blocks() {
+                for i in func.layout.block_insts(b) {
+                    for &v in func.dfg.inst_args(i) {
+                        let v = func.dfg.resolve_aliases(v);
+                        *cnt.entry(v).or_default() += 1;
+                    }
+                    for bc in func.dfg.insts[i]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                    {
+                        for a in bc.args(&func.dfg.value_lists) {
+                            if let BlockArg::Value(v) = a {
+                                let v = func.dfg.resolve_aliases(v);
+                                *cnt.entry(v).or_default() += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            cnt.into_iter()
+                .filter_map(|(v, c)| {
+                    (c >= 2
+                        && func
+                            .dfg
+                            .value_def(v)
+                            .inst()
+                            .is_some_and(|d| func.dfg.insts[d].opcode() == Opcode::Isub))
+                    .then_some(v)
+                })
+                .collect()
+        });
     // The decrement boundary idiom often sits on a loop-carried clamp
     // (miniz_oxide's `match_len`): a definition-local nonzero proof cannot
     // see through the loop param, but the range edge facts can use the
@@ -12421,7 +12694,7 @@ fn post_sweep(func: &mut Function, x64: bool) -> usize {
                         (cond, args[0], iconst(pos.func, args[1]))
                     };
                     if let Some(k) = k
-                        && icmpk(&mut pos, inst, cc, x, k)
+                        && icmpk(&mut pos, inst, cc, x, k, shared_isub.as_ref())
                     {
                         n += 1;
                     }
