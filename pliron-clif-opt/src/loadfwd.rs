@@ -5012,7 +5012,7 @@ fn pre(
         );
         av.get(&loc)
             .copied()
-            .filter(|&v| f.dfg.value_type(v) == loc.2)
+            .filter(|&v| v == seed || f.dfg.value_type(v) == loc.2)
     };
     let preserves = |f: &Function, x: Block, loc: Loc| -> bool {
         let mut av = av_sc.borrow_mut();
