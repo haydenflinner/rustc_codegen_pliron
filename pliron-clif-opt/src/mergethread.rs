@@ -82,6 +82,197 @@ struct Plan {
     succ: [Block; 2],
 }
 
+/// Partial back-edge specialization plan (`PLIRON_MERGETHREAD_BACKEDGE`):
+/// clone a small storing merge `r` onto incoming edge(s) whose constants
+/// decide a loop back-edge `succ[pick]`, leaving `r` intact for the
+/// remaining (exit) edges. When every remaining edge decides `succ[1 - pick]`,
+/// `fold_rest` records `Some(1 - pick)` to fold `r`'s `brif` to a `jump`.
+struct BackEdgePlan {
+    r: Block,
+    ins: Vec<In>,
+    succ: [Block; 2],
+    fold_rest: Option<usize>,
+}
+
+/// Maximum back-edges cloned from one merge block (bounds code growth).
+const MAX_BACKEDGE_CLONES: usize = 2;
+
+fn def_block(func: &Function, v: Value) -> Option<Block> {
+    match func.dfg.resolved_value_def(func.dfg.resolve_aliases(v)) {
+        ValueDef::Result(i, _) => func.layout.inst_block(i),
+        ValueDef::Param(b, _) => Some(b),
+        _ => None,
+    }
+}
+
+/// Plan a partial back-edge specialization of a small storing merge `r`
+/// whose `brif` is decided by constant edge arguments on at least one
+/// loop back-edge (`dt.block_dominates(succ[pick], pblock)`).
+fn plan_backedge(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    r: Block,
+    uses: &FxHashMap<Value, Vec<Block>>,
+) -> Option<BackEdgePlan> {
+    let t = func.layout.last_inst(r)?;
+    let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[t] else { return None };
+    let arg = func.dfg.resolve_aliases(arg);
+    let succ = [blocks[0].block(&func.dfg.value_lists), blocks[1].block(&func.dfg.value_lists)];
+    if succ[0] == succ[1] || succ.contains(&r) || Some(r) == func.layout.entry_block() {
+        return None;
+    }
+    let mut n = 0;
+    for i in func.layout.block_insts(r) {
+        if i == t {
+            continue;
+        }
+        let op = func.dfg.insts[i].opcode();
+        let pure = !(op.is_call() || op.can_load() || op.can_trap() || op.other_side_effects() || op.is_branch())
+            && (!op.can_store() || plain_store(op));
+        if !pure {
+            return None;
+        }
+        if op != Opcode::Iconst {
+            n += 1;
+        }
+    }
+    if n > MAX_INSTS {
+        return None;
+    }
+
+    // Collect all incoming edges of `r`.
+    let mut all_edges: Vec<(Block, Inst, usize, Vec<BlockArg>, Option<usize>)> = Vec::new();
+    for p in cfg.pred_iter(r) {
+        if p.block == r {
+            return None;
+        }
+        let pt = p.inst;
+        if !matches!(func.dfg.insts[pt].opcode(), Opcode::Jump | Opcode::Brif) {
+            return None;
+        }
+        let dests = func.dfg.insts[pt].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+        for (slot, bc) in dests.iter().enumerate() {
+            if bc.block(&func.dfg.value_lists) != r {
+                continue;
+            }
+            let args: Vec<BlockArg> = bc.args(&func.dfg.value_lists).collect();
+            let pick = if args.iter().any(|a| matches!(a, BlockArg::Value(v) if defined_in(func, r, *v))) {
+                None
+            } else {
+                decide(func, r, &args, arg, t).map(|c| if c != 0 { 0 } else { 1 })
+            };
+            all_edges.push((p.block, pt, slot, args, pick));
+        }
+    }
+    if all_edges.len() < 2 {
+        return None;
+    }
+
+    // Collect defs of `r` and free values read by `r` (body + chosen succ args).
+    let mut defs: Vec<Value> = func.dfg.block_params(r).to_vec();
+    for i in func.layout.block_insts(r) {
+        defs.extend_from_slice(func.dfg.inst_results(i));
+    }
+
+    for pick in [0usize, 1] {
+        let s = succ[pick];
+        let other = succ[1 - pick];
+        // Soundness (zero SSA repair): every external use of any value defined
+        // in `r` must be dominated by `other` (which the specialized back-edges
+        // never enter, and `r` continues to dominate).
+        let escapes_ok = defs.iter().all(|&v| {
+            uses.get(&v).map(|u| u.as_slice()).unwrap_or(&[]).iter().all(|&ub| {
+                ub == r || (dt.block_dominates(r, ub) && dt.block_dominates(other, ub))
+            })
+        });
+        if !escapes_ok {
+            continue;
+        }
+
+        // Free values read inside `r`'s body or `blocks[pick]`'s arguments.
+        let mut free_vals: Vec<Value> = Vec::new();
+        for i in func.layout.block_insts(r) {
+            if i == t {
+                continue;
+            }
+            for v in func.dfg.inst_values(i) {
+                let v = func.dfg.resolve_aliases(v);
+                if !defined_in(func, r, v) {
+                    free_vals.push(v);
+                }
+            }
+        }
+        for a in blocks[pick].args(&func.dfg.value_lists) {
+            if let BlockArg::Value(v) = a {
+                let v = func.dfg.resolve_aliases(v);
+                if !defined_in(func, r, v) {
+                    free_vals.push(v);
+                }
+            }
+        }
+
+        let mut ins = Vec::new();
+        let mut rest_all_other = true;
+        let mut rest_count = 0usize;
+        for (pb, pt, slot, args, epick) in &all_edges {
+            // `dt.block_dominates(s, *pb)` guarantees `pb -> nb -> s` is a
+            // back-edge to a dominating header, so it can never introduce an
+            // irreducible loop.
+            if *epick == Some(pick)
+                && dt.block_dominates(s, *pb)
+                && !dt.block_dominates(r, *pb)
+                && free_vals
+                    .iter()
+                    .all(|&v| def_block(func, v).is_some_and(|db| dt.block_dominates(db, *pb)))
+            {
+                ins.push(In { inst: *pt, slot: *slot, args: args.clone(), pick });
+            } else {
+                rest_count += 1;
+                if *epick != Some(1 - pick) {
+                    rest_all_other = false;
+                }
+            }
+        }
+        if ins.is_empty() || ins.len() > MAX_BACKEDGE_CLONES || rest_count == 0 {
+            continue;
+        }
+        let fold_rest = rest_all_other.then_some(1 - pick);
+        return Some(BackEdgePlan { r, ins, succ, fold_rest });
+    }
+    None
+}
+
+fn apply_backedge(func: &mut Function, p: BackEdgePlan) {
+    let r = p.r;
+    for e in &p.ins {
+        if func.dfg.insts[e.inst].opcode() == Opcode::Jump {
+            let (_, bc) = copy_body(func, r, &e.args, e.pick, e.inst);
+            let dfg = &mut func.dfg;
+            dfg.insts[e.inst].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[e.slot] = bc;
+        } else {
+            let pb = func.layout.inst_block(e.inst).unwrap();
+            let nb = func.dfg.make_block();
+            func.layout.insert_block_after(nb, pb);
+            let j = FuncCursor::new(func).at_bottom(nb).ins().jump(p.succ[e.pick], &[]);
+            let (_, bc) = copy_body(func, r, &e.args, e.pick, j);
+            let dfg = &mut func.dfg;
+            dfg.insts[j].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[0] = bc;
+            let into = BlockCall::new(nb, [], &mut dfg.value_lists);
+            dfg.insts[e.inst].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[e.slot] = into;
+        }
+    }
+    if let Some(other_idx) = p.fold_rest {
+        let t = func.layout.last_inst(r).unwrap();
+        let InstructionData::Brif { blocks, .. } = func.dfg.insts[t] else { unreachable!() };
+        let destination = blocks[other_idx];
+        func.dfg.insts[t] = InstructionData::Jump {
+            opcode: Opcode::Jump,
+            destination,
+        };
+    }
+}
+
 fn plan(func: &Function, cfg: &ControlFlowGraph, dt: &DominatorTree, r: Block, uses: &FxHashMap<Value, Vec<Block>>, eval: bool) -> Option<Plan> {
     let t = func.layout.last_inst(r)?;
     let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[t] else { return None };
@@ -297,6 +488,9 @@ pub fn run(func: &mut Function) -> usize {
 /// `run`, with `eval` choosing whether a branch on a value the merge
 /// computes from its parameters is threaded too.
 pub fn run_with(func: &mut Function, eval: bool) -> usize {
+    static BACKEDGE: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_MERGETHREAD_BACKEDGE", "1"));
+    let allow_backedge = *BACKEDGE;
     let mut n = 0;
     for _ in 0..MAX_ROUNDS {
         let cfg = ControlFlowGraph::with_function(func);
@@ -313,22 +507,39 @@ pub fn run_with(func: &mut Function, eval: bool) -> usize {
                 }
             }
         }
-        let Some(p) = func
+        if let Some(p) = func
             .layout
             .blocks()
             .filter(|&b| dt.is_reachable(b))
             .find_map(|b| plan(func, &cfg, &dt, b, &uses, eval))
-        else {
-            break;
-        };
-        if !pliron_cfg::bisect("mergethread") {
-            break;
+        {
+            if !pliron_cfg::bisect("mergethread") {
+                break;
+            }
+            apply(func, &dt, p, &uses_at);
+            // A successor no edge picked is unreachable and may still use the
+            // removed merge's values.
+            crate::jumpthread::remove_unreachable_blocks(func);
+            n += 1;
+            continue;
         }
-        apply(func, &dt, p, &uses_at);
-        // A successor no edge picked is unreachable and may still use the
-        // removed merge's values.
-        crate::jumpthread::remove_unreachable_blocks(func);
-        n += 1;
+        if allow_backedge {
+            if let Some(bp) = func
+                .layout
+                .blocks()
+                .filter(|&b| dt.is_reachable(b))
+                .find_map(|b| plan_backedge(func, &cfg, &dt, b, &uses))
+            {
+                if !pliron_cfg::bisect("mergethread") {
+                    break;
+                }
+                apply_backedge(func, bp);
+                crate::jumpthread::remove_unreachable_blocks(func);
+                n += 1;
+                continue;
+            }
+        }
+        break;
     }
     n
 }
