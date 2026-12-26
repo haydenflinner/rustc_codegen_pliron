@@ -50,6 +50,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // zstd -0.02M). Off switches: `=0` (`PLIRON_INLINE_DROPLIM=64` prior cap).
     "PLIRON_X64_ATOMIC_ORDER",
     "PLIRON_MASK01_NICHE",
+    // 2026-12-26 (`docs/history/2026-12-26-zstd.md`): keep `#[cold]`
+    // single-caller callees containing a loop out of non-`#[cold]` callers'
+    // free single-site inline (`BitWriter::write_bits_64 -> write_bits_64_cold`),
+    // leaving loop-free cold shims (`do_reserve_and_handle`) unchanged.
+    // zstd exact 327.26M -> 296.92M (-30.34M, 1.1219x -> 1.0179x; macOS
+    // cycles 1.1502x -> 0.9727x), held-out rust-html-rewriter -420k (-0.46%),
+    // all 6 other held-out benchmarks and 9 other popular crates flat
+    // (0 regressions), checksums equal. Test `inline_coldonce_loop.rs`.
+    // Off switch: `PLIRON_INLINE_COLDONCE_LOOP=0`.
+    "PLIRON_INLINE_COLDONCE_LOOP",
     // 2026-12-26 (`docs/history/2026-12-26-tokio-wave2.md`): tokio exact
     // callgrind 1.0334x -> 1.0286x (284.24M -> 282.91M, -1.33M), zstd
     // 1.1222x -> 1.1212x (-0.28M), sha2 -0.01M, image -0.01M, 5 flat,
