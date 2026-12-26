@@ -349,6 +349,18 @@ pub trait MachInst: Clone + Debug {
         FlagKind::Other
     }
 
+    /// PLIRON X64_ZERO_REUSE: real Int GPR fully zeroed by this instruction
+    /// (with standard xor-zeroing flags: `ZF=1, CF=0, OF=0, SF=0, PF=1`).
+    fn is_zero_def(&self) -> Option<PReg> {
+        None
+    }
+
+    /// PLIRON X64_ZERO_REUSE: real Float XMM fully zeroed (flag-neutrally)
+    /// by this instruction.
+    fn is_xmm_zero_def(&self) -> Option<PReg> {
+        None
+    }
+
     /// PLIRON X64_TWOADDR: summarize this instruction's condition-flag
     /// effect for a scan proving a producer's flags dead. The default is
     /// fully unknown, which conservatively prevents the transform.

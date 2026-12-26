@@ -3099,6 +3099,29 @@ impl<I: VCodeInst> VCode<I> {
         let mut vclass: FxHashMap<Reg, u32> = FxHashMap::default();
         let mut next_class = 1u32;
         let mut mcp_dead = 0usize;
+        // PLIRON (`PLIRON_X64_ZERO_REUSE=1`, opt-in): track real Int GPRs
+        // and Float XMMs known to hold 0 within a basic block (plus whether
+        // RFLAGS currently holds the xor-zero flag state `ZF=1,CF=OF=SF=0,
+        // PF=1`). Elide redundant `xor r, r` / `pxor xmm, xmm` (including
+        // regalloc2 rematerializations and `alt_zero` rewrites) when the
+        // destination is already known zero (and, for `xor`, flags are
+        // already in the zero state).
+        static ZERO_REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let zero_reuse = *ZERO_REUSE
+            .get_or_init(|| std::env::var("PLIRON_X64_ZERO_REUSE").as_deref() == Ok("1"));
+        let zbit = |p: PReg| -> Option<u16> {
+            let e = p.hw_enc();
+            (e < 16).then(|| 1u16 << e)
+        };
+        let zclear_reg = |p: PReg, zg: &mut u16, zx: &mut u16| {
+            if let Some(b) = zbit(p) {
+                match p.class() {
+                    RegClass::Int => *zg &= !b,
+                    RegClass::Float => *zx &= !b,
+                    _ => {}
+                }
+            }
+        };
         // PLIRON (`PLIRON_MCPBB=0` off, default on): per-block exit
         // states seed a block's entry facts from already-emitted preds.
         // Dropping a move requires the fact to hold on every entry
@@ -4333,6 +4356,9 @@ impl<I: VCodeInst> VCode<I> {
                 flag_state.set(None);
                 flag_known.set((0, 0));
             }
+            let mut zero_gprs = 0u16;
+            let mut zero_xmms = 0u16;
+            let mut zero_flags_live = false;
             fx_prev = Some(block);
             if std::env::var_os("PLIRON_EH_TRACE").is_some() {
                 eprintln!(
@@ -6833,6 +6859,20 @@ impl<I: VCodeInst> VCode<I> {
                                     dead_cmp = true;
                                 }
                             }
+                            if !dead_mov && !dead_cmp && zero_reuse {
+                                if let Some(p) = self.insts[iix.index()].is_zero_def()
+                                    && let Some(b) = zbit(p)
+                                    && (zero_gprs & b) != 0
+                                    && zero_flags_live
+                                {
+                                    dead_cmp = true;
+                                } else if let Some(p) = self.insts[iix.index()].is_xmm_zero_def()
+                                    && let Some(b) = zbit(p)
+                                    && (zero_xmms & b) != 0
+                                {
+                                    dead_cmp = true;
+                                }
+                            }
                             if !dead_mov && !dead_cmp {
                                 let mut alt_zero: Option<I> = None;
                                 let mut keep_lea = false;
@@ -6883,12 +6923,41 @@ impl<I: VCodeInst> VCode<I> {
                                     }
                                 }
                                 if let Some(ref z) = alt_zero {
-                                    if keep_lea {
-                                        PLIRON_KEEP_LEA.with(|c| c.set(true));
+                                    let skip_az = zero_reuse
+                                        && z.is_zero_def().is_some_and(|p| {
+                                            zbit(p).is_some_and(|b| (zero_gprs & b) != 0)
+                                                && zero_flags_live
+                                        });
+                                    if !skip_az {
+                                        if keep_lea {
+                                            PLIRON_KEEP_LEA.with(|c| c.set(true));
+                                        }
+                                        do_emit(z, &mut disasm, &mut buffer, &mut state);
+                                        if keep_lea {
+                                            PLIRON_KEEP_LEA.with(|c| c.set(false));
+                                        }
                                     }
-                                    do_emit(z, &mut disasm, &mut buffer, &mut state);
-                                    if keep_lea {
-                                        PLIRON_KEEP_LEA.with(|c| c.set(false));
+                                    if zero_reuse && !skip_az {
+                                        for &d in &preg_ops[iix.index()].1 {
+                                            if let Some(rr) = d.to_real_reg() {
+                                                zclear_reg(
+                                                    PReg::from(rr),
+                                                    &mut zero_gprs,
+                                                    &mut zero_xmms,
+                                                );
+                                            }
+                                        }
+                                        if let Some(p) = z.is_zero_def()
+                                            && let Some(b) = zbit(p)
+                                        {
+                                            zero_gprs |= b;
+                                            zero_flags_live = true;
+                                        } else {
+                                            let ef = z.cond_flag_effect();
+                                            if ef.unknown || ef.writes != 0 {
+                                                zero_flags_live = false;
+                                            }
+                                        }
                                     }
                                 } else {
                                     let sw_rc = self.insts[iix.index()].is_term()
@@ -6909,6 +6978,60 @@ impl<I: VCodeInst> VCode<I> {
                                     );
                                     if sw_rc {
                                         PLIRON_SW_RETCALL_MODE.with(|c| c.set(0));
+                                    }
+                                    if zero_reuse {
+                                        let inst_ref = &self.insts[iix.index()];
+                                        if inst_ref.call_type() != CallType::None
+                                            || inst_ref.is_term() != MachTerminator::None
+                                            || inst_ref.is_args()
+                                        {
+                                            zero_gprs = 0;
+                                            zero_xmms = 0;
+                                            zero_flags_live = false;
+                                        } else {
+                                            let mut mv_zero = None;
+                                            if let Some((wd, ws)) = inst_ref.is_move()
+                                                && let (Some(dp), Some(sp)) = (
+                                                    wd.to_reg().to_real_reg().map(PReg::from),
+                                                    ws.to_real_reg().map(PReg::from),
+                                                )
+                                                && dp.class() == RegClass::Int
+                                                && sp.class() == RegClass::Int
+                                                && let (Some(db), Some(sb)) =
+                                                    (zbit(dp), zbit(sp))
+                                            {
+                                                mv_zero = Some((db, (zero_gprs & sb) != 0));
+                                            }
+                                            for &d in &preg_ops[iix.index()].1 {
+                                                if let Some(rr) = d.to_real_reg() {
+                                                    zclear_reg(
+                                                        PReg::from(rr),
+                                                        &mut zero_gprs,
+                                                        &mut zero_xmms,
+                                                    );
+                                                }
+                                            }
+                                            if let Some((db, is_z)) = mv_zero {
+                                                if is_z {
+                                                    zero_gprs |= db;
+                                                }
+                                            } else if let Some(p) = inst_ref.is_zero_def()
+                                                && let Some(b) = zbit(p)
+                                            {
+                                                zero_gprs |= b;
+                                                zero_flags_live = true;
+                                            } else if let Some(p) = inst_ref.is_xmm_zero_def()
+                                                && let Some(b) = zbit(p)
+                                            {
+                                                zero_xmms |= b;
+                                            }
+                                            if inst_ref.is_zero_def().is_none() {
+                                                let ef = inst_ref.cond_flag_effect();
+                                                if ef.unknown || ef.writes != 0 {
+                                                    zero_flags_live = false;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -7041,6 +7164,18 @@ impl<I: VCodeInst> VCode<I> {
                                             }
                                         }
                                         do_emit(&fused, &mut disasm, &mut buffer, &mut state);
+                                        if zero_reuse {
+                                            for e in [edit, e2] {
+                                                let Edit::Move { to, .. } = e;
+                                                if let Some(t) = to.as_reg() {
+                                                    zclear_reg(t, &mut zero_gprs, &mut zero_xmms);
+                                                }
+                                            }
+                                            let ef = fused.cond_flag_effect();
+                                            if ef.unknown || ef.writes != 0 {
+                                                zero_flags_live = false;
+                                            }
+                                        }
                                         k += 2;
                                         continue;
                                     }
@@ -7093,6 +7228,21 @@ impl<I: VCodeInst> VCode<I> {
                                             let ty = I::canonical_type_for_rc(from.class());
                                             let mv = I::gen_move(to_rreg, from_rreg, ty);
                                             do_emit(&mv, &mut disasm, &mut buffer, &mut state);
+                                            if zero_reuse {
+                                                zclear_reg(to, &mut zero_gprs, &mut zero_xmms);
+                                                if from.class() == RegClass::Int
+                                                    && to.class() == RegClass::Int
+                                                    && let (Some(fb), Some(tb)) =
+                                                        (zbit(from), zbit(to))
+                                                    && (zero_gprs & fb) != 0
+                                                {
+                                                    zero_gprs |= tb;
+                                                }
+                                                let ef = mv.cond_flag_effect();
+                                                if ef.unknown || ef.writes != 0 {
+                                                    zero_flags_live = false;
+                                                }
+                                            }
                                         }
                                         _ => {
                                             let from_rreg = Reg::from(from);
@@ -7101,6 +7251,21 @@ impl<I: VCodeInst> VCode<I> {
                                             let ty = I::canonical_type_for_rc(from.class());
                                             let mv = I::gen_move(to_rreg, from_rreg, ty);
                                             do_emit(&mv, &mut disasm, &mut buffer, &mut state);
+                                            if zero_reuse {
+                                                zclear_reg(to, &mut zero_gprs, &mut zero_xmms);
+                                                if from.class() == RegClass::Int
+                                                    && to.class() == RegClass::Int
+                                                    && let (Some(fb), Some(tb)) =
+                                                        (zbit(from), zbit(to))
+                                                    && (zero_gprs & fb) != 0
+                                                {
+                                                    zero_gprs |= tb;
+                                                }
+                                                let ef = mv.cond_flag_effect();
+                                                if ef.unknown || ef.writes != 0 {
+                                                    zero_flags_live = false;
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -7128,7 +7293,7 @@ impl<I: VCodeInst> VCode<I> {
                                 }
                                 let to_rreg = Writable::from_reg(RealReg::from(to));
                                 if let Some(r) = remat_inst(edit, to) {
-                                    if zero_flags
+                                    let chosen = if zero_flags
                                         && let Some(xor_z) = r.zero_mov_to_flag_clobber()
                                         && !has_matching_flagdup_cmp_ahead(
                                             k,
@@ -7138,13 +7303,48 @@ impl<I: VCodeInst> VCode<I> {
                                         )
                                         && flags_dead_after(k, &self.insts)
                                     {
-                                        do_emit(&xor_z, &mut disasm, &mut buffer, &mut state);
+                                        xor_z
                                     } else {
-                                        do_emit(&r, &mut disasm, &mut buffer, &mut state);
+                                        r
+                                    };
+                                    let skip_z = zero_reuse
+                                        && (chosen.is_zero_def().is_some_and(|p| {
+                                            zbit(p).is_some_and(|b| (zero_gprs & b) != 0)
+                                                && zero_flags_live
+                                        }) || chosen.is_xmm_zero_def().is_some_and(|p| {
+                                            zbit(p).is_some_and(|b| (zero_xmms & b) != 0)
+                                        }));
+                                    if !skip_z {
+                                        do_emit(&chosen, &mut disasm, &mut buffer, &mut state);
+                                        if zero_reuse {
+                                            zclear_reg(to, &mut zero_gprs, &mut zero_xmms);
+                                            if let Some(p) = chosen.is_zero_def()
+                                                && let Some(b) = zbit(p)
+                                            {
+                                                zero_gprs |= b;
+                                                zero_flags_live = true;
+                                            } else if let Some(p) = chosen.is_xmm_zero_def()
+                                                && let Some(b) = zbit(p)
+                                            {
+                                                zero_xmms |= b;
+                                            } else {
+                                                let ef = chosen.cond_flag_effect();
+                                                if ef.unknown || ef.writes != 0 {
+                                                    zero_flags_live = false;
+                                                }
+                                            }
+                                        }
                                     }
                                 } else {
                                     let reload = self.abi.gen_reload(to_rreg, from);
                                     do_emit(&reload, &mut disasm, &mut buffer, &mut state);
+                                    if zero_reuse {
+                                        zclear_reg(to, &mut zero_gprs, &mut zero_xmms);
+                                        let ef = reload.cond_flag_effect();
+                                        if ef.unknown || ef.writes != 0 {
+                                            zero_flags_live = false;
+                                        }
+                                    }
                                 }
                             }
                             (None, None) => {

@@ -2546,6 +2546,41 @@ impl MachInst for Inst {
         }
     }
 
+    fn is_zero_def(&self) -> Option<PReg> {
+        use asm::inst::Inst as I;
+        match self {
+            Inst::GprZeros { dst } => dst.to_reg().to_reg().to_real_reg().map(PReg::from),
+            Inst::External {
+                inst: I::xorl_rm(i),
+            } => match &i.rm32 {
+                asm::GprMem::Gpr(b) => {
+                    let d = i.r32.as_ref().write.to_reg().to_reg().to_real_reg()?;
+                    let s = b.to_reg().to_real_reg()?;
+                    (d == s).then_some(PReg::from(d))
+                }
+                _ => None,
+            },
+            Inst::External {
+                inst: I::xorq_rm(i),
+            } => match &i.rm64 {
+                asm::GprMem::Gpr(b) => {
+                    let d = i.r64.as_ref().write.to_reg().to_reg().to_real_reg()?;
+                    let s = b.to_reg().to_real_reg()?;
+                    (d == s).then_some(PReg::from(d))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn is_xmm_zero_def(&self) -> Option<PReg> {
+        match self {
+            Inst::XmmZeros { dst } => dst.to_reg().to_reg().to_real_reg().map(PReg::from),
+            _ => None,
+        }
+    }
+
     fn flag_clobber_zero_to_mov(&self) -> Option<(PReg, Inst)> {
         match self {
             Inst::GprZeros { dst } => {
