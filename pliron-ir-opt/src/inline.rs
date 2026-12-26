@@ -3069,6 +3069,13 @@ pub fn run(
         Some(v) => v == "1",
         None => st.target.is_aarch64() && crate::env_is("PLIRON_INLINE_LEAN_WARM_A64", "1"),
     };
+    // `PLIRON_INLINE_LEAN_WARM_DROP=1` (opt-in; `=0` off once default): exempt
+    // `drop_glue`/`drop_in_place` unwind edges from `lean_warm`. On `image`'s
+    // `horizontal_sample`, blocking the lean waiver on unwind pads left outer
+    // `drop_glue::<ImageBuffer<...>>` out-of-line (while `RawVec<f32>` still
+    // inlined on normal exit), expanding the frame 0x1a0 -> 0x1b0 and spilling
+    // 5 values inside the 556,800-iter pixel loop (+2.95M total on `image`).
+    let lean_warm_drop = crate::env_is("PLIRON_INLINE_LEAN_WARM_DROP", "1");
     // `PLIRON_INLINE_LEAN_TP=1|2|3`: the lean wrapper test after a two-pass
     // (mode 2) refusal too. `PLIRON_INLINE_LEAN_TP_A64` is read on aarch64
     // when the plain name is unset (measured there only).
@@ -4269,7 +4276,9 @@ pub fn run(
                     let mut lean = lean_k > 0
                         && !f.cold
                         && (cost > t || lean_dn + lean_dc > 0 || fanin_bites)
-                        && !(lean_warm && doomed.get_or_insert_with(|| doomed_blocks(ctx, st, caller)).contains(&b))
+                        && !(lean_warm
+                            && !(lean_warm_drop && is_drop_glue(cs))
+                            && doomed.get_or_insert_with(|| doomed_blocks(ctx, st, caller)).contains(&b))
                         && {
                         // Only `lean_n <= lean_k && lean_calls <= 1` is asked:
                         // a walk that proves the callee over stops early and
@@ -4488,7 +4497,9 @@ pub fn run(
                         && cost > t
                         && lean_k > 0
                         && !f.cold
-                        && !(lean_warm && doomed.get_or_insert_with(|| doomed_blocks(ctx, st, caller)).contains(&b))
+                        && !(lean_warm
+                            && !(lean_warm_drop && is_drop_glue(cs))
+                            && doomed.get_or_insert_with(|| doomed_blocks(ctx, st, caller)).contains(&b))
                         && (lean_tp == 1
                             || lean_tp == 3
                                 && args.first().is_some_and(|a| st.allocas.get(*a).is_some_and(|&(sz, _)| sz <= 16))
