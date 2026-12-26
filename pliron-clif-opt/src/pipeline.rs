@@ -6489,6 +6489,17 @@ fn s_ivptr2(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_offcancel(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    if !p.target.amode_scale() || p.target.amode_index_disp() {
+        return 0;
+    }
+    let k = crate::offcancel::run(&mut p.clctx.func);
+    if k > 0 {
+        p.dump("offcancel");
+    }
+    k
+}
+
 fn s_armhoist(p: &mut Pipe, an: &mut Analysis) -> usize {
     // Opt-in, measured on wasm only.
     if !p.target.is_wasm() {
@@ -7947,6 +7958,11 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
         },
+        // Cancel offsetting constant displacements in indexed memory addresses:
+        // `load ((base - K) + idx) + K` -> `load (base + idx) + 0` on targets
+        // with `[base, idx]` but no `[base, idx, #disp]` (AArch64).
+        step("offcancel", "offcancel", Gate::OptIn("PLIRON_LOAD_OFFCANCEL"), s_offcancel)
+            .needs(shape::MEM),
         // `h + (a+b <u a ? 1 : 0)` carry chains -> one i128 pair add, so
         // isel emits `adds;adc` (aarch64) / `add;adc` (x64) riding the
         // sum's own flags. aarch64's CARRYCINC+flag_twin already reach
