@@ -1463,6 +1463,29 @@ fn stale_markers(
     // reading and writing reads first).
     let mut ev: Vec<Vec<(u32, u8, u8, usize)>> = vec![Vec::new(); nb];
     let mut used: Vec<FxHashSet<usize>> = vec![FxHashSet::default(); nb];
+    // A call the slot is passed to counts as a read after an end marker;
+    // after a start marker an opaque call presumably writes (an out-param
+    // or `sret` filling fresh storage), EXCEPT `Memcpy`/`Memmove` `src`
+    // (their `dst` went into `writes`, so any `reads` entry is a pure read)
+    // and non-returning calls (`ReturnCall`/`ReturnCallIndirect`/`StackSwitch`).
+    let is_pure_read_call = |i: Inst| -> bool {
+        use cranelift_codegen::ir::{ExternalName, LibCall};
+        let op = func.dfg.insts[i].opcode();
+        if matches!(
+            op,
+            Opcode::ReturnCall | Opcode::ReturnCallIndirect | Opcode::StackSwitch
+        ) {
+            return true;
+        }
+        matches!(
+            func.dfg.insts[i].analyze_call(&func.dfg.value_lists, &func.dfg.exception_tables),
+            CallInfo::Direct(fr, _) | CallInfo::DirectWithSig(fr, _, _)
+                if matches!(
+                    func.dfg.ext_funcs[fr].name,
+                    ExternalName::LibCall(LibCall::Memcpy | LibCall::Memmove)
+                )
+        )
+    };
     for s in 0..nslots {
         for &p in &uses[s] {
             used[block_of(p)].insert(s);
@@ -1472,7 +1495,14 @@ fn stale_markers(
                 if let Some(b) = func.layout.inst_block(i)
                     && bidx[b] != usize::MAX
                 {
-                    let kind = if kind == 1 && func.dfg.insts[i].opcode().is_call() { 4 } else { kind };
+                    let kind = if kind == 1
+                        && func.dfg.insts[i].opcode().is_call()
+                        && !is_pure_read_call(i)
+                    {
+                        4
+                    } else {
+                        kind
+                    };
                     ev[bidx[b]].push((ipos[i], 1, kind, s));
                 }
             }
@@ -1567,6 +1597,316 @@ fn stale_markers(
         let mut st = dead_in[k * 2 * w..][..2 * w].to_vec();
         run(k, &mut st, &mut Some(&mut stale));
     }
+    // Byte-range check for partial writes after a `start` marker: in the
+    // bitset pass above, any write clears `ds` for the whole slot. A slot
+    // with a write to `[8, 16)` before `start(s)`, a partial write to
+    // `[0, 8)` after `start(s)`, and a read of `[8, 16)` (or `Memcpy` of
+    // `[0, 16)`) observes bytes the start marker called dead. Track per-slot
+    // `(w_before, ds_stale)` byte intervals only for slots that survived the
+    // bitset pass and have a `start` marker, reads, and writes.
+    let mut has_start = vec![false; nslots];
+    for &(s, _, _, _) in starts {
+        if s.index() < nslots {
+            has_start[s.index()] = true;
+        }
+    }
+    let cands: Vec<usize> = (0..nslots)
+        .filter(|&s| !stale[s] && has_start[s] && !reads[s].is_empty() && !writes[s].is_empty())
+        .collect();
+    if !cands.is_empty() {
+        let cfg = ControlFlowGraph::with_function(func);
+        let mut memo: FxHashMap<(Value, StackSlot), Option<i64>> = FxHashMap::default();
+        // Group events per block only for candidate slots, storing the `Inst`
+        // so we can query exact byte ranges.
+        let mut by_slot: FxHashMap<usize, Vec<Vec<(u32, u8, u8, Option<Inst>)>>> =
+            FxHashMap::default();
+        for &s in &cands {
+            by_slot.insert(s, vec![Vec::new(); nb]);
+        }
+        for &s in &cands {
+            let sev = by_slot.get_mut(&s).unwrap();
+            for (list, base_kind) in [(&reads[s], 1u8), (&writes[s], 2u8)] {
+                for &i in list {
+                    if let Some(b) = func.layout.inst_block(i)
+                        && bidx[b] != usize::MAX
+                    {
+                        let kind = if base_kind == 1
+                            && func.dfg.insts[i].opcode().is_call()
+                            && !is_pure_read_call(i)
+                        {
+                            4
+                        } else {
+                            base_kind
+                        };
+                        sev[bidx[b]].push((ipos[i], 1, kind, Some(i)));
+                    }
+                }
+            }
+        }
+        for &(s, b, p, exact) in kills {
+            let k = bidx[b];
+            if k != usize::MAX
+                && (exact || !used[k].contains(&s.index()))
+                && let Some(sev) = by_slot.get_mut(&s.index())
+            {
+                sev[k].push((p, 2, 0, None));
+            }
+        }
+        for &(s, b, p, o) in starts {
+            let k = bidx[b];
+            if k != usize::MAX
+                && let Some(sev) = by_slot.get_mut(&s.index())
+            {
+                sev[k].push((p, o, 3, None));
+            }
+        }
+        for &(s, n, kk) in edge_kills {
+            if kk == KILL_ALL || s.index() >= nslots {
+                continue;
+            }
+            let Some(k) = func
+                .layout
+                .inst_block(n)
+                .map(|b| bidx[b])
+                .filter(|&k| k != usize::MAX)
+            else {
+                continue;
+            };
+            if let Some(sev) = by_slot.get_mut(&s.index()) {
+                if kk == BEFORE_INST {
+                    sev[k].push((ipos[n], 0, 0, None));
+                } else if kk == AFTER_INST {
+                    sev[k].push((ipos[n], 2, 0, None));
+                }
+            }
+        }
+        const MAX_SEGS: usize = 64;
+        let const_i64 = |v: Value| -> Option<i64> {
+            let v = func.dfg.resolve_aliases(v);
+            let i = func.dfg.value_def(v).inst()?;
+            match func.dfg.insts[i] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => Some(imm.bits()),
+                _ => None,
+            }
+        };
+        for &s in &cands {
+            let ss = StackSlot::from_u32(s as u32);
+            let size = i64::from(func.sized_stack_slots[ss].size);
+            if size <= 0 {
+                continue;
+            }
+            let sev = by_slot.get_mut(&s).unwrap();
+            for e in sev.iter_mut() {
+                e.sort_unstable();
+            }
+            let (j, bit) = (s / 64, 1u64 << (s % 64));
+            let mut w_in: Vec<Vec<(i64, i64)>> = vec![Vec::new(); nb];
+            let mut d_in: Vec<Vec<(i64, i64)>> = vec![Vec::new(); nb];
+            let mut overflow = false;
+            let mut step = |wb: &mut Vec<(i64, i64)>,
+                            ds: &mut Vec<(i64, i64)>,
+                            kind: u8,
+                            inst: Option<Inst>|
+             -> bool {
+                match kind {
+                    0 => {
+                        wb.clear();
+                        ds.clear();
+                    }
+                    3 => {
+                        for &r in wb.iter() {
+                            add_seg_i64(ds, r);
+                        }
+                        wb.clear();
+                    }
+                    2 => {
+                        let range = inst.and_then(|i| {
+                            use cranelift_codegen::ir::{ExternalName, LibCall};
+                            let d = func.dfg.insts[i];
+                            match d {
+                                InstructionData::Store {
+                                    opcode,
+                                    args,
+                                    offset,
+                                    ..
+                                } => {
+                                    let n = match opcode {
+                                        Opcode::Istore8 => 1,
+                                        Opcode::Istore16 => 2,
+                                        Opcode::Istore32 => 4,
+                                        Opcode::Store => {
+                                            i64::from(func.dfg.value_type(args[0]).bytes())
+                                        }
+                                        _ => return None,
+                                    };
+                                    let o = slot_offset(func, &cfg, &mut memo, args[1], ss)?
+                                        .checked_add(i64::from(offset))?;
+                                    Some((o.max(0), o.checked_add(n)?.min(size)))
+                                }
+                                _ if d.opcode().is_call() => match d.analyze_call(
+                                    &func.dfg.value_lists,
+                                    &func.dfg.exception_tables,
+                                ) {
+                                    CallInfo::Direct(fr, cargs)
+                                    | CallInfo::DirectWithSig(fr, _, cargs) => {
+                                        if matches!(
+                                            func.dfg.ext_funcs[fr].name,
+                                            ExternalName::LibCall(
+                                                LibCall::Memcpy
+                                                    | LibCall::Memmove
+                                                    | LibCall::Memset
+                                            )
+                                        ) {
+                                            let o =
+                                                slot_offset(func, &cfg, &mut memo, cargs[0], ss)?;
+                                            let len = const_i64(*cargs.get(2)?)?;
+                                            Some((o.max(0), o.checked_add(len)?.min(size)))
+                                        } else {
+                                            // Unaliased StructReturn out-param.
+                                            Some((0, size))
+                                        }
+                                    }
+                                    CallInfo::Indirect(..) => Some((0, size)),
+                                    CallInfo::NotACall => None,
+                                },
+                                _ => None,
+                            }
+                        });
+                        if let Some((lo, hi)) = range {
+                            if lo < hi {
+                                add_seg_i64(wb, (lo, hi));
+                                seg_sub_i64(ds, (lo, hi));
+                            }
+                        } else {
+                            // Unknown write offset/len: may have written any byte,
+                            // but cannot prove any previously live byte overwritten.
+                            add_seg_i64(wb, (0, size));
+                        }
+                    }
+                    1 => {
+                        let range = inst
+                            .and_then(|i| {
+                                use cranelift_codegen::ir::{ExternalName, LibCall};
+                                let d = func.dfg.insts[i];
+                                match d {
+                                    InstructionData::Load {
+                                        opcode,
+                                        arg,
+                                        offset,
+                                        ..
+                                    } => {
+                                        let n = match opcode {
+                                            Opcode::Uload8 | Opcode::Sload8 => 1,
+                                            Opcode::Uload16 | Opcode::Sload16 => 2,
+                                            Opcode::Uload32 | Opcode::Sload32 => 4,
+                                            Opcode::Load => {
+                                                let r = *func.dfg.inst_results(i).first()?;
+                                                i64::from(func.dfg.value_type(r).bytes())
+                                            }
+                                            _ => return None,
+                                        };
+                                        let o = slot_offset(func, &cfg, &mut memo, arg, ss)?
+                                            .checked_add(i64::from(offset))?;
+                                        Some((o.max(0), o.checked_add(n)?.min(size)))
+                                    }
+                                    _ if d.opcode().is_call() => match d.analyze_call(
+                                        &func.dfg.value_lists,
+                                        &func.dfg.exception_tables,
+                                    ) {
+                                        CallInfo::Direct(fr, cargs)
+                                        | CallInfo::DirectWithSig(fr, _, cargs)
+                                            if matches!(
+                                                func.dfg.ext_funcs[fr].name,
+                                                ExternalName::LibCall(
+                                                    LibCall::Memcpy | LibCall::Memmove
+                                                )
+                                            ) =>
+                                        {
+                                            let o = slot_offset(
+                                                func,
+                                                &cfg,
+                                                &mut memo,
+                                                *cargs.get(1)?,
+                                                ss,
+                                            )?;
+                                            let len = const_i64(*cargs.get(2)?)?;
+                                            Some((o.max(0), o.checked_add(len)?.min(size)))
+                                        }
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                }
+                            })
+                            .unwrap_or((0, size));
+                        if seg_overlaps_i64(ds, range) {
+                            return true;
+                        }
+                    }
+                    4 => {
+                        add_seg_i64(wb, (0, size));
+                        ds.clear();
+                    }
+                    _ => {}
+                }
+                false
+            };
+            'fp: loop {
+                let mut changed = false;
+                for k in 0..nb {
+                    let mut wb = w_in[k].clone();
+                    let mut ds = d_in[k].clone();
+                    for &(_, _, kind, inst) in &sev[k] {
+                        let _ = step(&mut wb, &mut ds, kind, inst);
+                    }
+                    if wb.len() > MAX_SEGS || ds.len() > MAX_SEGS {
+                        overflow = true;
+                        break 'fp;
+                    }
+                    for (qk, m) in &succs[k] {
+                        if m[j] & bit != 0 {
+                            continue;
+                        }
+                        if union_seg_i64(&mut w_in[*qk], &wb) {
+                            changed = true;
+                        }
+                        if union_seg_i64(&mut d_in[*qk], &ds) {
+                            changed = true;
+                        }
+                        if w_in[*qk].len() > MAX_SEGS || d_in[*qk].len() > MAX_SEGS {
+                            overflow = true;
+                            break 'fp;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            if overflow {
+                stale[s] = true;
+                continue;
+            }
+            'chk: for k in 0..nb {
+                let mut wb = w_in[k].clone();
+                let mut ds = d_in[k].clone();
+                for &(pos, _, kind, inst) in &sev[k] {
+                    if step(&mut wb, &mut ds, kind, inst) {
+                        if info_on() {
+                            eprintln!(
+                                "sm-info: stale ss{s}: partial-start read kind {kind} at pos {pos} in {}",
+                                order[k]
+                            );
+                        }
+                        stale[s] = true;
+                        break 'chk;
+                    }
+                }
+            }
+        }
+    }
     stale
 }
 
@@ -1651,6 +1991,44 @@ fn add_seg_i64(v: &mut Vec<(i64, i64)>, (lo, hi): (i64, i64)) {
         }
     }
     *v = m;
+}
+
+/// Remove half-open byte range `(lo, hi)` from sorted disjoint list `v`.
+fn seg_sub_i64(v: &mut Vec<(i64, i64)>, (lo, hi): (i64, i64)) {
+    if lo >= hi || v.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(v.len() + 1);
+    for &(a, b) in v.iter() {
+        if b <= lo || a >= hi {
+            out.push((a, b));
+        } else {
+            if a < lo {
+                out.push((a, lo));
+            }
+            if hi < b {
+                out.push((hi, b));
+            }
+        }
+    }
+    *v = out;
+}
+
+/// Whether half-open byte range `(lo, hi)` overlaps any segment in `v`.
+fn seg_overlaps_i64(v: &[(i64, i64)], (lo, hi): (i64, i64)) -> bool {
+    lo < hi && v.iter().any(|&(a, b)| a < hi && lo < b)
+}
+
+/// Union sorted disjoint list `src` into `dst`; returns true if `dst` grew.
+fn union_seg_i64(dst: &mut Vec<(i64, i64)>, src: &[(i64, i64)]) -> bool {
+    if src.is_empty() {
+        return false;
+    }
+    let before = dst.clone();
+    for &r in src {
+        add_seg_i64(dst, r);
+    }
+    *dst != before
 }
 
 /// Union `(lo, hi)` into the sorted, disjoint segment list `v`, merging
