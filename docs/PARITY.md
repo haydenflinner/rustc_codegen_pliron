@@ -816,7 +816,7 @@ column; instructions take the minimum over rounds.
 | csv | 1.093x | 0.984x | 1.097x (**1.036x**‡‡) |
 | sha2 | 1.511x (**1.013x**★) | 1.016x (1.021x★, wall **0.970x**★) | 1.250x (**0.9849x**★) |
 | httparse | 1.173x (**1.016x**✦) | 0.943x (**0.768x**✦) | 1.187x (**1.028x**✦; x86-64: 1.364x → **1.018x**◈) |
-| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, 1.0809x♭, 1.077x‡‡, 1.033x§§, **1.029x**¶¶) |
+| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, 1.0809x♭, 1.077x‡‡, 1.033x§§, **1.029x**¶¶; x86-64: 1.1834x → **1.1485x**◈◈) |
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
 (1.082x), exact **1.142x** (1.177x). Only image's code moved (exact
@@ -855,6 +855,15 @@ default on, `=0` off). `PLIRON_TAILCC_RET_UEXT` was reverted after
 `CallConv::AppleAarch64` (not `CallConv::Tail`/`SystemV`), while
 `PLIRON_NARROWEXT` bit `2048` trusts it unconditionally. `PollFn`/`chan::Rx`
 `sturb` round-trips remain open as overlap with `loadfwd`.
+
+◈◈ 2026-12-26 (`docs/history/2026-12-26-tokio-x64.md`): `tokio` x86-64 exact
+callgrind (`big-vps`, total summary) `1.1834x -> 1.1485x` (`296.87M -> 288.12M`,
+`-8.75M` insns; `mfence` `309 -> 216` static, `-0.72M` dynamic; `.text`
+`+4.2 KB`) with `PLIRON_X64_ATOMIC_ORDER`, `PLIRON_X64_BT_SYM`,
+`PLIRON_MASK01_NICHE` (default on, `=0` off), and `PLIRON_INLINE_DROPLIM=256`
+(`=64` restores prior cap). 10/10 popular crates flat or better (`-15.24M`
+total, 40/40 checksums OK: `tokio -8.75M`, `image -4.23M`, `arrow -2.05M`,
+`csv -0.13M`, `ripgrep -0.06M`, `zstd -0.02M`).
 
 ★ 2026-12-26 (`docs/history/2026-12-26-crypto-sha2-blake3.md`): `sha2` exact
 callgrind `1.2601x -> 0.9849x` (`273.86M -> 214.04M` vs LLVM `217.33M`,

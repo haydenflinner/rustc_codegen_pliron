@@ -2794,7 +2794,9 @@ t_partslotgep() {
     done
   done
   local n
-  n=$(PLIRON_PARTINLINE_SLOTGEP=1 PLIRON_CGUCACHE=0 PLIRON_TRACE=pliron::partinline=debug rustc $BE --edition 2021 -O --emit=obj tests/partslotgep/main.rs -o $out/partslotgep.o 2>&1 | grep -c "drop_glue.*main7Restore.* copied into .*main5poll2" || true)
+  # Pin the historical DROPLIM=64 cap for the trace check so this stanza
+  # keeps exercising PLIRON_PARTINLINE_SLOTGEP's guard-copy path.
+  n=$(PLIRON_INLINE_DROPLIM=64 PLIRON_PARTINLINE_SLOTGEP=1 PLIRON_CGUCACHE=0 PLIRON_TRACE=pliron::partinline=debug rustc $BE --edition 2021 -O --emit=obj tests/partslotgep/main.rs -o $out/partslotgep.o 2>&1 | grep -c "drop_glue.*main7Restore.* copied into .*main5poll2" || true)
   [ "$n" -ge 1 ] || { echo "partslotgep: no Restore drop glue guard copied into poll2" >&2; return 1; }
 }
 
@@ -2815,8 +2817,10 @@ t_leantp() {
     done
   done
   local n0 n3
-  n3=$(PLIRON_INLINE_LEAN_TP=3 PLIRON_CGUCACHE=0 PLIRON_TRACE=pliron::inline=debug rustc $BE --edition 2021 -O --emit=obj tests/leantp/main.rs -o $out/leantp.o 2>&1 | grep -c "lean_tp .*unwrap_or" || true)
-  n0=$(PLIRON_INLINE_LEAN_TP=0 PLIRON_CGUCACHE=0 PLIRON_TRACE=pliron::inline=debug rustc $BE --edition 2021 -O --emit=obj tests/leantp/main.rs -o $out/leantp.o 2>&1 | grep -c "lean_tp " || true)
+  # Pin the historical DROPLIM=64 cap for the trace check so this stanza
+  # keeps exercising PLIRON_INLINE_LEAN_TP=3's refusal-recovery path.
+  n3=$(PLIRON_INLINE_DROPLIM=64 PLIRON_INLINE_LEAN_TP=3 PLIRON_CGUCACHE=0 PLIRON_TRACE=pliron::inline=debug rustc $BE --edition 2021 -O --emit=obj tests/leantp/main.rs -o $out/leantp.o 2>&1 | grep -c "lean_tp .*unwrap_or" || true)
+  n0=$(PLIRON_INLINE_DROPLIM=64 PLIRON_INLINE_LEAN_TP=0 PLIRON_CGUCACHE=0 PLIRON_TRACE=pliron::inline=debug rustc $BE --edition 2021 -O --emit=obj tests/leantp/main.rs -o $out/leantp.o 2>&1 | grep -c "lean_tp " || true)
   [ "$n3" -ge 1 ] && [ "$n0" -eq 0 ] || { echo "leantp: lean_tp sites =3/=0: $n3/$n0 (want >0/0)" >&2; return 1; }
 }
 

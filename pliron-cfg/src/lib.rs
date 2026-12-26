@@ -42,6 +42,14 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-26 (`docs/history/2026-12-26-tokio-x64.md`): tokio x86-64 exact
+    // callgrind 1.1834x -> 1.1751x (-2.07M; with `PLIRON_INLINE_DROPLIM=256`
+    // 1.1485x, -8.75M; `mfence` 309 -> 216 static, -0.72M dynamic); 10/10
+    // popular crates flat or better, 40/40 checksums OK (-15.24M total:
+    // tokio -8.75M, image -4.23M, arrow -2.05M, csv -0.13M, ripgrep -0.06M,
+    // zstd -0.02M). Off switches: `=0` (`PLIRON_INLINE_DROPLIM=64` prior cap).
+    "PLIRON_X64_ATOMIC_ORDER",
+    "PLIRON_MASK01_NICHE",
     // 2026-12-26 (`docs/history/2026-12-26-tokio-wave2.md`): tokio exact
     // callgrind 1.0334x -> 1.0286x (284.24M -> 282.91M, -1.33M), zstd
     // 1.1222x -> 1.1212x (-0.28M), sha2 -0.01M, image -0.01M, 5 flat,
@@ -3084,12 +3092,12 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // Cap inlining of high-fan-in callees (2026-10-27-ir-size.md). lockf
     // ctime: FANIN=8 cut syn text 1.94→1.46x / RSS 1.81→1.52x. `=0` off.
     ("PLIRON_INLINE_FANIN", "8"),
-    // Drop-glue call-site threshold cap (bfc18cc): glue lowers ~1 op:1
-    // insn, so mid-size glue slips under the 320-op limit where LLVM
-    // declines it, cloning dealloc+landing-pad paths into every site.
-    // regex-syntax .text 356,016->346,064 (-2.8%), wasm obj -1.0%,
-    // kernels flat. `=0` off.
-    ("PLIRON_INLINE_DROPLIM", "64"),
+    // Drop-glue call-site threshold cap (bfc18cc): raised from 64 to 256
+    // on 2026-12-26 (`docs/history/2026-12-26-tokio-x64.md`): across all 10
+    // popular crates on x86-64, tokio -6.67M (294.79M -> 288.12M, .text
+    // +4.2 KB), image -4.23M, arrow -2.05M, csv -0.13M, zstd -0.02M, 0
+    // regressions. `=64` restores prior cap; `=0` off.
+    ("PLIRON_INLINE_DROPLIM", "256"),
     // wasm-only drop-glue cap: keeping the recursive glue mesh out of
     // line leaves its pieces under V8's 500-byte inline cutoff. wasm
     // kernels byte-identical; dsa package -1.58 MB, focus-row best

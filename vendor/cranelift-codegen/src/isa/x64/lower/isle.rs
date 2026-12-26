@@ -1032,12 +1032,12 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON
     }
 
-    /// pliron: `PLIRON_X64_BT_SYM=1` enables the symmetric `(1 << b) & a`
-    /// -> `bt` fold in `is_nonzero_band`.
+    /// pliron: `PLIRON_X64_BT_SYM=0` disables the symmetric `(1 << b) & a`
+    /// -> `bt` fold in `is_nonzero_band` (default on since 2026-12-26).
     #[inline]
     fn pliron_x64_bt_sym(&mut self) -> bool {
         static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_BT_SYM").as_deref() == Ok("1"));
+            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_BT_SYM").as_deref() != Ok("0"));
         *ON
     }
 
