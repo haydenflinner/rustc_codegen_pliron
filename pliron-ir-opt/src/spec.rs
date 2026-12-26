@@ -73,6 +73,7 @@ pub fn run(ctx: &mut Context, st: &mut State) {
             || st.dead_fns.contains(sym.as_str())
             || st.dead_unopt.contains(sym.as_str())
             || dead_called.contains(sym.as_str())
+            || st.xdedup_cands.contains_key(sym.as_str())
             || (st.spec_skip_copies && st.xcgu_copies.contains(sym.as_str()))
         {
             continue;
@@ -322,6 +323,90 @@ mod tests {
         assert!(
             p.is_used(ctx),
             "spec specialized an xcgu copy the wasm linker may fold with generic copies"
+        );
+    }
+
+    /// A `PLIRON_XDEDUP` candidate stays `Linkage::Local` through stage A so
+    /// unused copies can still be freed, but its body must never be specialized
+    /// to this CGU's callsite constants (another CGU may elect it as owner).
+    #[test]
+    fn xdedup_candidate_vetoes_specialization() {
+        let input = r#"
+        builtin.module @m {
+        ^block_0_0():
+          llvm.func @callee: llvm.func <builtin.integer i32(builtin.integer i32) variadic = false> [] {
+          ^entry_block_1_0(x: builtin.integer i32):
+            llvm.return x
+          };
+          llvm.func @live: llvm.func <llvm.void () variadic = false> [] {
+          ^entry_block_2_0():
+            five = llvm.constant <builtin.integer <5: i32>> : builtin.integer i32;
+            r = llvm.call @callee (five) : llvm.func <builtin.integer i32(builtin.integer i32) variadic = false>;
+            llvm.return
+          }
+        }
+        "#;
+        let mut ctx = Context::default();
+        let ctx = &mut ctx;
+        let op =
+            parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(op, ctx).unwrap();
+        let mut st = State::default();
+        let st = &mut st;
+        for fop in blocks(ctx, mop.get_operation())
+            .into_iter()
+            .flat_map(|b| crate::inline::ops(ctx, b))
+        {
+            let Some(f) = Operation::get_op::<FuncOp>(fop, ctx) else {
+                continue;
+            };
+            let sym = f.get_symbol_name(ctx).to_string();
+            st.ident_to_sym.insert(sym.clone(), sym.clone());
+            st.funcs.insert(
+                sym,
+                FuncInfo {
+                    op: fop,
+                    ty: f.get_type(ctx).into(),
+                    linkage: Linkage::Local,
+                    exts: Exts::default(),
+                    no_inline: false,
+                    always_inline: false,
+                    inline_hint: false,
+                    cold: false,
+                    nounwind: false,
+                    odr: false,
+                    sret_ty: None,
+                    frozen: Vec::new(),
+                    noalias: Vec::new(),
+                    nonnull: Vec::new(),
+                    ret_nonnull: 0,
+                    nparams: 1,
+                    tail_cc: false,
+                    target_features: 0,
+                },
+            );
+            let bits = 5u128;
+            for b in blocks(ctx, fop) {
+                for op in crate::inline::ops(ctx, b) {
+                    if let Some(c) = Operation::get_op::<CallOp>(op, ctx)
+                        && let Some(&a) = c.args(ctx).first()
+                    {
+                        st.consts.insert(a, ConstVal::Bits(bits));
+                    }
+                }
+            }
+        }
+        st.xdedup_cands.insert("callee".to_string(), None);
+        run(ctx, st);
+        let callee = st.funcs["callee"].op;
+        let p = blocks(ctx, callee)[0]
+            .deref(ctx)
+            .arguments(ctx)
+            .next()
+            .unwrap();
+        assert!(
+            p.is_used(ctx),
+            "spec specialized a PLIRON_XDEDUP candidate whose ABI/body must stay generic"
         );
     }
 }

@@ -653,6 +653,7 @@ fn begin_inner(tcx: TyCtxt<'_>, serial_defer: bool) {
         cgus.iter().map(|cgu| cgu.name().as_str().to_string()).collect(),
     );
     pliron_ir_opt::state::reset_facts();
+    crate::xdedup::begin(tcx, &ord_by_name);
     *store_lock() = Store {
         hold: !serial_defer && two_phase(tcx),
         cfg: Some(cfg),
@@ -1623,6 +1624,7 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                         crate::cgucache::HITS_B.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         crate::cgucache::note("cgucache-hitB", &job.name);
                         crate::cgucache::attr_out(&job.name, &f);
+                        crate::xdedup::record_cgu_obj(&job.name, job.ord, &f.obj);
                         return RunOut::Done { key: job.key, out: f };
                     }
                     cc_b = Some(CcB { kb, digest: Some(digest), stored: Some(f) });
@@ -1690,6 +1692,7 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
             pliron_cfg::mark(&format!("doneB {} ord={}", job.name, job.ord));
             pliron_cfg::jearena::purge_at(1);
             cc_finish(&job.name, cc_b, adopted.as_deref(), &out);
+            crate::xdedup::record_cgu_obj(&job.name, job.ord, &out.obj);
             RunOut::Done { key: job.key, out }
         }
         Step::Whole => {
@@ -2249,6 +2252,7 @@ pub(crate) fn iropt_head(
     facts: FactsMode,
 ) {
     pliron_ir_opt::opt_skip_init(ctx, st);
+    st.record_xdedup_pre_sigs(ctx);
     // `PLIRON_TRACE=pliron::facts`: rustc's facts as the front end kept them.
     pliron_ir_opt::facts::report(ctx, st);
     // Copies nothing calls yet are emit-only fodder — mark them before

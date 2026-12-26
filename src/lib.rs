@@ -45,6 +45,7 @@ mod type_of;
 mod types;
 mod wasm;
 mod xcgu;
+mod xdedup;
 mod xcgu_share;
 mod xcrate;
 
@@ -884,6 +885,9 @@ fn finish_module(cx: CodegenCx<'_>, name: &str) -> PlironModule {
         lto_ir,
         iropt,
     );
+    if cfg.optimize && cfg.xfacts {
+        xdedup::record_cgu_obj(name, cgupool::ord_of(name), &fin.obj);
+    }
     PlironModule {
         obj: fin.obj,
         ir: fin.ir,
@@ -1207,6 +1211,9 @@ impl CodegenBackend for PlironCodegenBackend {
         // Drain any Stage-B jobs deferred so workers never held jobserver
         // tokens waiting on unsubmitted CGUs.
         cgupool::finish_deferred(sess);
+        // Independently verify every `PLIRON_XDEDUP` election against the
+        // actual emitted object symbol tables (unconditional when active).
+        xdedup::verify_crate(sess);
         // `PLIRON_FIELD_HEAT`: every CGU is done, append the crate's totals.
         field_order::flush();
         if cgucache::on() {
@@ -2206,7 +2213,9 @@ fn build_one_module<'tcx>(
                 };
                 if nonowner_copy {
                     cx.st.borrow_mut().xcgu_extra.insert(sym.clone());
-                    cx.st.borrow_mut().xcgu_home.insert(sym);
+                    cx.st.borrow_mut().xcgu_home.insert(sym.clone());
+                } else if let Some(alias_opt) = xdedup::candidate(cgu_name, sym.as_str()) {
+                    cx.st.borrow_mut().xdedup_cands.insert(sym, alias_opt);
                 }
             }
         }
