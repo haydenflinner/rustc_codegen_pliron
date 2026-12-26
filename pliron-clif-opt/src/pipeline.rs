@@ -3654,6 +3654,20 @@ fn s_popcntloop(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+// Hacker's Delight §5-1 (Fig. 5-2) SWAR popcount -> `popcnt(x)` when the
+// target lowers `popcnt` cheaper than inline SWAR (AArch64 NEON, x86-64 with
+// `has_popcnt && has_sse42`).
+fn s_popcntswar(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    let k = popcntswar::run(
+        &mut p.clctx.func,
+        popcntswar::has_fast_popcnt(p.target, p.isa),
+    );
+    if k > 0 && p.dump {
+        p.dump("popcntswar");
+    }
+    k
+}
+
 // A second ifconv round: loadfwd/egraph dedup re-loaded predicate
 // operands that made jumpthread's arm blocks non-pure, leaving
 // `filter(pred)` range-check diamonds folded only now that they're
@@ -6855,6 +6869,13 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             s_popcntloop,
         )
         .needs(shape::LOOPS),
+        step(
+            "popcntswar",
+            "popcntswar",
+            Gate::OptIn("PLIRON_POPCNT_SWAR"),
+            s_popcntswar,
+        )
+        .needs(shape::ICONST),
         // `rangefold` ahead of `ifconv2` (opt-in): `char::is_alphabetic`'s
         // `'a'..='z' | 'A'..='Z'` is still the four-branch chain with one
         // hit and one miss edge here; `ifconv2` turns the second interval
