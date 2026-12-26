@@ -7897,6 +7897,9 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // Late select folding after `looprot2`/`edgeknown` exposed `brif (icmp ne x, 0)`
         // dominating `select x, a, b` (e.g. Rust `StepBy::next`). Opt-in: `PLIRON_SELKNOWN2=1`.
         step("selknown2", "edgeknown", Gate::OptIn("PLIRON_SELKNOWN2"), s_selknown2).needs(shape::CONDBR),
+        // Coupled countdown/ascending IV bounds unlocked after `selknown2` turns `StepBy`
+        // selects into plain affine recurrences (`rem - 1` + `idx + step`). Opt-in: `PLIRON_VRP_COUPLED_IV=1`.
+        step("vrp_coupled", "vrp", Gate::OptIn("PLIRON_VRP_COUPLED_IV"), s_vrp_late).needs(shape::CONDBR),
         // The late refold expressed walked pointers as `base + idx`;
         // their exit tests still compare `base + idx + 1` with `base +
         // len`.

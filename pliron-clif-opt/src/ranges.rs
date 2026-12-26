@@ -253,6 +253,9 @@ pub struct Ranges {
     /// an `iconst <= hi` or a `brif` arm proving `arg <= hi` (including
     /// `arg == pv + 1 && arg != hi + 1`).
     latch_bounds: FxHashMap<Value, Range>,
+    /// `PLIRON_VRP_COUPLED_IV=1`: range of an ascending IV inside the
+    /// dominated region of its coupled countdown param's `rem != 0` guard.
+    coupled_dom_bounds: FxHashMap<Value, (Block, Range)>,
     /// rustc's load ranges and no-wrap flags ([`Ranges::with_facts`]).
     facts: crate::vfacts::VFacts,
 }
@@ -548,8 +551,31 @@ impl Ranges {
             param_incoming,
             at_memo: FxHashMap::default(),
             latch_bounds,
+            coupled_dom_bounds: FxHashMap::default(),
             facts: Default::default(),
         }
+    }
+
+    /// Derive inductive bounds for loop header parameters coupled to a
+    /// constant-init countdown parameter (`rem` init `K`, backedge `rem - 1`,
+    /// `rem != 0` guard dominating the latch — e.g. Rust `StepBy::next`).
+    /// Opt-in: `PLIRON_VRP_COUPLED_IV=1`.
+    pub fn with_coupled_iv(
+        mut self,
+        func: &Function,
+        cfg: &ControlFlowGraph,
+        dt: &DominatorTree,
+    ) -> Ranges {
+        if pliron_cfg::env_is("PLIRON_VRP_COUPLED_IV", "1") {
+            compute_coupled_iv_bounds(
+                func,
+                cfg,
+                dt,
+                &mut self.latch_bounds,
+                &mut self.coupled_dom_bounds,
+            );
+        }
+        self
     }
 
     /// Range of `v` from its definition alone.
@@ -698,7 +724,10 @@ impl Ranges {
                     return None;
                 }
                 match step {
-                    Some(0) => Some(base),
+                    Some(0) => Some(match self.latch_bounds.get(&v) {
+                        Some(lb) => base.meet(lb).unwrap_or(base),
+                        None => base,
+                    }),
                     // Counting up from `base`: the low bound holds while
                     // it cannot wrap below (it can't: unsigned up-count
                     // only grows until it wraps to 0; so only the signed
@@ -1447,6 +1476,12 @@ impl Ranges {
             }
             return r;
         };
+        if let Some(&(guard_b, gr)) = self.coupled_dom_bounds.get(&v)
+            && dt.block_dominates(guard_b, at)
+            && let Some(m) = r.meet(&gr)
+        {
+            r = m;
+        }
         let fact_loc = if self.fact_vars_valid {
             self.fact_vars.get(&v).copied()
         } else {
@@ -2522,6 +2557,296 @@ fn compute_latch_bounds(func: &Function, cfg: &ControlFlowGraph) -> FxHashMap<Va
         }
     }
     out
+}
+
+/// Coupled countdown/ascending induction-variable bounds (`PLIRON_VRP_COUPLED_IV=1`).
+///
+/// For any two-predecessor loop header `h` (one outside `entry`, one dominated
+/// `latch`) carrying a countdown param `rem` (entry const `K > 0`, latch
+/// `rem - 1`, with a single-pred `rem != 0` guard block `g` dominating `latch`):
+/// `rem` never underflows (`0 <= rem <= K`, and `1 <= rem <= K` inside `dom(g)`).
+/// Every sibling ascending param `p` (entry const `c0`, latch `p + s`, `s > 0`,
+/// no overflow of `c0 + K * s`) therefore satisfies:
+/// - `[c0, c0 + K * s]` at `h`, and
+/// - `[c0, c0 + (K - 1) * s]` inside `dom(g)`.
+/// And any 1-step delayed copy `p2` (entry const `c1`, latch arg `p`) satisfies
+/// `[min(c1, c0), max(c1, c0 + (K - 1) * s)]` at `h`. Strictly linear `O(N)`.
+fn compute_coupled_iv_bounds(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    latch_bounds: &mut FxHashMap<Value, Range>,
+    dom_bounds: &mut FxHashMap<Value, (Block, Range)>,
+) {
+    let iconst_u = |v: Value, bits: u32| -> Option<u64> {
+        let i = func.dfg.value_def(func.dfg.resolve_aliases(v)).inst()?;
+        match func.dfg.insts[i] {
+            InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            } => Some((imm.bits() as u64) & umask(bits)),
+            _ => None,
+        }
+    };
+    let is_dec1 = |arg: Value, pv: Value, bits: u32| -> bool {
+        let Some(i) = func.dfg.value_def(func.dfg.resolve_aliases(arg)).inst() else {
+            return false;
+        };
+        let all_ones = umask(bits);
+        match func.dfg.insts[i] {
+            InstructionData::Binary {
+                opcode: Opcode::Isub,
+                args: [a, b],
+            } => func.dfg.resolve_aliases(a) == pv && iconst_u(b, bits) == Some(1),
+            InstructionData::Binary {
+                opcode: Opcode::Iadd,
+                args: [a, b],
+            } => {
+                let (a, b) = (func.dfg.resolve_aliases(a), func.dfg.resolve_aliases(b));
+                (a == pv && iconst_u(b, bits) == Some(all_ones))
+                    || (b == pv && iconst_u(a, bits) == Some(all_ones))
+            }
+            _ => false,
+        }
+    };
+    let add_const_step = |arg: Value, pv: Value, bits: u32| -> Option<u64> {
+        let i = func.dfg.value_def(func.dfg.resolve_aliases(arg)).inst()?;
+        if let InstructionData::Binary {
+            opcode: Opcode::Iadd,
+            args: [a, b],
+        } = func.dfg.insts[i]
+        {
+            let (a, b) = (func.dfg.resolve_aliases(a), func.dfg.resolve_aliases(b));
+            if a == pv {
+                return iconst_u(b, bits).filter(|&s| s > 0);
+            }
+            if b == pv {
+                return iconst_u(a, bits).filter(|&s| s > 0);
+            }
+        }
+        None
+    };
+    let edge_proves_nonzero = |pred_inst: Inst, target: Block, pv: Value, bits: u32| -> bool {
+        let InstructionData::Brif {
+            arg,
+            blocks: [bt, bf],
+            ..
+        } = func.dfg.insts[pred_inst]
+        else {
+            return false;
+        };
+        let (tb, fb) = (
+            bt.block(&func.dfg.value_lists),
+            bf.block(&func.dfg.value_lists),
+        );
+        if tb == fb {
+            return false;
+        }
+        let taken = if target == tb {
+            true
+        } else if target == fb {
+            false
+        } else {
+            return false;
+        };
+        let c = func.dfg.resolve_aliases(arg);
+        if c == pv {
+            return taken;
+        }
+        let Some(ci) = func.dfg.value_def(c).inst() else {
+            return false;
+        };
+        let InstructionData::IntCompare { cond, args, .. } = func.dfg.insts[ci] else {
+            return false;
+        };
+        let (x, y) = (
+            func.dfg.resolve_aliases(args[0]),
+            func.dfg.resolve_aliases(args[1]),
+        );
+        let (other, cc) = if x == pv {
+            (y, cond)
+        } else if y == pv {
+            (x, cond.swap_args())
+        } else {
+            return false;
+        };
+        let Some(k) = iconst_u(other, bits) else {
+            return false;
+        };
+        match (cc, k, taken) {
+            (IntCC::NotEqual, 0, true)
+            | (IntCC::Equal, 0, false)
+            | (IntCC::UnsignedGreaterThan, 0, true)
+            | (IntCC::UnsignedLessThanOrEqual, 0, false)
+            | (IntCC::UnsignedGreaterThanOrEqual, 1, true)
+            | (IntCC::UnsignedLessThan, 1, false) => true,
+            _ => false,
+        }
+    };
+    let insert_meet = |map: &mut FxHashMap<Value, Range>, v: Value, r: Range| {
+        map.entry(v)
+            .and_modify(|e| {
+                if let Some(m) = e.meet(&r) {
+                    *e = m;
+                }
+            })
+            .or_insert(r);
+    };
+
+    let entry_blk = func.layout.entry_block();
+    for h in func.layout.blocks() {
+        if Some(h) == entry_blk || !dt.is_reachable(h) {
+            continue;
+        }
+        let params = func.dfg.block_params(h);
+        if params.len() < 2 {
+            continue;
+        }
+        let mut pred_it = cfg.pred_iter(h);
+        let (Some(p0), Some(p1), None) = (pred_it.next(), pred_it.next(), pred_it.next()) else {
+            continue;
+        };
+        let d0 = dt.block_dominates(h, p0.block);
+        let d1 = dt.block_dominates(h, p1.block);
+        let (entry_p, latch_p) = match (d0, d1) {
+            (false, true) => (p0, p1),
+            (true, false) => (p1, p0),
+            _ => continue,
+        };
+        let edge_args = |pred_inst: Inst| -> Option<Vec<Value>> {
+            let mut found = None;
+            for bc in func.dfg.insts[pred_inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                if bc.block(&func.dfg.value_lists) == h {
+                    if found.is_some() {
+                        return None;
+                    }
+                    let mut vs = Vec::with_capacity(params.len());
+                    for ba in bc.args(&func.dfg.value_lists) {
+                        match ba {
+                            cranelift_codegen::ir::BlockArg::Value(v) => {
+                                vs.push(func.dfg.resolve_aliases(v));
+                            }
+                            _ => return None,
+                        }
+                    }
+                    if vs.len() != params.len() {
+                        return None;
+                    }
+                    found = Some(vs);
+                }
+            }
+            found
+        };
+        let (Some(e_args), Some(l_args)) = (edge_args(entry_p.inst), edge_args(latch_p.inst))
+        else {
+            continue;
+        };
+
+        // Find a countdown parameter with constant entry `k_init > 0`, latch `rem - 1`,
+        // and a single-pred `rem != 0` guard block `guard_b` dominating `latch_p.block`.
+        let mut countdown: Option<(Value, u32, u64, Block)> = None;
+        for (i, &pv) in params.iter().enumerate() {
+            let Some(bits) = width(func.dfg.value_type(pv)) else {
+                continue;
+            };
+            if bits != 32 && bits != 64 {
+                continue;
+            }
+            let Some(k_init) = iconst_u(e_args[i], bits) else {
+                continue;
+            };
+            if k_init == 0 || !is_dec1(l_args[i], pv, bits) {
+                continue;
+            }
+            // Walk dominators from latch up to h looking for a single-pred `pv != 0` guard.
+            let mut cur = latch_p.block;
+            let mut guard_b = None;
+            for _ in 0..32 {
+                if cur == h {
+                    break;
+                }
+                let mut gpreds = cfg.pred_iter(cur);
+                if let (Some(gp), None) = (gpreds.next(), gpreds.next())
+                    && edge_proves_nonzero(gp.inst, cur, pv, bits)
+                {
+                    guard_b = Some(cur);
+                    break;
+                }
+                let Some(id) = dt.idom(cur) else { break };
+                if id == cur {
+                    break;
+                }
+                cur = id;
+            }
+            if let Some(gb) = guard_b {
+                countdown = Some((pv, bits, k_init, gb));
+                break;
+            }
+        }
+        let Some((rem_v, rem_bits, k_init, guard_b)) = countdown else {
+            continue;
+        };
+        insert_meet(latch_bounds, rem_v, Range::unsigned(rem_bits, 0, k_init));
+        dom_bounds.insert(rem_v, (guard_b, Range::unsigned(rem_bits, 1, k_init)));
+
+        // Case A: sibling ascending IVs (`entry = c0`, `latch = pv + s`, no overflow).
+        // Record their `dom(guard_b)` range so Case B (delayed copies) can read it.
+        let mut case_a_guard: FxHashMap<Value, (u32, u64, u64)> = FxHashMap::default();
+        for (i, &pv) in params.iter().enumerate() {
+            if pv == rem_v {
+                continue;
+            }
+            let Some(bits) = width(func.dfg.value_type(pv)) else {
+                continue;
+            };
+            if bits != 32 && bits != 64 {
+                continue;
+            }
+            let Some(c0) = iconst_u(e_args[i], bits) else {
+                continue;
+            };
+            let Some(step) = add_const_step(l_args[i], pv, bits) else {
+                continue;
+            };
+            let Some(span) = k_init.checked_mul(step) else {
+                continue;
+            };
+            let Some(hi_hdr) = c0.checked_add(span) else {
+                continue;
+            };
+            if hi_hdr > umask(bits) {
+                continue;
+            }
+            let hi_guard = c0 + (k_init - 1) * step;
+            insert_meet(latch_bounds, pv, Range::unsigned(bits, c0, hi_hdr));
+            dom_bounds.insert(pv, (guard_b, Range::unsigned(bits, c0, hi_guard)));
+            case_a_guard.insert(pv, (bits, c0, hi_guard));
+        }
+
+        // Case B: 1-step delayed copies of Case-A params (`entry = c1`, `latch = q`).
+        if !case_a_guard.is_empty() {
+            for (i, &pv) in params.iter().enumerate() {
+                if pv == rem_v || case_a_guard.contains_key(&pv) {
+                    continue;
+                }
+                let Some(bits) = width(func.dfg.value_type(pv)) else {
+                    continue;
+                };
+                let Some(c1) = iconst_u(e_args[i], bits) else {
+                    continue;
+                };
+                if let Some(&(q_bits, q_lo, q_hi_guard)) = case_a_guard.get(&l_args[i])
+                    && q_bits == bits
+                {
+                    let lo = c1.min(q_lo);
+                    let hi = c1.max(q_hi_guard);
+                    insert_meet(latch_bounds, pv, Range::unsigned(bits, lo, hi));
+                }
+            }
+        }
+    }
 }
 
 pub const I8: Type = types::I8;

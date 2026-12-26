@@ -109,7 +109,9 @@ fn collect(
             const_vals.insert(func.dfg.resolve_aliases(r), k);
         }
     };
-    let mut rs = Ranges::new(func, cfg).with_facts(facts);
+    let mut rs = Ranges::new(func, cfg)
+        .with_facts(facts)
+        .with_coupled_iv(func, cfg, dt);
     // Lazily built fact-free ranges for the `band` drop. A range narrowed
     // by rustc's `!range` load facts or by branch-edge compare facts is a
     // LOGICAL fact about the value; it says nothing about the physical
