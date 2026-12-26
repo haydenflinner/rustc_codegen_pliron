@@ -52,6 +52,260 @@ fn intrinsic<'a>(st: &'a State, op: Ptr<Operation>) -> Option<&'a str> {
 const MAX_OUTER_ROUNDS: usize = 10;
 const MAX_AGG_FIELDS: usize = 8;
 const MAX_EDGE_FACT_USES: usize = 32;
+const MAX_URANGE_WIDEN: u8 = 4;
+const MAX_MEM_RESEEDS: u8 = 4;
+
+/// Inclusive unsigned interval `[lo, hi]` for an integer value of width `w`.
+type URange = (u128, u128);
+
+fn urange_join(a: URange, b: URange) -> URange {
+    (a.0.min(b.0), a.1.max(b.1))
+}
+
+fn urange_intersect(a: URange, b: URange) -> Option<URange> {
+    let lo = a.0.max(b.0);
+    let hi = a.1.min(b.1);
+    (lo <= hi).then_some((lo, hi))
+}
+
+fn eval_icmp_urange(pred: ICmpPredicateAttr, a: URange, b: URange) -> Option<bool> {
+    match pred {
+        ICmpPredicateAttr::EQ => {
+            if a.0 == a.1 && b.0 == b.1 && a.0 == b.0 {
+                Some(true)
+            } else if a.1 < b.0 || b.1 < a.0 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ICmpPredicateAttr::NE => {
+            if a.1 < b.0 || b.1 < a.0 {
+                Some(true)
+            } else if a.0 == a.1 && b.0 == b.1 && a.0 == b.0 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ICmpPredicateAttr::ULT => {
+            if a.1 < b.0 {
+                Some(true)
+            } else if a.0 >= b.1 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ICmpPredicateAttr::ULE => {
+            if a.1 <= b.0 {
+                Some(true)
+            } else if a.0 > b.1 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ICmpPredicateAttr::UGT => {
+            if a.0 > b.1 {
+                Some(true)
+            } else if a.1 <= b.0 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ICmpPredicateAttr::UGE => {
+            if a.0 >= b.1 {
+                Some(true)
+            } else if a.1 < b.0 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Refine `a` and `b` under the assumption that `icmp pred a, b` evaluates to `is_true`.
+/// Returns `(refined_a, refined_b)` (each `None` if no tightening applies).
+fn refine_icmp_urange(
+    pred: ICmpPredicateAttr,
+    is_true: bool,
+    a: URange,
+    b: URange,
+) -> (Option<URange>, Option<URange>) {
+    let p = if is_true {
+        pred
+    } else {
+        match pred {
+            ICmpPredicateAttr::EQ => ICmpPredicateAttr::NE,
+            ICmpPredicateAttr::NE => ICmpPredicateAttr::EQ,
+            ICmpPredicateAttr::ULT => ICmpPredicateAttr::UGE,
+            ICmpPredicateAttr::ULE => ICmpPredicateAttr::UGT,
+            ICmpPredicateAttr::UGT => ICmpPredicateAttr::ULE,
+            ICmpPredicateAttr::UGE => ICmpPredicateAttr::ULT,
+            _ => return (None, None),
+        }
+    };
+    match p {
+        ICmpPredicateAttr::EQ => {
+            let m = urange_intersect(a, b);
+            (m, m)
+        }
+        ICmpPredicateAttr::ULT => {
+            let ra = b.1.checked_sub(1).and_then(|hi| urange_intersect(a, (a.0, hi)));
+            let rb = a.0.checked_add(1).and_then(|lo| urange_intersect(b, (lo, b.1)));
+            (ra, rb)
+        }
+        ICmpPredicateAttr::ULE => {
+            let ra = urange_intersect(a, (a.0, b.1));
+            let rb = urange_intersect(b, (a.0, b.1));
+            (ra, rb)
+        }
+        ICmpPredicateAttr::UGT => {
+            let ra = b.0.checked_add(1).and_then(|lo| urange_intersect(a, (lo, a.1)));
+            let rb = a.1.checked_sub(1).and_then(|hi| urange_intersect(b, (b.0, hi)));
+            (ra, rb)
+        }
+        ICmpPredicateAttr::UGE => {
+            let ra = urange_intersect(a, (b.0, a.1));
+            let rb = urange_intersect(b, (b.0, a.1));
+            (ra, rb)
+        }
+        _ => (None, None),
+    }
+}
+
+/// Constant byte offset `a - b` when `a` is derived from `b` via constant-offset
+/// `gep` / `bitcast` / `freeze` operations.
+fn rel_const_off(ctx: &Context, st: &State, a: Value, b: Value) -> Option<i64> {
+    let mut cur = a;
+    let mut off = 0i64;
+    for _ in 0..8 {
+        if cur == b {
+            return Some(off);
+        }
+        let d = cur.defining_op()?;
+        if Operation::is_op::<GetElementPtrOp>(d, ctx) {
+            let d_off = gep_offset(ctx, st, d)?;
+            off = off.checked_add(d_off)?;
+            cur = d.deref(ctx).get_operand(ctx, 0);
+        } else if Operation::is_op::<BitcastOp>(d, ctx) || Operation::is_op::<FreezeOp>(d, ctx) {
+            cur = d.deref(ctx).get_operand(ctx, 0);
+        } else {
+            return None;
+        }
+    }
+    if cur == b { Some(off) } else { None }
+}
+
+/// Match `v = add(p, k)` or `add(k, p)` returning `(p, k mod 2^w)` for constant `k`.
+fn match_add_const(ctx: &Context, st: &State, v: Value, w: u32) -> Option<(Value, u128)> {
+    let d = v.defining_op()?;
+    if !Operation::is_op::<AddOp>(d, ctx) || d.deref(ctx).get_num_operands() != 2 {
+        return None;
+    }
+    let a = d.deref(ctx).get_operand(ctx, 0);
+    let b = d.deref(ctx).get_operand(ctx, 1);
+    if let Some(Lat::Const(k)) = const_lat(ctx, st, b) {
+        return Some((a, k & mask(w)));
+    }
+    if let Some(Lat::Const(k)) = const_lat(ctx, st, a) {
+        return Some((b, k & mask(w)));
+    }
+    None
+}
+
+fn eval_urange(
+    ctx: &Context,
+    op: Ptr<Operation>,
+    get_u: &dyn Fn(Value) -> Option<URange>,
+) -> Option<URange> {
+    if op.deref(ctx).get_num_results() != 1 {
+        return None;
+    }
+    let r = op.deref(ctx).get_result(ctx, 0);
+    let rw = val_width(ctx, r)?;
+    let m = mask(rw);
+    let ops = op.deref(ctx).get_num_operands();
+    if Operation::is_op::<FreezeOp>(op, ctx) && ops == 1 {
+        return get_u(op.deref(ctx).get_operand(ctx, 0));
+    }
+    if Operation::is_op::<ZExtOp>(op, ctx) && ops == 1 {
+        let a = op.deref(ctx).get_operand(ctx, 0);
+        let aw = val_width(ctx, a)?;
+        let (lo, hi) = get_u(a)?;
+        return Some((lo & mask(aw), hi & mask(aw)));
+    }
+    if Operation::is_op::<TruncOp>(op, ctx) && ops == 1 {
+        let (lo, hi) = get_u(op.deref(ctx).get_operand(ctx, 0))?;
+        return if hi <= m { Some((lo, hi)) } else { Some((0, m)) };
+    }
+    if Operation::is_op::<AddOp>(op, ctx) && ops == 2 {
+        let a = get_u(op.deref(ctx).get_operand(ctx, 0))?;
+        let b = get_u(op.deref(ctx).get_operand(ctx, 1))?;
+        let hi = a.1.checked_add(b.1)?;
+        return if hi <= m {
+            Some((a.0 + b.0, hi))
+        } else {
+            Some((0, m))
+        };
+    }
+    if Operation::is_op::<SubOp>(op, ctx) && ops == 2 {
+        let a = get_u(op.deref(ctx).get_operand(ctx, 0))?;
+        let b = get_u(op.deref(ctx).get_operand(ctx, 1))?;
+        return if a.0 >= b.1 {
+            Some((a.0 - b.1, a.1 - b.0))
+        } else {
+            Some((0, m))
+        };
+    }
+    if Operation::is_op::<AndOp>(op, ctx) && ops == 2 {
+        let a = get_u(op.deref(ctx).get_operand(ctx, 0))?;
+        let b = get_u(op.deref(ctx).get_operand(ctx, 1))?;
+        return Some((0, a.1.min(b.1) & m));
+    }
+    if Operation::is_op::<LShrOp>(op, ctx) && ops == 2 {
+        let a = get_u(op.deref(ctx).get_operand(ctx, 0))?;
+        let b = get_u(op.deref(ctx).get_operand(ctx, 1))?;
+        if b.0 == b.1 {
+            let sh = b.0;
+            return if sh >= rw as u128 {
+                Some((0, 0))
+            } else {
+                Some((a.0 >> sh, a.1 >> sh))
+            };
+        }
+        return Some((0, a.1));
+    }
+    if Operation::is_op::<UDivOp>(op, ctx) && ops == 2 {
+        let a = get_u(op.deref(ctx).get_operand(ctx, 0))?;
+        let b = get_u(op.deref(ctx).get_operand(ctx, 1))?;
+        if b.0 > 0 {
+            return Some((a.0 / b.1, a.1 / b.0));
+        }
+        return Some((0, m));
+    }
+    if Operation::is_op::<URemOp>(op, ctx) && ops == 2 {
+        let a = get_u(op.deref(ctx).get_operand(ctx, 0))?;
+        let b = get_u(op.deref(ctx).get_operand(ctx, 1))?;
+        if b.0 > 0 {
+            return Some((0, a.1.min(b.1 - 1)));
+        }
+        return Some((0, m));
+    }
+    if Operation::is_op::<SelectOp>(op, ctx) && ops == 3 {
+        let tv = get_u(op.deref(ctx).get_operand(ctx, 1))?;
+        let fv = get_u(op.deref(ctx).get_operand(ctx, 2))?;
+        return Some(urange_join(tv, fv));
+    }
+    if Operation::is_op::<ICmpOp>(op, ctx) && rw == 1 {
+        return Some((0, 1));
+    }
+    None
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Lat {
@@ -409,8 +663,74 @@ fn eval_op(
         };
     }
     if Operation::is_op::<SubOp>(op, ctx) && ops == 2 && let Some(w) = rw {
-        return match (get(op.deref(ctx).get_operand(ctx, 0)), get(op.deref(ctx).get_operand(ctx, 1))) {
+        let a = op.deref(ctx).get_operand(ctx, 0);
+        let b = op.deref(ctx).get_operand(ctx, 1);
+        if w <= ptr_bits
+            && let (Some(ad), Some(bd)) = (a.defining_op(), b.defining_op())
+            && Operation::is_op::<PtrToIntOp>(ad, ctx)
+            && Operation::is_op::<PtrToIntOp>(bd, ctx)
+            && ad.deref(ctx).get_num_operands() == 1
+            && bd.deref(ctx).get_num_operands() == 1
+        {
+            let pa = ad.deref(ctx).get_operand(ctx, 0);
+            let pb = bd.deref(ctx).get_operand(ctx, 0);
+            if let Some(off) = rel_const_off(ctx, st, pa, pb) {
+                return Lat::Const((off as i128 as u128) & mask(w));
+            }
+            if let Some(off) = rel_const_off(ctx, st, pb, pa) {
+                return Lat::Const((-(off as i128) as u128) & mask(w));
+            }
+        }
+        return match (get(a), get(b)) {
             (Lat::Const(x), Lat::Const(y)) => Lat::Const(x.wrapping_sub(y) & mask(w)),
+            (Lat::Top, _) | (_, Lat::Top) => Lat::Top,
+            _ => Lat::Overdef,
+        };
+    }
+    if Operation::is_op::<UDivOp>(op, ctx) && ops == 2 && let Some(w) = rw {
+        let m = mask(w);
+        return match (get(op.deref(ctx).get_operand(ctx, 0)), get(op.deref(ctx).get_operand(ctx, 1))) {
+            (Lat::Const(x), Lat::Const(y)) if (y & m) != 0 => Lat::Const((x & m) / (y & m)),
+            (Lat::Top, _) | (_, Lat::Top) => Lat::Top,
+            _ => Lat::Overdef,
+        };
+    }
+    if Operation::is_op::<URemOp>(op, ctx) && ops == 2 && let Some(w) = rw {
+        let m = mask(w);
+        return match (get(op.deref(ctx).get_operand(ctx, 0)), get(op.deref(ctx).get_operand(ctx, 1))) {
+            (Lat::Const(x), Lat::Const(y)) if (y & m) != 0 => Lat::Const((x & m) % (y & m)),
+            (Lat::Top, _) | (_, Lat::Top) => Lat::Top,
+            _ => Lat::Overdef,
+        };
+    }
+    if Operation::is_op::<SDivOp>(op, ctx) && ops == 2 && let Some(w) = rw {
+        let m = mask(w);
+        let smin = 1u128 << (w - 1);
+        return match (get(op.deref(ctx).get_operand(ctx, 0)), get(op.deref(ctx).get_operand(ctx, 1))) {
+            (Lat::Const(x), Lat::Const(y)) if (y & m) != 0 => {
+                let (ux, uy) = (x & m, y & m);
+                if ux == smin && uy == m {
+                    Lat::Overdef
+                } else {
+                    Lat::Const((sext(ux, w) / sext(uy, w)) as u128 & m)
+                }
+            }
+            (Lat::Top, _) | (_, Lat::Top) => Lat::Top,
+            _ => Lat::Overdef,
+        };
+    }
+    if Operation::is_op::<SRemOp>(op, ctx) && ops == 2 && let Some(w) = rw {
+        let m = mask(w);
+        let smin = 1u128 << (w - 1);
+        return match (get(op.deref(ctx).get_operand(ctx, 0)), get(op.deref(ctx).get_operand(ctx, 1))) {
+            (Lat::Const(x), Lat::Const(y)) if (y & m) != 0 => {
+                let (ux, uy) = (x & m, y & m);
+                if ux == smin && uy == m {
+                    Lat::Overdef
+                } else {
+                    Lat::Const((sext(ux, w) % sext(uy, w)) as u128 & m)
+                }
+            }
             (Lat::Top, _) | (_, Lat::Top) => Lat::Top,
             _ => Lat::Overdef,
         };
@@ -663,6 +983,14 @@ struct FnCfg {
     invoke_targets: FxHashSet<usize>,
     /// Values refined by a unique-predecessor `CondBrOp` edge entering block `bi`.
     edge_facts: Vec<FxHashMap<Value, Lat>>,
+    /// Symbolic unsigned/equality `ICmpOp` constraints `(pred, lhs, rhs, is_true_arm)`
+    /// holding at block `bi` (from dominating sole-predecessor `CondBrOp` edges).
+    edge_cmps: Vec<Vec<(ICmpPredicateAttr, Value, Value, bool)>>,
+    /// Maps a value appearing in `edge_cmps` to blocks whose `edge_cmps` mention it.
+    edge_cmp_users: FxHashMap<Value, Vec<usize>>,
+    /// Block params proven identically equal to sibling params on the same block
+    /// (same initial value(s) on all non-self edges and same `+k` on all self edges).
+    lockstep: FxHashMap<Value, Vec<Value>>,
     /// Block index -> incoming non-invoke edges `(pred_bi, term, succ_slot)`.
     term_preds: Vec<Vec<(usize, Ptr<Operation>, usize)>>,
 }
@@ -717,8 +1045,123 @@ impl FnCfg {
             preds,
             invoke_targets,
             edge_facts: vec![FxHashMap::default(); n],
+            edge_cmps: vec![Vec::new(); n],
+            edge_cmp_users: FxHashMap::default(),
+            lockstep: FxHashMap::default(),
             term_preds,
         })
+    }
+
+    fn populate_lockstep(&mut self, ctx: &Context, st: &State) {
+        for (hi, &hb) in self.blocks.iter().enumerate() {
+            if hi == 0 || self.invoke_targets.contains(&hi) || self.preds[hi].len() < 2 {
+                continue;
+            }
+            let params: Vec<Value> = hb.deref(ctx).arguments(ctx).collect();
+            if params.len() < 2 || params.len() > 64 {
+                continue;
+            }
+            // Collect incoming argument vectors from every terminator targeting `hb`.
+            let mut edge_args: Vec<(usize, Vec<Value>)> = Vec::new();
+            let mut ok = true;
+            for &(pi, term, slot) in &self.term_preds[hi] {
+                let args = if Operation::is_op::<BrOp>(term, ctx) && slot == 0 {
+                    term.deref(ctx).operands(ctx).collect::<Vec<_>>()
+                } else if let Some(cb) = Operation::get_op::<CondBrOp>(term, ctx) {
+                    if slot == 0 {
+                        cb.get_true_dest_operands(ctx)
+                    } else if slot == 1 {
+                        cb.get_false_dest_operands(ctx)
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    ok = false;
+                    break;
+                };
+                if args.len() != params.len() {
+                    ok = false;
+                    break;
+                }
+                edge_args.push((pi, args));
+            }
+            if !ok || edge_args.is_empty() {
+                continue;
+            }
+            // Ensure every pred in `self.preds[hi]` is accounted for in `edge_args`.
+            let mut seen_preds: FxHashSet<usize> = FxHashSet::default();
+            for &(pi, _) in &edge_args {
+                seen_preds.insert(pi);
+            }
+            if seen_preds.len() != self.preds[hi].len() {
+                continue;
+            }
+            for i in 0..params.len() {
+                let pi = params[i];
+                let Some(wi) = val_width(ctx, pi) else {
+                    continue;
+                };
+                for j in (i + 1)..params.len() {
+                    let pj = params[j];
+                    if val_width(ctx, pj) != Some(wi) {
+                        continue;
+                    }
+                    let mut same_ind = true;
+                    for (_, args) in &edge_args {
+                        let (ai, aj) = (args[i], args[j]);
+                        if ai == aj {
+                            continue;
+                        }
+                        if let (Some(Lat::Const(ci)), Some(Lat::Const(cj))) =
+                            (const_lat(ctx, st, ai), const_lat(ctx, st, aj))
+                            && (ci & mask(wi)) == (cj & mask(wi))
+                        {
+                            continue;
+                        }
+                        if let (Some((bi, ki)), Some((bj, kj))) =
+                            (match_add_const(ctx, st, ai, wi), match_add_const(ctx, st, aj, wi))
+                            && bi == pi
+                            && bj == pj
+                            && ki == kj
+                        {
+                            continue;
+                        }
+                        same_ind = false;
+                        break;
+                    }
+                    if same_ind {
+                        self.lockstep.entry(pi).or_default().push(pj);
+                        self.lockstep.entry(pj).or_default().push(pi);
+                    }
+                }
+            }
+        }
+    }
+
+    /// True if `v` is strictly invariant relative to block `h` (a constant, an
+    /// entry-block parameter, or defined in a block that strictly dominates `h`).
+    fn invariant_before(&self, ctx: &Context, st: &State, h: Ptr<BasicBlock>, v: Value) -> bool {
+        if const_lat(ctx, st, v).is_some() {
+            return true;
+        }
+        if let Some(def_op) = v.defining_op() {
+            if let Some(&bi) = self.op_blk.get(&def_op) {
+                let db = self.blocks[bi];
+                return db != h && self.dom.dominates(db, h);
+            }
+            return true;
+        }
+        if self.blocks[0].deref(ctx).arguments(ctx).any(|a| a == v) {
+            return true;
+        }
+        for (bi, &b) in self.blocks.iter().enumerate() {
+            if b != h && self.dom.dominates(b, h) && b.deref(ctx).arguments(ctx).any(|a| a == v) {
+                let _ = bi;
+                return true;
+            }
+        }
+        false
     }
 
     fn populate_edge_facts(&mut self, ctx: &Context, st: &State) {
@@ -741,11 +1184,44 @@ impl FnCfg {
                 continue;
             };
             let pred = ic.predicate(ctx);
+            let a = cond_op.deref(ctx).get_operand(ctx, 0);
+            let c = cond_op.deref(ctx).get_operand(ctx, 1);
+            // Record symbolic unsigned/equality edge constraints for `urange_at`.
+            if matches!(
+                pred,
+                ICmpPredicateAttr::EQ
+                    | ICmpPredicateAttr::NE
+                    | ICmpPredicateAttr::ULT
+                    | ICmpPredicateAttr::ULE
+                    | ICmpPredicateAttr::UGT
+                    | ICmpPredicateAttr::UGE
+            ) && val_width(ctx, a).is_some()
+                && val_width(ctx, c) == val_width(ctx, a)
+            {
+                let t_dst = term.deref(ctx).get_successor(ctx, 0);
+                let f_dst = term.deref(ctx).get_successor(ctx, 1);
+                if t_dst != f_dst {
+                    for (dst, is_true) in [(t_dst, true), (f_dst, false)] {
+                        let Some(&di) = self.blk_idx.get(&dst) else {
+                            continue;
+                        };
+                        if self.preds[di].len() != 1
+                            || self.preds[di][0] != bi
+                            || self.invoke_targets.contains(&di)
+                        {
+                            continue;
+                        }
+                        if self.edge_cmps[di].len() < 16 {
+                            self.edge_cmps[di].push((pred.clone(), a, c, is_true));
+                            self.edge_cmp_users.entry(a).or_default().push(di);
+                            self.edge_cmp_users.entry(c).or_default().push(di);
+                        }
+                    }
+                }
+            }
             if !matches!(pred, ICmpPredicateAttr::EQ | ICmpPredicateAttr::NE) {
                 continue;
             }
-            let a = cond_op.deref(ctx).get_operand(ctx, 0);
-            let c = cond_op.deref(ctx).get_operand(ctx, 1);
             let mut refined: Vec<(Value, Lat, Lat)> = Vec::new();
             for (var, kv) in [(a, c), (c, a)] {
                 let Some(kl) = const_lat(ctx, st, kv) else {
@@ -849,6 +1325,10 @@ impl FnCfg {
 
 struct SccpState {
     vals: FxHashMap<Value, Lat>,
+    /// Sound unsigned interval over-approximations for integer values.
+    uranges: FxHashMap<Value, URange>,
+    /// Number of times a block param's `urange` widened (caps iterations -> full).
+    urange_changes: FxHashMap<Value, u8>,
     exec_blks: Vec<bool>,
     exec_edges: FxHashSet<(usize, usize)>,
     blk_work: VecDeque<usize>,
@@ -861,7 +1341,15 @@ struct SccpState {
     /// from `__rust_alloc` / `__rust_alloc_zeroed` (strictly disjoint from all
     /// stack allocas).
     alloc_slot_out: Vec<FxHashMap<(Value, u64), Value>>,
-    /// Values proven to be derived from `__rust_alloc` / `__rust_alloc_zeroed`.
+    /// Whether `mem_out[bi]` / `alloc_slot_out[bi]` has been computed at least once.
+    mem_computed: Vec<bool>,
+    /// Number of memory re-seeds performed on block `bi`.
+    mem_reseeds: Vec<u8>,
+    /// Values proven directly derived from `__rust_alloc` / `__rust_alloc_zeroed`
+    /// (never revoked during the fixpoint).
+    fresh_direct: FxHashSet<Value>,
+    /// Values proven to be derived from `__rust_alloc` / `__rust_alloc_zeroed`
+    /// (populated from `fresh_direct` plus post-fixpoint converged `alloc_slot_out`).
     fresh_alloc: FxHashSet<Value>,
     /// Aggregate field paths holding a `fresh_alloc` pointer.
     fresh_alloc_agg: FxHashMap<Value, Vec<Vec<u32>>>,
@@ -871,6 +1359,8 @@ impl SccpState {
     fn new(nblks: usize) -> Self {
         Self {
             vals: FxHashMap::default(),
+            uranges: FxHashMap::default(),
+            urange_changes: FxHashMap::default(),
             exec_blks: vec![false; nblks],
             exec_edges: FxHashSet::default(),
             blk_work: VecDeque::new(),
@@ -878,8 +1368,127 @@ impl SccpState {
             in_ssa_work: FxHashSet::default(),
             mem_out: vec![FxHashMap::default(); nblks],
             alloc_slot_out: vec![FxHashMap::default(); nblks],
+            mem_computed: vec![false; nblks],
+            mem_reseeds: vec![0; nblks],
+            fresh_direct: FxHashSet::default(),
             fresh_alloc: FxHashSet::default(),
             fresh_alloc_agg: FxHashMap::default(),
+        }
+    }
+
+    fn get_urange(&self, ctx: &Context, st: &State, v: Value) -> Option<URange> {
+        let w = val_width(ctx, v)?;
+        if let Some(Lat::Const(k)) = self.vals.get(&v) {
+            let kk = *k & mask(w);
+            return Some((kk, kk));
+        }
+        if let Some(Lat::Const(k)) = const_lat(ctx, st, v) {
+            let kk = k & mask(w);
+            return Some((kk, kk));
+        }
+        if let Some(&r) = self.uranges.get(&v) {
+            return Some(r);
+        }
+        if let Some(Lat::NonZero) = self.vals.get(&v) {
+            return Some((1, mask(w)));
+        }
+        if matches!(self.vals.get(&v), Some(Lat::Overdef)) {
+            return Some((0, mask(w)));
+        }
+        None
+    }
+
+    /// Interval of `v` refined by `edge_cmps` on `bi` and its dominators
+    /// (plus lockstep sibling parameters).
+    fn urange_at(&self, ctx: &Context, st: &State, cfg: &FnCfg, bi: usize, v: Value) -> Option<URange> {
+        let w = val_width(ctx, v)?;
+        let full = (0u128, mask(w));
+        let mut cur = self.get_urange(ctx, st, v).unwrap_or(full);
+        let apply_cmps = |var: Value, cur: &mut URange| {
+            let mut bcur = cfg.blocks[bi];
+            for _ in 0..16 {
+                let Some(&ci) = cfg.blk_idx.get(&bcur) else {
+                    break;
+                };
+                for &(ref pred, a, c, is_true) in &cfg.edge_cmps[ci] {
+                    if a != var && c != var {
+                        continue;
+                    }
+                    let ra = self.get_urange(ctx, st, a).unwrap_or(full);
+                    let rc = self.get_urange(ctx, st, c).unwrap_or(full);
+                    let (na, nc) = refine_icmp_urange(pred.clone(), is_true, ra, rc);
+                    if a == var
+                        && let Some(r) = na
+                        && let Some(m) = urange_intersect(*cur, r)
+                    {
+                        *cur = m;
+                    }
+                    if c == var
+                        && let Some(r) = nc
+                        && let Some(m) = urange_intersect(*cur, r)
+                    {
+                        *cur = m;
+                    }
+                }
+                let Some(next) = cfg.dom.idom(bcur) else {
+                    break;
+                };
+                if next == bcur {
+                    break;
+                }
+                bcur = next;
+            }
+        };
+        apply_cmps(v, &mut cur);
+        if let Some(sibs) = cfg.lockstep.get(&v) {
+            for &sib in sibs {
+                if let Some(sr) = self.get_urange(ctx, st, sib)
+                    && let Some(m) = urange_intersect(cur, sr)
+                {
+                    cur = m;
+                }
+                apply_cmps(sib, &mut cur);
+            }
+        }
+        Some(cur)
+    }
+
+    fn set_urange(&mut self, ctx: &Context, cfg: &FnCfg, v: Value, next: URange, is_param: bool) -> bool {
+        let Some(w) = val_width(ctx, v) else {
+            return false;
+        };
+        let full = (0u128, mask(w));
+        let next = (next.0 & mask(w), next.1 & mask(w));
+        if next.0 > next.1 {
+            return false;
+        }
+        let prev = self.uranges.get(&v).copied();
+        let mut merged = match prev {
+            Some(p) => urange_join(p, next),
+            None => next,
+        };
+        if is_param && prev.is_some() && prev != Some(merged) && merged != full {
+            let cnt = self.urange_changes.entry(v).or_insert(0);
+            *cnt = cnt.saturating_add(1);
+            if *cnt >= MAX_URANGE_WIDEN {
+                merged = full;
+            }
+        }
+        if prev != Some(merged) {
+            self.uranges.insert(v, merged);
+            if self.in_ssa_work.insert(v) {
+                self.ssa_work.push_back(v);
+            }
+            if let Some(blks) = cfg.edge_cmp_users.get(&v) {
+                for &bi in blks {
+                    if self.exec_blks[bi] && !self.blk_work.contains(&bi) {
+                        self.blk_work.push_back(bi);
+                    }
+                }
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -941,24 +1550,197 @@ impl SccpState {
         }
     }
 
-    fn mark_edge(&mut self, from: usize, to: usize) {
+    fn mark_edge(&mut self, from: usize, to: usize) -> bool {
         if self.exec_edges.insert((from, to)) {
             if !self.exec_blks[to] {
                 self.exec_blks[to] = true;
             }
             self.blk_work.push_back(to);
+            true
+        } else {
+            false
         }
     }
 }
 
 fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpState {
     let mut s = SccpState::new(cfg.blocks.len());
-    // Entry block arguments are function parameters -> Overdef.
+    // Entry block arguments are function parameters -> Overdef (full urange).
     for arg in cfg.blocks[0].deref(ctx).arguments(ctx) {
         s.vals.insert(arg, Lat::Overdef);
+        if let Some(w) = val_width(ctx, arg) {
+            s.uranges.insert(arg, (0, mask(w)));
+        }
     }
     s.exec_blks[0] = true;
     s.blk_work.push_back(0);
+
+    // Check if block param `p` of block `hi` has an inductive unsigned upper bound
+    // `[init_lo, hi_bound + 1]` proven by a strictly loop-invariant `edge_cmps`
+    // condition on every backedge targeting `hi`.
+    let try_inductive_urange = |ctx: &Context,
+                                st: &State,
+                                s: &SccpState,
+                                hi: usize,
+                                p: Value,
+                                init_r: URange|
+     -> Option<URange> {
+        let w = val_width(ctx, p)?;
+        let m = mask(w);
+        let hb = cfg.blocks[hi];
+        if cfg.invoke_targets.contains(&hi) || cfg.preds[hi].len() < 2 {
+            return None;
+        }
+        let params: Vec<Value> = hb.deref(ctx).arguments(ctx).collect();
+        let pidx = params.iter().position(|&x| x == p)?;
+        let mut back_hi: Option<u128> = None;
+        let mut nback = 0usize;
+        for &(pi, term, slot) in &cfg.term_preds[hi] {
+            let pb = cfg.blocks[pi];
+            if !cfg.dom.dominates(hb, pb) {
+                continue;
+            }
+            nback += 1;
+            let args = if Operation::is_op::<BrOp>(term, ctx) && slot == 0 {
+                term.deref(ctx).operands(ctx).collect::<Vec<_>>()
+            } else if let Some(cb) = Operation::get_op::<CondBrOp>(term, ctx) {
+                if slot == 0 {
+                    cb.get_true_dest_operands(ctx)
+                } else if slot == 1 {
+                    cb.get_false_dest_operands(ctx)
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            };
+            let arg = *args.get(pidx)?;
+            let (base, step) = match_add_const(ctx, st, arg, w)?;
+            if base != p || step != 1 {
+                return None;
+            }
+            // Look for an edge_cmp on `pi` proving `p <=u ub` against a strictly
+            // loop-invariant value `u` (defined strictly before `hb`).
+            let mut this_ub: Option<u128> = None;
+            let check_var = |v: Value, this_ub: &mut Option<u128>| {
+                let mut bcur = pb;
+                for _ in 0..16 {
+                    if bcur == hb {
+                        break;
+                    }
+                    let Some(&ci) = cfg.blk_idx.get(&bcur) else {
+                        break;
+                    };
+                    for &(ref pred, a, c, is_true) in &cfg.edge_cmps[ci] {
+                        let (cmp_p, u_val, is_lhs) = if a == v {
+                            (pred.clone(), c, true)
+                        } else if c == v {
+                            (pred.clone(), a, false)
+                        } else {
+                            continue;
+                        };
+                        if !cfg.invariant_before(ctx, st, hb, u_val) {
+                            continue;
+                        }
+                        let Some(ur) = s.get_urange(ctx, st, u_val) else {
+                            continue;
+                        };
+                        let eff = if is_true {
+                            cmp_p
+                        } else {
+                            match cmp_p {
+                                ICmpPredicateAttr::EQ => ICmpPredicateAttr::NE,
+                                ICmpPredicateAttr::NE => ICmpPredicateAttr::EQ,
+                                ICmpPredicateAttr::ULT => ICmpPredicateAttr::UGE,
+                                ICmpPredicateAttr::ULE => ICmpPredicateAttr::UGT,
+                                ICmpPredicateAttr::UGT => ICmpPredicateAttr::ULE,
+                                ICmpPredicateAttr::UGE => ICmpPredicateAttr::ULT,
+                                _ => continue,
+                            }
+                        };
+                        // Normalize to `v <eff> u`.
+                        let norm = if is_lhs {
+                            eff
+                        } else {
+                            match eff {
+                                ICmpPredicateAttr::ULT => ICmpPredicateAttr::UGT,
+                                ICmpPredicateAttr::ULE => ICmpPredicateAttr::UGE,
+                                ICmpPredicateAttr::UGT => ICmpPredicateAttr::ULT,
+                                ICmpPredicateAttr::UGE => ICmpPredicateAttr::ULE,
+                                x => x,
+                            }
+                        };
+                        let cand = match norm {
+                            ICmpPredicateAttr::ULT => ur.1.checked_sub(1),
+                            ICmpPredicateAttr::ULE => (ur.1 < m).then_some(ur.1),
+                            ICmpPredicateAttr::NE if init_r.1 <= ur.0 => ur.1.checked_sub(1),
+                            _ => None,
+                        };
+                        if let Some(ub) = cand {
+                            *this_ub = Some(this_ub.map_or(ub, |prev| prev.min(ub)));
+                        }
+                    }
+                    let Some(next) = cfg.dom.idom(bcur) else {
+                        break;
+                    };
+                    if next == bcur {
+                        break;
+                    }
+                    bcur = next;
+                }
+            };
+            check_var(p, &mut this_ub);
+            if let Some(sibs) = cfg.lockstep.get(&p) {
+                for &sib in sibs {
+                    check_var(sib, &mut this_ub);
+                }
+            }
+            let ub = this_ub?;
+            back_hi = Some(back_hi.map_or(ub, |prev| prev.max(ub)));
+        }
+        if nback == 0 {
+            return None;
+        }
+        let ub = back_hi?;
+        let post_hi = ub.checked_add(1).filter(|&x| x <= m)?;
+        if init_r.1 <= post_hi {
+            Some((init_r.0, post_hi))
+        } else {
+            None
+        }
+    };
+
+    let pass_edge_param = |ctx: &Context,
+                           st: &State,
+                           s: &mut SccpState,
+                           bi: usize,
+                           di: usize,
+                           p: Value,
+                           a: Value,
+                           sole_pred: bool| {
+        let lv = s.get_at(ctx, st, cfg, bi, a);
+        s.set_val(p, lv);
+        if let Some(ur) = s.urange_at(ctx, st, cfg, bi, a) {
+            let is_back = cfg.dom.dominates(cfg.blocks[di], cfg.blocks[bi]);
+            if is_back {
+                if let Some(init_r) = s.uranges.get(&p).copied()
+                    && let Some(ind) = try_inductive_urange(ctx, st, s, di, p, init_r)
+                {
+                    s.set_urange(ctx, cfg, p, ind, false);
+                    return;
+                }
+            }
+            s.set_urange(ctx, cfg, p, ur, true);
+        }
+        if sole_pred {
+            if let Some(paths) = s.fresh_alloc_agg.get(&a).cloned() {
+                s.fresh_alloc_agg.insert(p, paths);
+            }
+            if s.fresh_direct.contains(&a) {
+                s.fresh_direct.insert(p);
+            }
+        }
+    };
 
     let eval_term = |ctx: &Context, st: &State, s: &mut SccpState, bi: usize, b: Ptr<BasicBlock>| {
         let Some(term) = b.deref(ctx).get_tail() else {
@@ -974,19 +1756,11 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
             let params: Vec<Value> = dst.deref(ctx).arguments(ctx).collect();
             let sole_pred = cfg.preds[di].len() == 1 && cfg.preds[di][0] == bi;
             for (p, a) in params.into_iter().zip(args) {
-                let lv = s.get_at(ctx, st, cfg, bi, a);
-                s.set_val(p, lv);
-                if sole_pred {
-                    if let Some(paths) = s.fresh_alloc_agg.get(&a).cloned() {
-                        s.fresh_alloc_agg.insert(p, paths);
-                    }
-                    if s.fresh_alloc.contains(&a) {
-                        s.fresh_alloc.insert(p);
-                    }
-                }
+                pass_edge_param(ctx, st, s, bi, di, p, a, sole_pred);
             }
         } else if let Some(cb) = Operation::get_op::<CondBrOp>(term, ctx) {
-            let cond = s.get_at(ctx, st, cfg, bi, term.deref(ctx).get_operand(ctx, 0));
+            let cond_val = term.deref(ctx).get_operand(ctx, 0);
+            let cond = s.get_at(ctx, st, cfg, bi, cond_val);
             let take_t = cond.as_bool().unwrap_or(true);
             let take_f = match cond.as_bool() {
                 Some(b) => !b,
@@ -998,9 +1772,9 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
                     s.mark_edge(bi, di);
                     let args = cb.get_true_dest_operands(ctx);
                     let params: Vec<Value> = dst.deref(ctx).arguments(ctx).collect();
+                    let sole_pred = cfg.preds[di].len() == 1 && cfg.preds[di][0] == bi;
                     for (p, a) in params.into_iter().zip(args) {
-                        let lv = s.get_at(ctx, st, cfg, bi, a);
-                        s.set_val(p, lv);
+                        pass_edge_param(ctx, st, s, bi, di, p, a, sole_pred);
                     }
                 }
             }
@@ -1010,9 +1784,9 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
                     s.mark_edge(bi, di);
                     let args = cb.get_false_dest_operands(ctx);
                     let params: Vec<Value> = dst.deref(ctx).arguments(ctx).collect();
+                    let sole_pred = cfg.preds[di].len() == 1 && cfg.preds[di][0] == bi;
                     for (p, a) in params.into_iter().zip(args) {
-                        let lv = s.get_at(ctx, st, cfg, bi, a);
-                        s.set_val(p, lv);
+                        pass_edge_param(ctx, st, s, bi, di, p, a, sole_pred);
                     }
                 }
             }
@@ -1027,9 +1801,9 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
                     if let Some(&di) = cfg.blk_idx.get(&case.dest) {
                         s.mark_edge(bi, di);
                         let params: Vec<Value> = case.dest.deref(ctx).arguments(ctx).collect();
+                        let sole_pred = cfg.preds[di].len() == 1 && cfg.preds[di][0] == bi;
                         for (p, a) in params.into_iter().zip(case.dest_opds.iter().copied()) {
-                            let lv = s.get_at(ctx, st, cfg, bi, a);
-                            s.set_val(p, lv);
+                            pass_edge_param(ctx, st, s, bi, di, p, a, sole_pred);
                         }
                     }
                 } else {
@@ -1037,9 +1811,9 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
                     if let Some(&di) = cfg.blk_idx.get(&dst) {
                         s.mark_edge(bi, di);
                         let params: Vec<Value> = dst.deref(ctx).arguments(ctx).collect();
+                        let sole_pred = cfg.preds[di].len() == 1 && cfg.preds[di][0] == bi;
                         for (p, a) in params.into_iter().zip(sw.default_dest_operands(ctx)) {
-                            let lv = s.get_at(ctx, st, cfg, bi, a);
-                            s.set_val(p, lv);
+                            pass_edge_param(ctx, st, s, bi, di, p, a, sole_pred);
                         }
                     }
                 }
@@ -1048,9 +1822,9 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
                     if let Some(&di) = cfg.blk_idx.get(&case.dest) {
                         s.mark_edge(bi, di);
                         let params: Vec<Value> = case.dest.deref(ctx).arguments(ctx).collect();
+                        let sole_pred = cfg.preds[di].len() == 1 && cfg.preds[di][0] == bi;
                         for (p, a) in params.into_iter().zip(case.dest_opds.iter().copied()) {
-                            let lv = s.get_at(ctx, st, cfg, bi, a);
-                            s.set_val(p, lv);
+                            pass_edge_param(ctx, st, s, bi, di, p, a, sole_pred);
                         }
                     }
                 }
@@ -1058,9 +1832,9 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
                 if let Some(&di) = cfg.blk_idx.get(&dst) {
                     s.mark_edge(bi, di);
                     let params: Vec<Value> = dst.deref(ctx).arguments(ctx).collect();
+                    let sole_pred = cfg.preds[di].len() == 1 && cfg.preds[di][0] == bi;
                     for (p, a) in params.into_iter().zip(sw.default_dest_operands(ctx)) {
-                        let lv = s.get_at(ctx, st, cfg, bi, a);
-                        s.set_val(p, lv);
+                        pass_edge_param(ctx, st, s, bi, di, p, a, sole_pred);
                     }
                 }
             }
@@ -1073,6 +1847,9 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
                     let _ = slot;
                     for p in params {
                         s.set_val(p, Lat::Overdef);
+                        if let Some(w) = val_width(ctx, p) {
+                            s.set_urange(ctx, cfg, p, (0, mask(w)), false);
+                        }
                     }
                 }
             }
@@ -1108,10 +1885,10 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
         None
     };
 
-    let is_fresh_alloc_addr = |ctx: &Context, s: &SccpState, addr: Value| -> bool {
+    let is_fresh_alloc_addr = |ctx: &Context, s: &SccpState, local_fresh: &FxHashSet<Value>, addr: Value| -> bool {
         let mut cur = addr;
         for _ in 0..8 {
-            if s.fresh_alloc.contains(&cur) {
+            if s.fresh_direct.contains(&cur) || local_fresh.contains(&cur) {
                 return true;
             }
             let Some(d) = cur.defining_op() else {
@@ -1135,6 +1912,7 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
                         bi: usize,
                         mem: &mut FxHashMap<(Value, u64), (TypeHandle, Lat)>,
                         aslots: &mut FxHashMap<(Value, u64), Value>,
+                        local_fresh: &FxHashSet<Value>,
                         op: Ptr<Operation>| {
         if st.volatile.contains(op) || st.rmw.contains(op) {
             mem.clear();
@@ -1147,7 +1925,7 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
             let Some((base, off)) = mem_slot(ctx, st, addr) else {
                 // Storing through a pointer derived from a fresh heap allocation
                 // cannot alias any stack alloca.
-                if !is_fresh_alloc_addr(ctx, s, addr) {
+                if !is_fresh_alloc_addr(ctx, s, local_fresh, addr) {
                     mem.clear();
                     aslots.clear();
                 }
@@ -1187,7 +1965,7 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
                     None => false,
                 }
             });
-            if is_fresh_alloc_addr(ctx, s, val) && is_ptr(ctx, val) {
+            if is_fresh_alloc_addr(ctx, s, local_fresh, val) && is_ptr(ctx, val) {
                 aslots.insert((base, off), val);
             }
             let lv = s.get_at(ctx, st, cfg, bi, val);
@@ -1203,7 +1981,7 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
                 && let Some(sym) = crate::inline::direct_callee(ctx, st, op)
                 && is_alloc_sym(sym)
             {
-                s.fresh_alloc.insert(op.deref(ctx).get_result(ctx, 0));
+                s.fresh_direct.insert(op.deref(ctx).get_result(ctx, 0));
             }
             mem.clear();
             aslots.clear();
@@ -1234,6 +2012,7 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
                           bi: usize,
                           mem: &mut FxHashMap<(Value, u64), (TypeHandle, Lat)>,
                           aslots: &mut FxHashMap<(Value, u64), Value>,
+                          local_fresh: &mut FxHashSet<Value>,
                           op: Ptr<Operation>| {
         if let Some(&(lpad, _)) = st.invokes.get(op)
             && let Some(&li) = cfg.blk_idx.get(&lpad)
@@ -1252,7 +2031,7 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
             let addr = op.deref(ctx).get_operand(ctx, 0);
             if let Some((base, off)) = mem_slot(ctx, st, addr) {
                 if is_ptr(ctx, r) && aslots.contains_key(&(base, off)) {
-                    s.fresh_alloc.insert(r);
+                    local_fresh.insert(r);
                 }
                 if let Some((sty, sl)) = mem.get(&(base, off))
                     && *sty == r.get_type(ctx)
@@ -1266,7 +2045,7 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
             }
             return;
         }
-        eval_blk_mem(ctx, st, s, bi, mem, aslots, op);
+        eval_blk_mem(ctx, st, s, bi, mem, aslots, local_fresh, op);
         if op.deref(ctx).get_num_results() != 1 {
             return;
         }
@@ -1280,9 +2059,9 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
         if (Operation::is_op::<GetElementPtrOp>(op, ctx)
             || Operation::is_op::<BitcastOp>(op, ctx)
             || Operation::is_op::<FreezeOp>(op, ctx))
-            && is_fresh_alloc_addr(ctx, s, op.deref(ctx).get_operand(ctx, 0))
+            && is_fresh_alloc_addr(ctx, s, local_fresh, op.deref(ctx).get_operand(ctx, 0))
         {
-            s.fresh_alloc.insert(r);
+            local_fresh.insert(r);
         }
         if let Some(ins) = Operation::get_op::<InsertValueOp>(op, ctx)
             && op.deref(ctx).get_num_operands() == 2
@@ -1292,7 +2071,7 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
             let path: Vec<u32> = ins.indices(ctx).into_iter().collect();
             let mut paths = s.fresh_alloc_agg.get(&base).cloned().unwrap_or_default();
             paths.retain(|p| !paths_overlap(p, &path));
-            if is_fresh_alloc_addr(ctx, s, fv) && is_ptr(ctx, fv) {
+            if is_fresh_alloc_addr(ctx, s, local_fresh, fv) && is_ptr(ctx, fv) {
                 paths.push(path);
             }
             if !paths.is_empty() {
@@ -1310,43 +2089,77 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
                     .get(&agg)
                     .is_some_and(|ps| ps.iter().any(|p| p.as_slice() == path.as_slice()))
             {
-                s.fresh_alloc.insert(r);
+                local_fresh.insert(r);
             }
         }
-        let v = eval_op(ctx, st, op, ptr_bits, &|ov| s.get_at(ctx, st, cfg, bi, ov));
+        let mut v = eval_op(ctx, st, op, ptr_bits, &|ov| s.get_at(ctx, st, cfg, bi, ov));
+        if v.is_overdef()
+            && let Some(ic) = Operation::get_op::<ICmpOp>(op, ctx)
+            && op.deref(ctx).get_num_operands() == 2
+        {
+            let a = op.deref(ctx).get_operand(ctx, 0);
+            let b = op.deref(ctx).get_operand(ctx, 1);
+            if let (Some(ra), Some(rb)) = (
+                s.urange_at(ctx, st, cfg, bi, a),
+                s.urange_at(ctx, st, cfg, bi, b),
+            ) && let Some(bit) = eval_icmp_urange(ic.predicate(ctx), ra, rb)
+            {
+                v = Lat::Const(u128::from(bit));
+            }
+        }
         s.set_val(r, v);
+        if let Some(ur) = eval_urange(ctx, op, &|ov| s.urange_at(ctx, st, cfg, bi, ov)) {
+            s.set_urange(ctx, cfg, r, ur, false);
+        }
     };
 
     let blk_mem_seed = |s: &SccpState, bi: usize| -> (
         FxHashMap<(Value, u64), (TypeHandle, Lat)>,
         FxHashMap<(Value, u64), Value>,
     ) {
-        if cfg.preds[bi].len() == 1 {
-            let p = cfg.preds[bi][0];
-            if p != bi && s.exec_blks[p] && !cfg.invoke_targets.contains(&bi) {
-                return (s.mem_out[p].clone(), s.alloc_slot_out[p].clone());
+        if cfg.invoke_targets.contains(&bi) || s.mem_reseeds[bi] >= MAX_MEM_RESEEDS {
+            return (FxHashMap::default(), FxHashMap::default());
+        }
+        let mut first = true;
+        let mut mem = FxHashMap::default();
+        let mut aslots = FxHashMap::default();
+        for &p in &cfg.preds[bi] {
+            if p == bi || !s.exec_edges.contains(&(p, bi)) || !s.mem_computed[p] {
+                continue;
+            }
+            if first {
+                mem = s.mem_out[p].clone();
+                aslots = s.alloc_slot_out[p].clone();
+                first = false;
+            } else {
+                mem.retain(|k, v| s.mem_out[p].get(k) == Some(v));
+                aslots.retain(|k, v| s.alloc_slot_out[p].get(k) == Some(v));
             }
         }
-        (FxHashMap::default(), FxHashMap::default())
+        (mem, aslots)
     };
 
     let mut blk_seen_mem_changed: VecDeque<usize> = VecDeque::new();
     while !s.blk_work.is_empty() || !s.ssa_work.is_empty() || !blk_seen_mem_changed.is_empty() {
         while let Some(bi) = s.blk_work.pop_front().or_else(|| blk_seen_mem_changed.pop_front()) {
             let (mut mem, mut aslots) = blk_mem_seed(&s, bi);
+            let mut local_fresh: FxHashSet<Value> = FxHashSet::default();
             for &op in &cfg.blk_ops[bi] {
-                eval_op_in_blk(ctx, st, &mut s, bi, &mut mem, &mut aslots, op);
+                eval_op_in_blk(ctx, st, &mut s, bi, &mut mem, &mut aslots, &mut local_fresh, op);
             }
-            if mem != s.mem_out[bi] || aslots != s.alloc_slot_out[bi] {
+            let changed = !s.mem_computed[bi] || mem != s.mem_out[bi] || aslots != s.alloc_slot_out[bi];
+            if changed {
+                if s.mem_computed[bi] {
+                    s.mem_reseeds[bi] = s.mem_reseeds[bi].saturating_add(1);
+                }
+                s.mem_computed[bi] = true;
                 s.mem_out[bi] = mem;
                 s.alloc_slot_out[bi] = aslots;
-                // Re-evaluate sole-pred executable successors when outgoing store facts change.
                 if let Some(term) = cfg.blocks[bi].deref(ctx).get_tail() {
                     for dst in term.deref(ctx).successors(ctx) {
                         if let Some(&di) = cfg.blk_idx.get(&dst)
                             && s.exec_blks[di]
-                            && cfg.preds[di].len() == 1
-                            && cfg.preds[di][0] == bi
+                            && s.mem_reseeds[di] < MAX_MEM_RESEEDS
                             && !blk_seen_mem_changed.contains(&di)
                         {
                             blk_seen_mem_changed.push_back(di);
@@ -1378,7 +2191,58 @@ fn solve_sccp(ctx: &Context, st: &State, cfg: &FnCfg, ptr_bits: u32) -> SccpStat
                 } else {
                     let mut dummy = FxHashMap::default();
                     let mut dummy_a = FxHashMap::default();
-                    eval_op_in_blk(ctx, st, &mut s, bi, &mut dummy, &mut dummy_a, u);
+                    let mut dummy_f = FxHashSet::default();
+                    eval_op_in_blk(ctx, st, &mut s, bi, &mut dummy, &mut dummy_a, &mut dummy_f, u);
+                }
+            }
+        }
+    }
+    // Post-fixpoint sound commit of `fresh_alloc` from converged `alloc_slot_out`.
+    s.fresh_alloc = s.fresh_direct.clone();
+    for (bi, ops) in cfg.blk_ops.iter().enumerate() {
+        if !s.exec_blks[bi] {
+            continue;
+        }
+        let (_, aslots) = blk_mem_seed(&s, bi);
+        if aslots.is_empty() {
+            continue;
+        }
+        let mut cur = aslots;
+        for &op in ops {
+            if st.volatile.contains(op) || st.rmw.contains(op) {
+                cur.clear();
+                continue;
+            }
+            if Operation::is_op::<LoadOp>(op, ctx) && op.deref(ctx).get_num_results() == 1 {
+                let r = op.deref(ctx).get_result(ctx, 0);
+                let addr = op.deref(ctx).get_operand(ctx, 0);
+                if is_ptr(ctx, r)
+                    && let Some((base, off)) = mem_slot(ctx, st, addr)
+                    && cur.contains_key(&(base, off))
+                {
+                    s.fresh_alloc.insert(r);
+                }
+            } else if Operation::is_op::<StoreOp>(op, ctx) {
+                let addr = op.deref(ctx).get_operand(ctx, 1);
+                if let Some((base, off)) = mem_slot(ctx, st, addr) {
+                    cur.retain(|&(b, o), _| b != base || o != off);
+                } else if !is_fresh_alloc_addr(ctx, &s, &s.fresh_alloc, addr) {
+                    cur.clear();
+                }
+            } else if Operation::is_op::<CallOp>(op, ctx) {
+                cur.clear();
+            } else if Operation::is_op::<CallIntrinsicOp>(op, ctx) {
+                let name = intrinsic(st, op);
+                if matches!(name, Some("llvm.lifetime.start" | "llvm.lifetime.end")) {
+                    if op.deref(ctx).get_num_operands() >= 2
+                        && let Some((base, _)) = mem_slot(ctx, st, op.deref(ctx).get_operand(ctx, 1))
+                    {
+                        cur.retain(|&(b, _), _| b != base);
+                    } else {
+                        cur.clear();
+                    }
+                } else if !name.is_some_and(is_overflow_intrinsic) {
+                    cur.clear();
                 }
             }
         }
@@ -1424,6 +2288,10 @@ fn materialize_consts(
             }
             let id = Operation::get_opid(op, ctx);
             let erasable = pure.is_pure(&id)
+                || Operation::is_op::<UDivOp>(op, ctx)
+                || Operation::is_op::<URemOp>(op, ctx)
+                || Operation::is_op::<SDivOp>(op, ctx)
+                || Operation::is_op::<SRemOp>(op, ctx)
                 || (Operation::is_op::<CallIntrinsicOp>(op, ctx)
                     && intrinsic(st, op).is_some_and(is_overflow_intrinsic));
             if !erasable {
@@ -2024,16 +2892,42 @@ fn forward_fresh_allocs(
     };
 
     for bi in order {
-        let mut aslots = if cfg.preds[bi].len() == 1 {
-            let p = cfg.preds[bi][0];
-            if p != bi && s.exec_blks[p] && !cfg.invoke_targets.contains(&bi) {
-                aslots_out[p].clone()
-            } else {
-                FxHashMap::default()
-            }
-        } else {
+        let mut aslots = if cfg.invoke_targets.contains(&bi) {
             FxHashMap::default()
+        } else {
+            let mut first = true;
+            let mut acc = FxHashMap::default();
+            let mut ok = true;
+            for &p in &cfg.preds[bi] {
+                if p == bi || !s.exec_edges.contains(&(p, bi)) {
+                    continue;
+                }
+                if !s.mem_computed[p] {
+                    ok = false;
+                    break;
+                }
+                if first {
+                    acc = s.alloc_slot_out[p].clone();
+                    first = false;
+                } else {
+                    acc.retain(|k, v| s.alloc_slot_out[p].get(k) == Some(v));
+                }
+            }
+            if ok && !first { acc } else { FxHashMap::default() }
         };
+        // Only keep forwarded values whose definitions dominate `bi` (guards
+        // against non-dominating SSA replacements when a loop backedge meets
+        // an entry edge).
+        let bi_blk = cfg.blocks[bi];
+        aslots.retain(|_, &mut val| {
+            if let Some(def_op) = val.defining_op() {
+                cfg.op_blk
+                    .get(&def_op)
+                    .is_some_and(|&dbi| cfg.dom.dominates(cfg.blocks[dbi], bi_blk))
+            } else {
+                false
+            }
+        });
         for &op in &cfg.blk_ops[bi] {
             if st.volatile.contains(op) || st.rmw.contains(op) {
                 aslots.clear();
@@ -2235,14 +3129,27 @@ fn erase_dead_alloca_stores(ctx: &mut Context, st: &mut State, f: Ptr<Operation>
         if !st.allocas.contains(slot) {
             continue;
         }
+        let slot_sz = st.allocas.get(slot).map(|&(sz, _)| sz);
+        let val_byte_sz = |ctx: &Context, ty: TypeHandle| -> Option<u64> {
+            match classify(ctx, ty) {
+                TyK::Int(w) if (1..=128).contains(&w) => Some(((w + 7) / 8) as u64),
+                TyK::Ptr => Some(st.target.ptr_bytes()),
+                _ => None,
+            }
+        };
+        let ranges_overlap = |a: (u64, u64), b: (u64, u64)| -> bool {
+            a.0 < b.0.saturating_add(b.1) && b.0 < a.0.saturating_add(a.1)
+        };
         // Collect transitive zero/const-offset GEPs and verify no escapes.
-        let mut addrs = vec![slot];
-        let mut seen = FxHashSet::default();
-        seen.insert(slot);
-        let mut stores: Vec<(Ptr<Operation>, usize)> = Vec::new();
+        let mut addrs: Vec<(Value, Option<u64>)> = vec![(slot, Some(0))];
+        let mut addr_off: FxHashMap<Value, Option<u64>> = FxHashMap::default();
+        addr_off.insert(slot, Some(0));
+        let mut stores: Vec<(Ptr<Operation>, usize, Option<(u64, u64)>)> = Vec::new();
+        let mut loads: Vec<(Ptr<Operation>, usize, Option<(u64, u64)>)> = Vec::new();
         let mut load_blks: FxHashSet<usize> = FxHashSet::default();
+        let mut life_ops: FxHashMap<usize, FxHashSet<Ptr<Operation>>> = FxHashMap::default();
         let mut ok = true;
-        while let Some(v) = addrs.pop() {
+        while let Some((v, voff)) = addrs.pop() {
             for u in v.uses_iter(ctx) {
                 let uo = u.user_op();
                 let uidx = u.find_index(ctx);
@@ -2256,12 +3163,19 @@ fn erase_dead_alloca_stores(ctx: &mut Context, st: &mut State, f: Ptr<Operation>
                 }
                 if Operation::is_op::<GetElementPtrOp>(uo, ctx) && uidx == 0 {
                     let r = uo.deref(ctx).get_result(ctx, 0);
-                    if seen.insert(r) {
-                        addrs.push(r);
+                    let roff = voff
+                        .zip(gep_offset(ctx, st, uo))
+                        .and_then(|(b, d)| if d >= 0 { b.checked_add(d as u64) } else { None });
+                    if let std::collections::hash_map::Entry::Vacant(e) = addr_off.entry(r) {
+                        e.insert(roff);
+                        addrs.push((r, roff));
                     }
                 } else if Operation::is_op::<StoreOp>(uo, ctx) && uidx == 1 {
-                    stores.push((uo, ubi));
+                    let rng = voff.zip(val_byte_sz(ctx, uo.deref(ctx).get_operand(ctx, 0).get_type(ctx)));
+                    stores.push((uo, ubi, rng));
                 } else if Operation::is_op::<LoadOp>(uo, ctx) && uidx == 0 {
+                    let rng = voff.zip(val_byte_sz(ctx, uo.deref(ctx).get_result(ctx, 0).get_type(ctx)));
+                    loads.push((uo, ubi, rng));
                     load_blks.insert(ubi);
                 } else if Operation::is_op::<CallIntrinsicOp>(uo, ctx)
                     && matches!(
@@ -2270,7 +3184,9 @@ fn erase_dead_alloca_stores(ctx: &mut Context, st: &mut State, f: Ptr<Operation>
                     )
                     && uidx == 1
                 {
-                    // Lifetime marker does not observe stored bytes.
+                    if v == slot {
+                        life_ops.entry(ubi).or_default().insert(uo);
+                    }
                 } else {
                     ok = false;
                     break;
@@ -2283,32 +3199,126 @@ fn erase_dead_alloca_stores(ctx: &mut Context, st: &mut State, f: Ptr<Operation>
         if !ok || stores.is_empty() {
             continue;
         }
-        if load_blks.is_empty() {
-            for (sop, _) in stores {
+        if loads.is_empty() {
+            for (sop, _, _) in stores {
                 to_erase.push(sop);
             }
             continue;
         }
-        // Only check cross-block reachability when there are few loads/blocks
-        // to stay strictly linear on giant functions.
-        if bs.len() > 256 || stores.len() > 32 {
+        // Check exact per-byte-range deadness first (disjoint struct fields):
+        // if no load in the entire function overlaps a store's byte range,
+        // the store is dead regardless of CFG size.
+        let mut live_stores: Vec<(Ptr<Operation>, usize, Option<(u64, u64)>)> = Vec::new();
+        for (sop, sbi, srng) in stores {
+            let any_overlap = match srng {
+                Some(sr) => loads.iter().any(|&(_, _, lrng)| match lrng {
+                    Some(lr) => ranges_overlap(sr, lr),
+                    None => true,
+                }),
+                None => true,
+            };
+            if !any_overlap {
+                to_erase.push(sop);
+            } else {
+                live_stores.push((sop, sbi, srng));
+            }
+        }
+        if live_stores.is_empty() {
             continue;
         }
-        for (sop, sbi) in stores {
-            // If `sbi` itself contains a load, conservatively keep (may come after).
-            if load_blks.contains(&sbi) {
+        // Only check cross-block reachability when there are few loads/blocks
+        // to stay strictly linear on giant functions.
+        if bs.len() > 256 || live_stores.len() > 32 {
+            continue;
+        }
+        let load_map: FxHashMap<Ptr<Operation>, Option<(u64, u64)>> =
+            loads.iter().map(|&(op, _, r)| (op, r)).collect();
+        let store_map: FxHashMap<Ptr<Operation>, Option<(u64, u64)>> =
+            live_stores.iter().map(|&(op, _, r)| (op, r)).collect();
+        for (sop, sbi, srng) in live_stores {
+            let is_overlapping_load = |op: Ptr<Operation>| -> bool {
+                let Some(&lrng) = load_map.get(&op) else {
+                    return false;
+                };
+                match (srng, lrng) {
+                    (Some(sr), Some(lr)) => ranges_overlap(sr, lr),
+                    _ => true,
+                }
+            };
+            let is_killing_op = |op: Ptr<Operation>, bi: usize| -> bool {
+                if life_ops.get(&bi).is_some_and(|ls| ls.contains(&op)) {
+                    return true;
+                }
+                if let Some(&krng) = store_map.get(&op) {
+                    if let (Some(sr), Some(kr)) = (srng, krng) {
+                        return kr.0 <= sr.0 && sr.0.saturating_add(sr.1) <= kr.0.saturating_add(kr.1);
+                    }
+                    if srng.is_none()
+                        && let Some(ssz) = slot_sz
+                        && ssz > 0
+                        && krng == Some((0, ssz))
+                    {
+                        return true;
+                    }
+                }
+                false
+            };
+            // Scan ops strictly after `sop` in `sbi`.
+            let mut can_load = false;
+            let mut killed_in_blk = false;
+            if load_blks.contains(&sbi) || life_ops.contains_key(&sbi) || store_map.len() > 1 {
+                let mut ops = Vec::new();
+                ops_into(ctx, bs[sbi], &mut ops);
+                let mut after = false;
+                for op in ops {
+                    if op == sop {
+                        after = true;
+                        continue;
+                    }
+                    if !after {
+                        continue;
+                    }
+                    if is_overlapping_load(op) {
+                        can_load = true;
+                        break;
+                    }
+                    if is_killing_op(op, sbi) {
+                        killed_in_blk = true;
+                        break;
+                    }
+                }
+            }
+            if can_load {
+                continue;
+            }
+            if killed_in_blk {
+                to_erase.push(sop);
                 continue;
             }
             let mut visited = FxHashSet::default();
             let mut stack = succ_idx[sbi].clone();
-            let mut can_load = false;
             while let Some(bi) = stack.pop() {
                 if !visited.insert(bi) {
                     continue;
                 }
-                if load_blks.contains(&bi) {
-                    can_load = true;
+                let mut ops = Vec::new();
+                ops_into(ctx, bs[bi], &mut ops);
+                let mut killed = false;
+                for op in ops {
+                    if is_overlapping_load(op) {
+                        can_load = true;
+                        break;
+                    }
+                    if is_killing_op(op, bi) {
+                        killed = true;
+                        break;
+                    }
+                }
+                if can_load {
                     break;
+                }
+                if killed {
+                    continue;
                 }
                 stack.extend_from_slice(&succ_idx[bi]);
             }
@@ -2340,6 +3350,7 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> usize {
             break;
         };
         cfg.populate_edge_facts(ctx, st);
+        cfg.populate_lockstep(ctx, st);
         let s = solve_sccp(ctx, st, &cfg, ptr_bits);
         let mut round = 0usize;
         let erased = forward_fresh_allocs(ctx, st, &cfg, &s);
@@ -2963,5 +3974,316 @@ mod tests {
             text.contains("llvm.store") && text.contains("<- c5"),
             "live store must remain:\n{text}"
         );
+    }
+
+    #[test]
+    fn ptrtoint_gep_diff_and_udiv_fold() {
+        let src = r#"builtin.module @m {
+^block_0_0():
+  llvm.func @f: llvm.func <builtin.integer i64 (llvm.ptr (0)) variadic = false> [] {
+  ^entry(p: llvm.ptr (0)):
+    c1 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    c4 = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+    e = llvm.gep <builtin.integer i8> (p, c4)[OperandIdx(1)] : llvm.ptr (0);
+    ie = llvm.ptrtoint e to builtin.integer i64;
+    ip = llvm.ptrtoint p to builtin.integer i64;
+    d = llvm.sub ie, ip <{nsw=false,nuw=true}> : builtin.integer i64;
+    q = llvm.udiv d, c1 : builtin.integer i64;
+    llvm.return q
+  }
+}"#;
+        let (mut ctx, mut st, f) = load_fn(src);
+        let n = run_fn(&mut ctx, &mut st, f);
+        assert!(n > 0, "expected ptrtoint(gep(p,4))-ptrtoint(p) to fold");
+        let text = f.disp(&ctx).to_string();
+        assert!(!text.contains("llvm.udiv"), "udiv should fold:\n{text}");
+        assert!(!text.contains("llvm.sub"), "sub should fold:\n{text}");
+    }
+
+    #[test]
+    fn div_rem_edge_cases_stay_overdef() {
+        let src = r#"builtin.module @m {
+^block_0_0():
+  llvm.func @f: llvm.func <builtin.integer i8 () variadic = false> [] {
+  ^entry():
+    c0 = llvm.constant <builtin.integer <0: i8>> : builtin.integer i8;
+    c1 = llvm.constant <builtin.integer <1: i8>> : builtin.integer i8;
+    smin = llvm.constant <builtin.integer <-128: i8>> : builtin.integer i8;
+    neg1 = llvm.constant <builtin.integer <-1: i8>> : builtin.integer i8;
+    a = llvm.udiv c1, c0 : builtin.integer i8;
+    b = llvm.urem c1, c0 : builtin.integer i8;
+    c = llvm.sdiv smin, neg1 : builtin.integer i8;
+    d = llvm.srem smin, neg1 : builtin.integer i8;
+    t1 = llvm.add a, b <{nsw=false,nuw=false}> : builtin.integer i8;
+    t2 = llvm.add c, d <{nsw=false,nuw=false}> : builtin.integer i8;
+    r = llvm.add t1, t2 <{nsw=false,nuw=false}> : builtin.integer i8;
+    llvm.return r
+  }
+}"#;
+        let (mut ctx, mut st, f) = load_fn(src);
+        let _ = run_fn(&mut ctx, &mut st, f);
+        let text = f.disp(&ctx).to_string();
+        assert!(text.contains("llvm.udiv"), "div-by-0 must not fold:\n{text}");
+        assert!(text.contains("llvm.urem"), "rem-by-0 must not fold:\n{text}");
+        assert!(text.contains("llvm.sdiv"), "INT_MIN/-1 must not fold:\n{text}");
+        assert!(text.contains("llvm.srem"), "INT_MIN%-1 must not fold:\n{text}");
+    }
+
+    #[test]
+    fn loop_lockstep_kills_unreachable_grow_branch() {
+        let src = r#"builtin.module @m {
+^block_0_0():
+  llvm.func @grow: llvm.func <llvm.void (llvm.ptr (0)) variadic = false> [];
+  llvm.func @f: llvm.func <builtin.integer i64 (builtin.integer i64) variadic = false> [] {
+  ^entry(slen: builtin.integer i64):
+    c0 = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+    c1 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    c4 = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+    cap_slot = llvm.alloca [llvm.array [8 x builtin.integer i8] x c1] : llvm.ptr (0);
+    lt4 = llvm.icmp slen <ULT> c4 : builtin.integer i1;
+    llvm.cond_br if lt4 ^small() else ^big()
+  ^small():
+    llvm.br ^have_n(slen)
+  ^big():
+    llvm.br ^have_n(c4)
+  ^have_n(n: builtin.integer i64):
+    llvm.store *cap_slot <- c4;
+    llvm.br ^hdr(c0, c0)
+  ^hdr(i: builtin.integer i64, len: builtin.integer i64):
+    cond = llvm.icmp n <UGT> i : builtin.integer i1;
+    llvm.cond_br if cond ^body() else ^exit()
+  ^body():
+    ni = llvm.add i, c1 <{nsw=false,nuw=true}> : builtin.integer i64;
+    cap = llvm.load cap_slot : builtin.integer i64;
+    need_grow = llvm.icmp len <EQ> cap : builtin.integer i1;
+    llvm.cond_br if need_grow ^do_grow() else ^no_grow()
+  ^do_grow():
+    _g = llvm.call @grow (cap_slot) : llvm.func <llvm.void (llvm.ptr (0)) variadic = false>;
+    llvm.br ^no_grow()
+  ^no_grow():
+    nlen = llvm.add len, c1 <{nsw=false,nuw=false}> : builtin.integer i64;
+    llvm.br ^hdr(ni, nlen)
+  ^exit():
+    llvm.return len
+  }
+}"#;
+        let (mut ctx, mut st, f) = load_fn(src);
+        let s_op = sroa::allocas(&ctx, f)[0];
+        st.allocas.insert(s_op.deref(&ctx).get_result(&ctx, 0), (8, 8));
+        let _ = run_fn(&mut ctx, &mut st, f);
+        let text = f.disp(&ctx).to_string();
+        assert!(!text.contains("do_grow"), "unreachable grow branch must die:\n{text}");
+        assert!(!text.contains("@grow"), "grow call must be erased:\n{text}");
+    }
+
+    #[test]
+    fn loop_non_lockstep_keeps_grow_branch() {
+        let src = r#"builtin.module @m {
+^block_0_0():
+  llvm.func @grow: llvm.func <llvm.void (llvm.ptr (0)) variadic = false> [];
+  llvm.func @f: llvm.func <builtin.integer i64 (builtin.integer i64) variadic = false> [] {
+  ^entry(slen: builtin.integer i64):
+    c0 = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+    c1 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    c2 = llvm.constant <builtin.integer <2: i64>> : builtin.integer i64;
+    c4 = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+    cap_slot = llvm.alloca [llvm.array [8 x builtin.integer i8] x c1] : llvm.ptr (0);
+    lt4 = llvm.icmp slen <ULT> c4 : builtin.integer i1;
+    llvm.cond_br if lt4 ^small() else ^big()
+  ^small():
+    llvm.br ^have_n(slen)
+  ^big():
+    llvm.br ^have_n(c4)
+  ^have_n(n: builtin.integer i64):
+    llvm.store *cap_slot <- c4;
+    llvm.br ^hdr(c0, c0)
+  ^hdr(i: builtin.integer i64, len: builtin.integer i64):
+    cond = llvm.icmp n <UGT> i : builtin.integer i1;
+    llvm.cond_br if cond ^body() else ^exit()
+  ^body():
+    ni = llvm.add i, c1 <{nsw=false,nuw=true}> : builtin.integer i64;
+    cap = llvm.load cap_slot : builtin.integer i64;
+    need_grow = llvm.icmp len <EQ> cap : builtin.integer i1;
+    llvm.cond_br if need_grow ^do_grow() else ^no_grow()
+  ^do_grow():
+    _g = llvm.call @grow (cap_slot) : llvm.func <llvm.void (llvm.ptr (0)) variadic = false>;
+    llvm.br ^no_grow()
+  ^no_grow():
+    nlen = llvm.add len, c2 <{nsw=false,nuw=false}> : builtin.integer i64;
+    llvm.br ^hdr(ni, nlen)
+  ^exit():
+    llvm.return len
+  }
+}"#;
+        let (mut ctx, mut st, f) = load_fn(src);
+        let s_op = sroa::allocas(&ctx, f)[0];
+        st.allocas.insert(s_op.deref(&ctx).get_result(&ctx, 0), (8, 8));
+        let _ = run_fn(&mut ctx, &mut st, f);
+        let text = f.disp(&ctx).to_string();
+        assert!(text.contains("@grow"), "non-lockstep len+=2 must KEEP grow branch:\n{text}");
+    }
+
+    #[test]
+    fn loop_backedge_mutation_widens_cap() {
+        let src = r#"builtin.module @m {
+^block_0_0():
+  llvm.func @f: llvm.func <builtin.integer i64 (builtin.integer i64) variadic = false> [] {
+  ^entry(n: builtin.integer i64):
+    c0 = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+    c1 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    c4 = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+    c5 = llvm.constant <builtin.integer <5: i64>> : builtin.integer i64;
+    cap_slot = llvm.alloca [llvm.array [8 x builtin.integer i8] x c1] : llvm.ptr (0);
+    llvm.store *cap_slot <- c4;
+    llvm.br ^hdr(c0)
+  ^hdr(i: builtin.integer i64):
+    cap = llvm.load cap_slot : builtin.integer i64;
+    eq = llvm.icmp cap <EQ> c4 : builtin.integer i1;
+    llvm.cond_br if eq ^t() else ^fblk()
+  ^t():
+    llvm.store *cap_slot <- c5;
+    ni = llvm.add i, c1 <{nsw=false,nuw=false}> : builtin.integer i64;
+    again = llvm.icmp ni <ULT> n : builtin.integer i1;
+    llvm.cond_br if again ^hdr(ni) else ^exit(cap)
+  ^fblk():
+    llvm.return cap
+  ^exit(r: builtin.integer i64):
+    llvm.return r
+  }
+}"#;
+        let (mut ctx, mut st, f) = load_fn(src);
+        let s_op = sroa::allocas(&ctx, f)[0];
+        st.allocas.insert(s_op.deref(&ctx).get_result(&ctx, 0), (8, 8));
+        let _ = run_fn(&mut ctx, &mut st, f);
+        let text = f.disp(&ctx).to_string();
+        assert!(text.contains("fblk"), "backedge store *cap=5 must keep else branch live:\n{text}");
+    }
+
+    #[test]
+    fn loop_variant_bound_does_not_prove_inductive() {
+        let src = r#"builtin.module @m {
+^block_0_0():
+  llvm.func @f: llvm.func <builtin.integer i64 () variadic = false> [] {
+  ^entry():
+    c0 = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+    c1 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    c4 = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+    llvm.br ^hdr(c0)
+  ^hdr(i: builtin.integer i64):
+    u = llvm.add i, c1 <{nsw=false,nuw=false}> : builtin.integer i64;
+    lt = llvm.icmp i <ULT> u : builtin.integer i1;
+    llvm.cond_br if lt ^body() else ^exit()
+  ^body():
+    eq4 = llvm.icmp i <EQ> c4 : builtin.integer i1;
+    llvm.cond_br if eq4 ^hit() else ^cont()
+  ^hit():
+    llvm.return c1
+  ^cont():
+    llvm.br ^hdr(u)
+  ^exit():
+    llvm.return c0
+  }
+}"#;
+        let (mut ctx, mut st, f) = load_fn(src);
+        let _ = run_fn(&mut ctx, &mut st, f);
+        let text = f.disp(&ctx).to_string();
+        assert!(text.contains("hit"), "loop-variant bound must not kill i==4:\n{text}");
+    }
+
+    #[test]
+    fn loop_ne_guard_init_gt_bound_does_not_prove_lt() {
+        let src = r#"builtin.module @m {
+^block_0_0():
+  llvm.func @f: llvm.func <builtin.integer i64 () variadic = false> [] {
+  ^entry():
+    c0 = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+    c1 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    c2 = llvm.constant <builtin.integer <2: i64>> : builtin.integer i64;
+    c5 = llvm.constant <builtin.integer <5: i64>> : builtin.integer i64;
+    c7 = llvm.constant <builtin.integer <7: i64>> : builtin.integer i64;
+    llvm.br ^hdr(c5)
+  ^hdr(i: builtin.integer i64):
+    ne = llvm.icmp i <NE> c2 : builtin.integer i1;
+    llvm.cond_br if ne ^body() else ^exit()
+  ^body():
+    eq7 = llvm.icmp i <EQ> c7 : builtin.integer i1;
+    llvm.cond_br if eq7 ^hit() else ^cont()
+  ^hit():
+    llvm.return c1
+  ^cont():
+    ni = llvm.add i, c1 <{nsw=false,nuw=false}> : builtin.integer i64;
+    llvm.br ^hdr(ni)
+  ^exit():
+    llvm.return c0
+  }
+}"#;
+        let (mut ctx, mut st, f) = load_fn(src);
+        let _ = run_fn(&mut ctx, &mut st, f);
+        let text = f.disp(&ctx).to_string();
+        assert!(text.contains("hit"), "ne guard with init=5 > U=2 must not kill i==7:\n{text}");
+    }
+
+    #[test]
+    fn erase_dead_alloca_stores_per_byte_range_field() {
+        let src = r#"builtin.module @m {
+^block_0_0():
+  llvm.func @f: llvm.func <builtin.integer i64 () variadic = false> [] {
+  ^entry():
+    c1 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    c8 = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+    c16 = llvm.constant <builtin.integer <16: i64>> : builtin.integer i64;
+    c42 = llvm.constant <builtin.integer <42: i64>> : builtin.integer i64;
+    c99 = llvm.constant <builtin.integer <99: i64>> : builtin.integer i64;
+    s = llvm.alloca [llvm.array [24 x builtin.integer i8] x c1] : llvm.ptr (0);
+    p8 = llvm.gep <builtin.integer i8> (s, c8)[OperandIdx(1)] : llvm.ptr (0);
+    p16 = llvm.gep <builtin.integer i8> (s, c16)[OperandIdx(1)] : llvm.ptr (0);
+    llvm.store *p8 <- c99;
+    llvm.store *p16 <- c42;
+    v = llvm.load p16 : builtin.integer i64;
+    llvm.return v
+  }
+}"#;
+        let (mut ctx, mut st, f) = load_fn(src);
+        let s_op = sroa::allocas(&ctx, f)[0];
+        st.allocas.insert(s_op.deref(&ctx).get_result(&ctx, 0), (24, 8));
+        let erased = erase_dead_alloca_stores(&mut ctx, &mut st, f);
+        assert_eq!(erased, 1, "only disjoint +8 store must be erased");
+        let text = f.disp(&ctx).to_string();
+        assert!(!text.contains("<- c99"), "dead +8 store must be erased:\n{text}");
+        assert!(text.contains("<- c42"), "live +16 store must stay:\n{text}");
+    }
+
+    #[test]
+    fn erase_dead_alloca_stores_loop_killed_by_covering_store() {
+        let src = r#"builtin.module @m {
+^block_0_0():
+  llvm.func @oom: llvm.func <llvm.void (builtin.integer i64) variadic = false> [];
+  llvm.func @f: llvm.func <builtin.integer i64 (builtin.integer i1) variadic = false> [] {
+  ^entry(cond: builtin.integer i1):
+    c0 = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+    c1 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    c77 = llvm.constant <builtin.integer <77: i64>> : builtin.integer i64;
+    s = llvm.alloca [llvm.array [8 x builtin.integer i8] x c1] : llvm.ptr (0);
+    llvm.br ^lp()
+  ^lp():
+    llvm.cond_br if cond ^err() else ^ok()
+  ^err():
+    llvm.store *s <- c1;
+    ev = llvm.load s : builtin.integer i64;
+    _o = llvm.call @oom (ev) : llvm.func <llvm.void (builtin.integer i64) variadic = false>;
+    llvm.return c0
+  ^ok():
+    llvm.store *s <- c77;
+    llvm.br ^lp()
+  }
+}"#;
+        let (mut ctx, mut st, f) = load_fn(src);
+        let s_op = sroa::allocas(&ctx, f)[0];
+        st.allocas.insert(s_op.deref(&ctx).get_result(&ctx, 0), (8, 8));
+        let erased = erase_dead_alloca_stores(&mut ctx, &mut st, f);
+        assert_eq!(erased, 1, "dead OK-path store killed by err covering store must be erased");
+        let text = f.disp(&ctx).to_string();
+        assert!(!text.contains("<- c77"), "killed store must be erased:\n{text}");
+        assert!(text.contains("<- c1"), "live err store must stay:\n{text}");
     }
 }
