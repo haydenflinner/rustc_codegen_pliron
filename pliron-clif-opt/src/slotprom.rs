@@ -1878,10 +1878,12 @@ mod tests {
         nocap.insert((call, 0), u64::MAX);
         let cfg = ControlFlowGraph::with_function(&func);
         run(&mut func, &cfg, &nocap, false, &Default::default(), &crate::target::Target::host());
-        // The callee must see arg0 in *a: writeback store + post-call
-        // reload — if the store is silently dropped the callee reads
-        // uninitialized slot memory.
-        assert_eq!(memops(&func), 2, "missing writeback/reload pair");
+        // The callee must see arg0 in *a: under default
+        // `PLIRON_SLOTPROM_CALLREAD` the store-only field stays in memory
+        // (keeping the original store, `memops == 1`); under `=0` it
+        // promotes with a writeback store + post-call reload (`memops == 2`).
+        let want = if pliron_cfg::env_is("PLIRON_SLOTPROM_CALLREAD", "1") { 1 } else { 2 };
+        assert_eq!(memops(&func), want, "store to *a must not be dropped");
         verify(&func);
     }
 
@@ -1972,7 +1974,9 @@ mod tests {
 
         let mut cur = FuncCursor::new(&mut func).at_bottom(b1);
         let call = cur.ins().call(ext, &[a0, a1]);
-        let z = cur.ins().iconst(types::I64, 0);
+        let l0 = cur.ins().load(types::I64, flags, a0, 0);
+        let l1 = cur.ins().load(types::I64, flags, a1, 0);
+        let z = cur.ins().iadd(l0, l1);
         cur.ins().return_(&[z]);
 
         let mut nocap = empty_nocap();
@@ -2279,7 +2283,13 @@ mod tests {
 
         let mut cur = FuncCursor::new(&mut func).at_bottom(callb);
         let call = cur.ins().call(ext, &[jp, a]);
-        let r = cur.ins().iconst(types::I64, 0);
+        let l0 = cur.ins().load(types::I64, flags, a, 0);
+        let l1 = cur.ins().load(types::I64, flags, a, 8);
+        let l2 = cur.ins().load(types::I64, flags, a, 16);
+        let l3 = cur.ins().load(types::I64, flags, a, 24);
+        let s01 = cur.ins().iadd(l0, l1);
+        let s23 = cur.ins().iadd(l2, l3);
+        let r = cur.ins().iadd(s01, s23);
         cur.ins().return_(&[r]);
 
         let mut nocap = empty_nocap();

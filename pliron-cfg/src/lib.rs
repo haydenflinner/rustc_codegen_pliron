@@ -42,6 +42,24 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-26 (`docs/history/2026-12-26-heldout-x64.md`):
+    // `PLIRON_SROA_CALLREAD` (ir-opt `sroa.rs`) and `PLIRON_SLOTPROM_CALLREAD`
+    // (clif-opt `slotprom.rs`) stop promoting store-only slices/fields (zero
+    // direct reads in the function) pinned/reached by nonretaining (`nocap`)
+    // calls — preventing entry init stores from sinking into per-call loop
+    // writebacks + post-call reloads + long-lived loop-carried `stack_addr`s
+    // (Rust `FnMut` closure environments like `FirstPass::parse_line`).
+    // x86-64 exact callgrind: `pulldown-cmark` 54.58M -> 53.55M (-1,035,075,
+    // 1.1087x -> 1.0877x; `FirstPass::parse_line` 7 insns/byte with 2 spills ->
+    // 6 insns/byte with 0 spills, frame -56 B, 0 closure writebacks),
+    // `rust-html-rewriter` -51k, `blind-sig` -18k, heldout-8 geomean
+    // 1.0113x -> 1.0088x (`sum` 1.0097x, -1.09M, 8/8 checksums OK); popular-8
+    // x86-64: `zstd` -2.27M (-0.37%), `blake3` -90k (-0.08%), `ripgrep` -25k,
+    // `csv`/`httparse`/`tokio`/`image`/`sha2` flat (0 regressions, 8/8 OK).
+    // Tests: `sroa_callread_skips_store_only_pin`, `slotprom_callread.rs`.
+    // Off switches: `PLIRON_SROA_CALLREAD=0`, `PLIRON_SLOTPROM_CALLREAD=0`.
+    "PLIRON_SROA_CALLREAD",
+    "PLIRON_SLOTPROM_CALLREAD",
     // 2026-12-26 (`docs/history/2026-12-26-x64-image-wave2.md`):
     // `PLIRON_VEC_ILV_SSE2_GUARD` refuses narrow (`eb < 4`) or `s >= 3`
     // interleave groups on `sse2_only` x86-64 (avoiding the 60-insn software
