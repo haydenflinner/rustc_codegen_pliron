@@ -326,7 +326,7 @@ pub(crate) fn const_cost(func: &Function, inst: Inst) -> usize {
     }
 }
 
-/// PLIRON (`PLIRON_ELABKEEP_EXACT`, opt-in): `ELABKEEP`'s operand rule
+/// PLIRON (`PLIRON_ELABKEEP_EXACT`): `ELABKEEP`'s operand rule
 /// ("the operand is used in the loop anyway, so the hoist saves no
 /// register") asks about the loops of a value's uses, not its blocks.
 /// `UseBlocks` keeps three blocks and then counts as used everywhere, so
@@ -338,9 +338,11 @@ pub(crate) fn const_cost(func: &Function, inst: Inst) -> usize {
 /// sit in (blocks outside any loop record nothing), up to `LOOPS_CAP`,
 /// and `none_in` answers from those for an outermost loop (an inner loop
 /// keeps the old answer).
+/// Default on for an AArch64 build since 2026-12-25 (`=0` off, `=1` on any
+/// target; x86-64 not measured).
 pub(crate) fn elab_keep_exact_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_EXACT").as_deref() == Ok("1"))
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    crate::pliron_aarch64_knob(&ON, "PLIRON_ELABKEEP_EXACT")
 }
 
 const LOOPS_CAP: usize = 4;

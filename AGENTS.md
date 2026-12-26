@@ -1159,7 +1159,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   rematerialized base folds there: `[rsp + i*8 + off]`). Test
   `aarch64_remat_saddr_idx.rs`; `docs/history/2026-12-25-tokio-undefmemset.md`
   §16.
-- `PLIRON_ELABKEEP_EXACT` (vendored elaborator, opt-in, 2026-12-25) —
+- `PLIRON_ELABKEEP_EXACT` (vendored elaborator, default on for an aarch64
+  build since 2026-12-25, `=0` off, `=1` any target; x86-64 not measured) —
   `ELABKEEP`'s operand rule (keep a pipeline hoist unless every operand is
   used in the loop anyway) reads the loops of an operand's uses instead of
   its first three use blocks: past three blocks a value counted as used in

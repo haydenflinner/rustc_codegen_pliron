@@ -811,8 +811,8 @@ column; instructions take the minimum over rounds.
 | rayon (1 worker) | 1.102x | 1.043x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
 | ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x (1.130x at `e3c71e43`, 1.125x♭, 1.121x♭, **1.123x**♭) |
-| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶) |
-| arrow (polars slot) | 1.355x | 1.010x | 1.311x (1.308x at `6e3202ec`, 1.300x♯, **1.298x**♭) |
+| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶, 0.963x‖) |
+| arrow (polars slot) | 1.355x | 1.010x | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, **1.267x**‖) |
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
 | httparse | 1.173x | 0.943x | 1.187x |
@@ -979,6 +979,51 @@ pair, about 0.3M). Also: `ResetGuard`'s glue (`PLIRON_INLINE_CAPSAVE=1`
 -3.84M for csv +0.40%), and the LL/SC atomics against LLVM's outline LSE
 helpers (about even per operation). History
 2026-12-25-tokio-undefmemset §18-19.
+
+‖ 2026-12-25 (`docs/history/2026-12-25-arrow-attrib.md`): arrow
+re-attributed at 1.2984x (+41.57M an iteration). Three genera are 78% of
+it: (A) `collect_bool`'s 64-lane bit-pack, `packed |= (a[i] < k) as u64 <<
+bit`, which LLVM loop-vectorizes as an OR reduction (`cmgt`, widen, `and`
+with per-lane bit masks, `orr` tree: about 2.3 instructions an element
+against our `punroll` x8 scalar 7.5), +12.0M (`is_lt` on `i64` +6.1M, on
+`i32` +5.9M); (B) `aggregate_nullable_lanes<f64, Sum/Min/Max, 2>`, whose
+two accumulators LLVM SLP-packs into one `v2f64` (`total_cmp` as vector
+compares, the null mask from the bitmap, `bit`; `Min` 21 instructions a
+step against our scalar 28, `Sum` scalar 15), +12.6M; (C) memchr's
+Rabin-Karp loop, +7.5M. The rest is rows under 1.8M each (sort +1.8M,
+`count_ones` +1.7M, filter +1.7M, `from_iter(Range)` +1.3M, the
+`Int64 -> Float64` cast +1.05M). (C) is fixed:
+`PLIRON_ELABKEEP_EXACT` (vendored elaborator, default on for an aarch64
+build): `ELABKEEP`'s operand rule counted a value with more than three use
+blocks as used in every loop, so the late egraph sank licm's hoisted
+`self.hash_2pow` load and `end` pointer back into the loop; it now reads
+the loops of the uses (outermost loops only: regex's one-trip varint loop
+lost 6% with every loop). arrow exact 1.2984x -> **1.2667x**, the other
+popular crates equal, held-out within 6k.
+
+**Open, for a future lane** (each lands opt-in with a test and a stanza,
+measured on popular + held-out, flipped separately):
+- (A) loopvec: a reduction `acc |= zext(cmp) << iv` over a constant 64-trip
+  loop as `zext(cmp) & splat(1 << lane)` per vector, the bit-mask vector
+  stepped by `<< vf` per vector trip, one `orr` fold at the end. Check the
+  generalization boundary first (bitmap and compression code pack bits the
+  same way); if it fires on arrow's kernel shape only, it stays opt-in.
+  Rows: `collect_bool<apply_op<&[i64], is_lt>>` 8.27M vs LLVM's
+  `apply_op<&[i64]>` 2.13M; `apply_op<&[i32], is_lt>` 8.24M vs 2.36M.
+- (B) `PLIRON_SLP_ACC` (`slp.rs`, `run_acc`) takes one-op-per-lane
+  accumulators only; extend it to a lane accumulator that is a
+  `select`/`fcsel` of the op and the old value on a per-lane mask (a
+  lane-wise tree over the validity word), plus `total_cmp`'s
+  `asr`/`eor` key as lane ops. Rows: `aggregate_nullable_lanes<f64, Sum,
+  2>` +5.24M, `Min` +3.70M, `Max` +3.70M.
+
+image at the same close: exact **0.9626x** (232.97M against 242.02M, the
+same with `PLIRON_ELABKEEP_EXACT=0`). It was 0.942x at ¶ and 0.9511x after
+`PLIRON_INLINE_SLOTFLOW`. Against the ¶ profile, `horizontal_sample` is
++3.9M an iteration and `vec![0; n]`'s zeroing moved out of `calloc` into
+`picture` and `ImageBuffer::new` (net +0.8M). Not bisected to a commit.
+Its cycles gap (the tap loop, see the paragraph under the table) is still
+open.
 
 The table at `81ff714a` (2026-12-23, the interleave flip):
 

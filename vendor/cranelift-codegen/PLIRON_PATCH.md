@@ -5938,3 +5938,5 @@ one-trip varint loop, `exec_byte` +6% with every loop). memchr's Rabin-Karp
 search loop (`searcher_kind_neon`): 13 -> 10 instructions a byte, arrow exact
 1.2984x -> 1.2667x; the other seven popular crates equal to the instruction,
 held-out within 6k. Test `pliron-clif-opt/tests/aarch64_elabkeep_exact.rs`.
+Default on for an AArch64 build since 2026-12-25 (`=0` off, `=1` any
+target; x86-64 not measured).
