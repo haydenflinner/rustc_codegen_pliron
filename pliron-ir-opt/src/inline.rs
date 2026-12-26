@@ -1389,6 +1389,8 @@ pub fn with_lean_for_test<T>(k: usize, f: impl FnOnce() -> T) -> T {
 
 thread_local! {
     static TEST_TWOPASS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TEST_ALWAYS_TF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_CALLER_MAX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Override `PLIRON_INLINE_TWOPASS` on the current thread for `f` (tests).
@@ -2590,9 +2592,20 @@ pub fn run(
             st.target.is_aarch64() && crate::env_is("PLIRON_INLINE_EHCATCH_A64", "1"),
             |v| v == "1",
         );
-    let cap: usize = crate::env_get("PLIRON_INLINE_CALLER_MAX")
-        .and_then(|s| s.parse().ok())
+    let cap: usize = TEST_CALLER_MAX
+        .with(|c| c.get())
+        .or_else(|| crate::env_get("PLIRON_INLINE_CALLER_MAX").and_then(|s| s.parse().ok()))
         .unwrap_or(20_000);
+    // `PLIRON_INLINE_ALWAYS_TF=1` (opt-in): exempt `#[inline(always)]`
+    // `#[target_feature]` leaf wrappers (e.g. `core_arch` `_mm256_*`) and
+    // `#[inline(always)]` non-feature wrappers that were blocked from
+    // inlining them earlier in bottom-up `ALWAYS_ONLY` (`blake3::avx2::round`)
+    // from the raw-op `PLIRON_INLINE_CALLER_MAX` cap up to 16x, and charge
+    // each accepted leaf wrapper as 1 op instead of its pre-SROA scaffolding.
+    // Never weakens `tf::inline_ok`.
+    let always_tf = TEST_ALWAYS_TF
+        .with(|c| c.get())
+        .unwrap_or_else(|| crate::env_is("PLIRON_INLINE_ALWAYS_TF", "1"));
     // Callees up to `bonus`x the limit whose indirect call target comes from a
     // parameter are inlined where that argument is a constant address
     // (`PLIRON_INLINE_DEVIRT=<x>`; e.g. hashbrown's `find_or_find_insert_index_inner`
@@ -3280,6 +3293,7 @@ pub fn run(
             .map(|(s, _)| s.clone())
             .collect()
     };
+    let mut tf_blocked: FxHashSet<String> = FxHashSet::default();
     let mut delta = Delta::default();
     let mut rw = IRRewriter::<DummyListener>::default();
     let _setup_end = tracing::info_span!(target: "pliron::iropt", "inline-prep").entered();
@@ -3477,9 +3491,19 @@ pub fn run(
                         }
                     }
                     let f = &st.funcs[cs];
+                    let is_tf_intr = f.target_features != 0
+                        && (f.target_features & crate::state::tf::OTHER) == 0;
+                    let tf_intr_hint = always_tf
+                        && is_tf_intr
+                        && (f.always_inline || f.inline_hint);
                     // `always_only` profiles `#[inline(always)]` callees
                     // only — the old upfront profiling skipped the rest.
-                    if always_only && !f.always_inline {
+                    // Under `PLIRON_INLINE_ALWAYS_TF`, `#[inline]`
+                    // `#[target_feature]` wrappers (the real `core_arch`
+                    // shape) also enter: blocked in baseline helpers so the
+                    // wrapper is flagged `tf_blocked`, and inlined into
+                    // compatible `#[target_feature]` callers.
+                    if always_only && !f.always_inline && !tf_intr_hint {
                         continue;
                     }
                     if noprobe.iter().any(|p| cs.contains(p)) {
@@ -3489,6 +3513,9 @@ pub fn run(
                     // caller lacks (matches LLVM's `areInlineCompatible`, prevents
                     // leaking AVX2/SSSE3/etc. ops into baseline functions).
                     if !crate::state::tf::inline_ok(caller_tf, f.target_features) {
+                        if tf_intr_hint && caller_tf == 0 {
+                            tf_blocked.insert(sym.clone());
+                        }
                         pliron_cfg::remark!("inline", sym, cs; "reject (target_feature)");
                         if verbose && pliron_cfg::tracing_on() {
                             tracing::debug!(
@@ -3500,6 +3527,18 @@ pub fn run(
                             );
                         }
                         continue;
+                    }
+                    if always_only && !f.always_inline && caller_tf == 0 {
+                        continue;
+                    }
+                    if always_tf
+                        && always_only
+                        && caller_tf == 0
+                        && f.always_inline
+                        && f.target_features == 0
+                        && tf_blocked.contains(cs.as_str())
+                    {
+                        tf_blocked.insert(sym.clone());
                     }
                     if !carried_info.is_empty() {
                         // Without the carry this query would have computed it.
@@ -4637,6 +4676,25 @@ pub fn run(
                                     && !Operation::is_op::<SwitchOp>(t, ctx)
                             })
                         });
+                    let tf_leaf = tf_intr_hint
+                        && caller_tf != 0
+                        && ci.ncalls == 0
+                        && !ci.eh
+                        && ci.n <= 80;
+                    if always_only && !f.always_inline && !tf_leaf {
+                        continue;
+                    }
+                    let tf_wrap = always_tf
+                        && always_only
+                        && f.always_inline
+                        && f.target_features == 0
+                        && caller_tf != 0
+                        && tf_blocked.contains(cs.as_str());
+                    let eff_cap = if tf_leaf || tf_wrap {
+                        cap.saturating_mul(16)
+                    } else {
+                        cap
+                    };
                     // `probed` again here: the two-pass and lean rules above
                     // re-derive `cost`, which undid the probe's zero.
                     let why = if cost > t && !probed && !(always_all && f.always_inline) {
@@ -4662,7 +4720,7 @@ pub fn run(
                             || self_rec.contains(cs))
                     {
                         "reject (small-scc)"
-                    } else if size + ci.n > cap {
+                    } else if size + ci.n > eff_cap {
                         "reject (cap)"
                     } else if v8cap > 0
                         && !f.always_inline
@@ -4802,7 +4860,7 @@ pub fn run(
                                 hot_add.insert(cs.clone(), 1);
                             }
                         }
-                        size += ci.n;
+                        size += if tf_leaf { 1 } else { ci.n };
                         // The callee's own discount moves into the caller
                         // with its body; a wrapper adds what it has beyond
                         // the call it replaces.
@@ -7866,5 +7924,154 @@ builtin.module @m {
         // Dropping compensating `save` removes FOLD_USE/MEM_USE before scaling.
         assert_eq!(super::twopass_threshold(520, 200, 320, 160, true), 160);
         assert_eq!(super::twopass_threshold(520, 200, 320, 160, false), 260);
+    }
+
+    #[test]
+    fn always_tf_inlines_wrapped_simd_leaves_past_cap() {
+        use crate::state::{FuncInfo, State, tf};
+        use pliron::builtin::op_interfaces::SymbolOpInterface;
+        use pliron::context::Context;
+        use pliron::irfmt::parsers::spaced;
+        use pliron::linked_list::ContainsLinkedList;
+        use pliron::operation::Operation;
+        use pliron::parsable::parse_from_str;
+        use pliron_llvm::ops::{CallOp, FuncOp};
+
+        let make = || {
+            let src = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @leaf: llvm.func <builtin.integer i32(builtin.integer i32) variadic = false> [] {
+  ^entry(x: builtin.integer i32):
+    k1 = llvm.constant <builtin.integer <1: i32>> : builtin.integer i32;
+    y = llvm.add x, k1 <{nsw=false,nuw=false}> : builtin.integer i32;
+    llvm.return y
+  };
+  llvm.func @wrap: llvm.func <builtin.integer i32(builtin.integer i32) variadic = false> [] {
+  ^entry(x: builtin.integer i32):
+    a = llvm.call @leaf (x) : llvm.func <builtin.integer i32(builtin.integer i32) variadic = false>;
+    b = llvm.call @leaf (a) : llvm.func <builtin.integer i32(builtin.integer i32) variadic = false>;
+    c = llvm.call @leaf (b) : llvm.func <builtin.integer i32(builtin.integer i32) variadic = false>;
+    llvm.return c
+  };
+  llvm.func @caller: llvm.func <builtin.integer i32(builtin.integer i32) variadic = false> [] {
+  ^entry(x: builtin.integer i32):
+    a = llvm.call @wrap (x) : llvm.func <builtin.integer i32(builtin.integer i32) variadic = false>;
+    b = llvm.call @wrap (a) : llvm.func <builtin.integer i32(builtin.integer i32) variadic = false>;
+    c = llvm.call @wrap (b) : llvm.func <builtin.integer i32(builtin.integer i32) variadic = false>;
+    llvm.return c
+  };
+  llvm.func @baseline: llvm.func <builtin.integer i32(builtin.integer i32) variadic = false> [] {
+  ^entry(x: builtin.integer i32):
+    a = llvm.call @leaf (x) : llvm.func <builtin.integer i32(builtin.integer i32) variadic = false>;
+    llvm.return a
+  }
+}
+"#;
+            let mut ctx = Context::default();
+            let m = parse_from_str(spaced(Operation::top_level_parser()), &mut ctx, src).unwrap();
+            let mut st = State::default();
+            let mut fops = std::collections::HashMap::new();
+            for b in super::blocks(&ctx, m) {
+                for o in b.deref(&ctx).iter(&ctx) {
+                    if let Some(f) = Operation::get_op::<FuncOp>(o, &ctx) {
+                        let name = f.get_symbol_name(&ctx).as_ref().to_string();
+                        let ty = f.get_type(&ctx);
+                        let (always, hint, ftf) = match name.as_str() {
+                            // Real `core::core_arch` shape: `#[inline]` + `#[target_feature]`,
+                            // NOT `#[inline(always)]`.
+                            "leaf" => (false, true, tf::AVX2),
+                            "wrap" => (true, false, 0),
+                            "caller" => (false, false, tf::AVX2),
+                            "baseline" => (false, false, 0),
+                            _ => unreachable!(),
+                        };
+                        fops.insert(name.clone(), o);
+                        st.funcs.insert(
+                            name,
+                            FuncInfo {
+                                op: o,
+                                ty: ty.into(),
+                                linkage: cranelift_module::Linkage::Local,
+                                exts: Default::default(),
+                                no_inline: false,
+                                always_inline: always,
+                                inline_hint: hint,
+                                cold: false,
+                                nounwind: false,
+                                odr: false,
+                                sret_ty: None,
+                                frozen: Vec::new(),
+                                noalias: Vec::new(),
+                                nonnull: Vec::new(),
+                                ret_nonnull: 0,
+                                nparams: 1,
+                                tail_cc: false,
+                                target_features: ftf,
+                            },
+                        );
+                    }
+                }
+            }
+            for k in st.funcs.keys() {
+                st.ident_to_sym.insert(k.clone(), k.clone());
+            }
+            for &fop in fops.values() {
+                for b in super::blocks(&ctx, fop) {
+                    for o in b.deref(&ctx).iter(&ctx) {
+                        if let Some(c) = Operation::get_op::<CallOp>(o, &ctx) {
+                            let cname = c
+                                .get_attr_llvm_call_callee(&ctx)
+                                .unwrap()
+                                .as_ref()
+                                .to_string();
+                            let fty = st.funcs[&cname].ty.clone();
+                            st.calls.insert(
+                                o,
+                                crate::state::CallInfo {
+                                    fn_ty: fty,
+                                    exts: Default::default(),
+                                    foreign: false,
+                                    cc: None,
+                                    tail: false,
+                                    nocap: None,
+                                    sret_nocap: false,
+                                    arg_extent: None,
+                                    arg_noalias: None,
+                                    arg_byval_ro: None,
+                                    arg_ro: None,
+                                    bb: false,
+                                    callee: Some(cname),
+                                    noret: false,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            (ctx, st, fops)
+        };
+        let count_calls = |ctx: &Context, fop| {
+            super::blocks(ctx, fop)
+                .into_iter()
+                .flat_map(|b| b.deref(ctx).iter(ctx))
+                .filter(|&o| Operation::is_op::<CallOp>(o, ctx))
+                .count()
+        };
+        let run_case = |enabled: bool| {
+            let (mut ctx, mut st, fops) = make();
+            let mut adj = None;
+            super::TEST_ALWAYS_TF.with(|c| c.set(Some(enabled)));
+            super::TEST_CALLER_MAX.with(|c| c.set(Some(10)));
+            super::run(&mut ctx, &mut st, super::Mode::ALWAYS_ONLY, None, true, None, &mut adj);
+            super::TEST_ALWAYS_TF.with(|c| c.set(None));
+            super::TEST_CALLER_MAX.with(|c| c.set(None));
+            (count_calls(&ctx, fops["caller"]), count_calls(&ctx, fops["baseline"]))
+        };
+        // With PLIRON_INLINE_ALWAYS_TF=0, caller hits cap=10 and leaves calls behind.
+        assert!(run_case(false).0 > 0);
+        // With PLIRON_INLINE_ALWAYS_TF=1, all wraps and AVX2 leaves inline into caller,
+        // while baseline still refuses to inline the AVX2 leaf (soundness preserved).
+        assert_eq!(run_case(true), (0, 1));
     }
 }
