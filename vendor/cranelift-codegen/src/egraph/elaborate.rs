@@ -410,11 +410,12 @@ pub(crate) fn const_cost(func: &Function, inst: Inst) -> usize {
 /// sit in (blocks outside any loop record nothing), up to `LOOPS_CAP`,
 /// and `none_in` answers from those for an outermost loop (an inner loop
 /// keeps the old answer).
-/// Default on for an AArch64 build since 2026-12-25 (`=0` off, `=1` on any
-/// target; x86-64 not measured).
+/// Default on for AArch64 since 2026-12-25 and for all targets (incl. x86-64)
+/// since 2026-12-26 (`=0` off; `arrow` x86-64 `-2.76M` in `searcher_kind_avx2`,
+/// plus `ripgrep`/`image`/`rust-json` wins across 18/18 x86-64 programs).
 pub(crate) fn elab_keep_exact_on() -> bool {
-    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    crate::pliron_aarch64_knob(&ON, "PLIRON_ELABKEEP_EXACT")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_EXACT").as_deref() != Ok("0"))
 }
 
 const LOOPS_CAP: usize = 4;

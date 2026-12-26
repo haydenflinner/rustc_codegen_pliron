@@ -8073,12 +8073,12 @@ impl Context {
         }
     }
 
-    /// PLIRON (`PLIRON_EXIT_OFFPARAM=1`, opt-in): at a loop-exit merge block
-    /// `b`, if block parameter `j` equals parameter `i` plus the same constant
-    /// `k` (mod 2^w) on every incoming edge, and on at least one deeper-loop
-    /// predecessor `arg_j` is an in-loop `iadd`/`isub` whose only uses are on
-    /// these dropped exit edges, drop parameter `j` and materialize
-    /// `p_j = p_i + k` once at entry to `b`.
+    /// PLIRON (`PLIRON_EXIT_OFFPARAM`, default on since 2026-12-26, `=0` off):
+    /// at a loop-exit merge block `b`, if block parameter `j` equals parameter
+    /// `i` plus the same constant `k` (mod 2^w) on every incoming edge, and on
+    /// at least one deeper-loop predecessor `arg_j` is an in-loop `iadd`/`isub`
+    /// whose only uses are on these dropped exit edges, drop parameter `j` and
+    /// materialize `p_j = p_i + k` once at entry to `b`.
     /// Eliminates dead-in-loop midpoint address calculations left behind by
     /// 2x-unrolled loops (e.g. `quicksort`'s `v_mid = cur + 16` alongside
     /// `v_next = cur + 32`, where the pre-loop edge passes `base + 16` and
@@ -8089,7 +8089,7 @@ impl Context {
         use crate::FxHashMap;
 
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("PLIRON_EXIT_OFFPARAM").is_some_and(|v| v == "1")) {
+        if !*ON.get_or_init(|| std::env::var("PLIRON_EXIT_OFFPARAM").as_deref() != Ok("0")) {
             return;
         }
         if self.func.layout.num_blocks() == 0 {

@@ -1016,10 +1016,11 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON && self.pliron_not_iconst(val) && self.sinkable_load(val).is_none()
     }
 
-    /// pliron (`PLIRON_X64_TWOADDR` + opt-in `PLIRON_X64_TWOADDR_DEFBLK`):
+    /// pliron (`PLIRON_X64_TWOADDR` + `PLIRON_X64_TWOADDR_DEFBLK`, default on
+    /// since 2026-12-26, `=0` off):
     /// tie a commutative integer two-address op (`imul`, `band`, `bor`, `bxor`)
     /// to `y` instead of `x` when `y` is a single-use register operand and
-    /// either `x` has multiple uses, or (under `PLIRON_X64_TWOADDR_DEFBLK=1`,
+    /// either `x` has multiple uses, or (under `PLIRON_X64_TWOADDR_DEFBLK`,
     /// using direct use counts so a multi-use consumer doesn't transitively
     /// mask a single-use operand) `y` has one direct use defined in the
     /// current block while `x` is loop-invariant in that block (`loop_depth(x)
@@ -1035,7 +1036,7 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             return true;
         }
         static DEFBLK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("PLIRON_X64_TWOADDR_DEFBLK").as_deref() == Ok("1")
+            std::env::var("PLIRON_X64_TWOADDR_DEFBLK").map_or(true, |v| v != "0")
         });
         if !*DEFBLK || !self.lower_ctx.value_single_direct_use(y) {
             return false;

@@ -50,9 +50,6 @@ block2(v12: i32):
 
 #[test]
 fn imul_ties_in_block_dead_rhs_over_loop_invariant_lhs() {
-    if std::env::var_os("PLIRON_X64_TWOADDR_DEFBLK").is_none() {
-        unsafe { std::env::set_var("PLIRON_X64_TWOADDR_DEFBLK", "1") };
-    }
     let vcode = compile_x64(RK_IMUL);
     // Find block1's body in vcode: there must be no `movq`/`movl` copy
     // preceding `imull` inside the loop body.
@@ -95,9 +92,6 @@ block4(v15: i32):
 
 #[test]
 fn preserves_same_loop_accumulator_coalescing() {
-    if std::env::var_os("PLIRON_X64_TWOADDR_DEFBLK").is_none() {
-        unsafe { std::env::set_var("PLIRON_X64_TWOADDR_DEFBLK", "1") };
-    }
     let vcode = compile_x64(SAME_LOOP_ACC);
     // `block2` is at the same loop depth as `block1` (where `v5` is defined),
     // so `orl` must stay tied to `v5` without a `mov` copy back into `v5`.
