@@ -50,7 +50,7 @@ use crate::context::{Exts, FuncInfo, State};
 use crate::pt;
 use crate::{abi, callgvn, constload, domcheck, guardelim, h2s, inline, instcombine, lutcorr, RustcProf};
 use crate::{env_get, env_is, env_set, wasm};
-use crate::{lower, memcpyopt, nnret, nocapture, nounwind, nowrite, pass_enabled, pgo, phisimp, ptrfwd};
+use crate::{lower, memcpyopt, nnret, nocapture, nounwind, nowrite, pass_enabled, pgo, phisimp, ptrfwd, sccp};
 use crate::{retarg, spec, sroa, willreturn, xoridem};
 
 /// The pliron half of a `CodegenCx`: everything `finish_module` needs
@@ -2539,8 +2539,9 @@ pub(crate) fn iropt_head(
         dumpfn(ctx, st, "sroa-fwd");
     }
     // `PLIRON_PTRFWD=1` (opt-in): scalar pointer-slot forwarding (mem2reg).
+    // `PLIRON_SCALAR_M2R=1` (opt-in): also promotes scalar integer slots.
     // `PLIRON_PTRFWD_POS=pre|post|both` selects placement (default `post`).
-    if env_is("PLIRON_PTRFWD", "1")
+    if (env_is("PLIRON_PTRFWD", "1") || env_is("PLIRON_SCALAR_M2R", "1"))
         && matches!(env_get("PLIRON_PTRFWD_POS"), Some("pre" | "both"))
     {
         let n = pt!(prof, cgu, "ptrfwd-pre", ptrfwd::run(ctx, st));
@@ -2896,13 +2897,42 @@ pub(crate) fn iropt_tail(
     // `PLIRON_PTRFWD=1` (opt-in): scalar pointer-slot forwarding (mem2reg)
     // ahead of `h2s` so pointers flowing through `Option`/`NonNull` carrier
     // allocas become SSA values (`PLIRON_PTRFWD_POS=pre|post|both`, default `post`).
-    if env_is("PLIRON_PTRFWD", "1")
+    // `PLIRON_SCALAR_M2R=1` (opt-in): also promotes scalar integer slots.
+    if (env_is("PLIRON_PTRFWD", "1") || env_is("PLIRON_SCALAR_M2R", "1"))
         && matches!(env_get("PLIRON_PTRFWD_POS"), None | Some("post" | "both"))
     {
         let n = pt!(prof, cgu, "ptrfwd", ptrfwd::run(ctx, st));
         if n > 0 {
             pt!(prof, cgu, "domcheck:pf", domcheck::run(ctx, st, "ptrfwd"));
         }
+    }
+    // `PLIRON_IR_SCCP=1` (opt-in): sparse conditional constant propagation +
+    // correlated pure-phi-cond edge threading ahead of `h2s`.
+    if env_is("PLIRON_IR_SCCP", "1") {
+        let n = pt!(prof, cgu, "sccp", sccp::run(ctx, st));
+        if n > 0 {
+            pt!(prof, cgu, "domcheck:sccp", domcheck::run(ctx, st, "sccp"));
+            // Dead calls eliminated by SCCP (e.g. `grow_one(&mut vec)`) may
+            // un-escape struct/scalar slots; re-forward them so `h2s` can see
+            // the direct `__rust_alloc` -> `__rust_dealloc` pairing.
+            if env_is("PLIRON_H2S", "1") {
+                if pass_enabled("PLIRON_SROA") && pass_enabled("PLIRON_SROA_FWD") {
+                    pt!(prof, cgu, "sroa-fwd:sccp", sroa::forward(ctx, st));
+                }
+                if env_is("PLIRON_PTRFWD", "1") || env_is("PLIRON_SCALAR_M2R", "1") {
+                    pt!(prof, cgu, "ptrfwd:sccp", ptrfwd::run(ctx, st));
+                }
+                pt!(prof, cgu, "phisimp:sccp", phisimp::run(ctx, st));
+                pt!(prof, cgu, "sccp2", sccp::run(ctx, st));
+                pt!(
+                    prof,
+                    cgu,
+                    "clean:sccp",
+                    pliron_ir_opt::cleanup::clean_all(ctx, st)
+                );
+            }
+        }
+        dumpfn(ctx, st, "sccp");
     }
     // `PLIRON_H2S=1` (opt-in): promote constant-size, non-escaping
     // `__rust_alloc` / `__rust_alloc_zeroed` paired with matching

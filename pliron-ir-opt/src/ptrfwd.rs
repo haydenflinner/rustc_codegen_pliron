@@ -43,6 +43,7 @@ use pliron::op::{Op, op_cast};
 use pliron::operation::Operation;
 use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
+use pliron::builtin::types::IntegerType;
 use pliron_llvm::ops::{
     BrOp, CondBrOp, GetElementPtrOp, LoadOp, StoreOp, UndefOp,
 };
@@ -191,15 +192,33 @@ struct Candidate {
     markers: Vec<Ptr<Operation>>,
 }
 
+fn scalar_bytes(ctx: &Context, ty: TypeHandle, ptr_bytes: u64, allow_int: bool) -> Option<u64> {
+    let t = ty.deref(ctx);
+    if t.is::<PointerType>() {
+        Some(ptr_bytes)
+    } else if allow_int
+        && let Some(it) = t.downcast_ref::<IntegerType>()
+    {
+        let w = it.width();
+        matches!(w, 1 | 8 | 16 | 32 | 64 | 128).then_some(((w + 7) / 8) as u64)
+    } else {
+        None
+    }
+}
+
 fn collect_candidate(
     ctx: &Context,
     st: &State,
     alloca_op: Ptr<Operation>,
     ptr_bytes: u64,
+    allow_int: bool,
 ) -> Option<Candidate> {
     let slot = alloca_op.deref(ctx).get_result(ctx, 0);
     let &(sz, _) = st.allocas.get(slot)?;
-    if sz != ptr_bytes {
+    if !allow_int && sz != ptr_bytes {
+        return None;
+    }
+    if allow_int && !matches!(sz, 1 | 2 | 4 | 8 | 16) {
         return None;
     }
     let mut stores = Vec::new();
@@ -225,7 +244,10 @@ fn collect_candidate(
                     return None;
                 }
                 let vty = o.deref(ctx).get_operand(ctx, 0).get_type(ctx);
-                if !vty.deref(ctx).is::<PointerType>() {
+                let Some(vb) = scalar_bytes(ctx, vty, ptr_bytes, allow_int) else {
+                    return None;
+                };
+                if vb != sz {
                     return None;
                 }
                 match ptr_ty {
@@ -239,7 +261,10 @@ fn collect_candidate(
                     return None;
                 }
                 let rty = o.deref(ctx).get_result(ctx, 0).get_type(ctx);
-                if !rty.deref(ctx).is::<PointerType>() {
+                let Some(rb) = scalar_bytes(ctx, rty, ptr_bytes, allow_int) else {
+                    return None;
+                };
+                if rb != sz {
                     return None;
                 }
                 match ptr_ty {
@@ -477,16 +502,21 @@ fn try_promote(ctx: &mut Context, st: &mut State, ssa: &FnSsa, cand: Candidate) 
 }
 
 /// Run scalar pointer-slot forwarding on all optimizable functions.
-/// Gated by `PLIRON_PTRFWD=1` (default-off). Returns the number of promoted
-/// pointer-carrier allocas.
+/// Gated by `PLIRON_PTRFWD=1` (default-off); `PLIRON_SCALAR_M2R=1` also
+/// promotes single-object integer scalar slots (`i1`/`i8`/`i16`/`i32`/`i64`/`i128`).
 pub fn run(ctx: &mut Context, st: &mut State) -> usize {
-    if !pliron_cfg::env_is("PLIRON_PTRFWD", "1") {
+    let allow_int = pliron_cfg::env_is("PLIRON_SCALAR_M2R", "1");
+    if !allow_int && !pliron_cfg::env_is("PLIRON_PTRFWD", "1") {
         return 0;
     }
-    run_always(ctx, st)
+    run_with_mode(ctx, st, allow_int)
 }
 
 pub fn run_always(ctx: &mut Context, st: &mut State) -> usize {
+    run_with_mode(ctx, st, false)
+}
+
+pub fn run_with_mode(ctx: &mut Context, st: &mut State, allow_int: bool) -> usize {
     let ptr_bytes = st.target.ptr_bytes();
     let funcs: Vec<Ptr<Operation>> = st
         .funcs
@@ -501,7 +531,13 @@ pub fn run_always(ctx: &mut Context, st: &mut State) -> usize {
             .into_iter()
             .filter(|&op| {
                 let slot = op.deref(ctx).get_result(ctx, 0);
-                st.allocas.get(slot).is_some_and(|&(sz, _)| sz == ptr_bytes)
+                st.allocas.get(slot).is_some_and(|&(sz, _)| {
+                    if allow_int {
+                        matches!(sz, 1 | 2 | 4 | 8 | 16)
+                    } else {
+                        sz == ptr_bytes
+                    }
+                })
             })
             .collect();
         if cands.is_empty() {
@@ -513,7 +549,7 @@ pub fn run_always(ctx: &mut Context, st: &mut State) -> usize {
             if aop.deref(ctx).get_parent_block().is_none() {
                 continue;
             }
-            let Some(cand) = collect_candidate(ctx, st, aop, ptr_bytes) else {
+            let Some(cand) = collect_candidate(ctx, st, aop, ptr_bytes, allow_int) else {
                 continue;
             };
             if ssa.is_none() {
@@ -533,7 +569,8 @@ pub fn run_always(ctx: &mut Context, st: &mut State) -> usize {
         }
     }
     if promoted > 0 && pliron_cfg::tracing_on() {
-        tracing::info!(target: "pliron::stats", "ptrfwd: promoted {promoted}");
+        let label = if allow_int { "scalar-m2r" } else { "ptrfwd" };
+        tracing::info!(target: "pliron::stats", "{label}: promoted {promoted}");
     }
     promoted
 }
@@ -917,6 +954,73 @@ mod tests {
         let aop = sroa::allocas(&ctx, f)[0];
         st.allocas.insert(aop.deref(&ctx).get_result(&ctx, 0), (16, 8));
         assert_eq!(run_always(&mut ctx, &mut st), 0);
+        assert_eq!(count_allocas(&ctx, f), 1);
+    }
+
+    #[test]
+    fn scalar_m2r_promotes_int_diamond_and_preserves_ptrfwd_default() {
+        let src = r#"builtin.module @m {
+^block_0_0():
+  llvm.func @t: llvm.func <builtin.integer i64 (builtin.integer i1, builtin.integer i64, builtin.integer i64) variadic = false> [] {
+  ^entry(cond: builtin.integer i1, a: builtin.integer i64, b: builtin.integer i64):
+    one = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    slot = llvm.alloca [llvm.array [8 x builtin.integer i8] x one] : llvm.ptr (0);
+    llvm.cond_br if cond ^l() else ^r()
+  ^l():
+    llvm.store *slot <- a;
+    llvm.br ^m()
+  ^r():
+    llvm.store *slot <- b;
+    llvm.br ^m()
+  ^m():
+    r = llvm.load slot : builtin.integer i64;
+    llvm.return r
+  }
+}"#;
+        // Pointer-only mode rejects integer slot.
+        let (mut ctx0, mut st0, f0) = load_fn(src);
+        assert_eq!(run_with_mode(&mut ctx0, &mut st0, false), 0);
+        assert_eq!(count_allocas(&ctx0, f0), 1);
+        // Scalar mode promotes it cleanly with a block param.
+        let (mut ctx1, mut st1, f1) = load_fn(src);
+        assert_eq!(run_with_mode(&mut ctx1, &mut st1, true), 1);
+        assert_eq!(count_allocas(&ctx1, f1), 0);
+        assert_eq!(blocks(&ctx1, f1)[3].deref(&ctx1).get_num_arguments(), 1);
+    }
+
+    #[test]
+    fn scalar_m2r_rejects_mixed_int_and_ptr_types() {
+        let src = r#"builtin.module @m {
+^block_0_0():
+  llvm.func @t: llvm.func <llvm.ptr (0) (builtin.integer i64) variadic = false> [] {
+  ^entry(x: builtin.integer i64):
+    one = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    slot = llvm.alloca [llvm.array [8 x builtin.integer i8] x one] : llvm.ptr (0);
+    llvm.store *slot <- x;
+    r = llvm.load slot : llvm.ptr (0);
+    llvm.return r
+  }
+}"#;
+        let (mut ctx, mut st, f) = load_fn(src);
+        assert_eq!(run_with_mode(&mut ctx, &mut st, true), 0);
+        assert_eq!(count_allocas(&ctx, f), 1);
+    }
+
+    #[test]
+    fn scalar_m2r_rejects_width_mismatch_store() {
+        let src = r#"builtin.module @m {
+^block_0_0():
+  llvm.func @t: llvm.func <builtin.integer i32 (builtin.integer i32) variadic = false> [] {
+  ^entry(x: builtin.integer i32):
+    one = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    slot = llvm.alloca [llvm.array [8 x builtin.integer i8] x one] : llvm.ptr (0);
+    llvm.store *slot <- x;
+    r = llvm.load slot : builtin.integer i32;
+    llvm.return r
+  }
+}"#;
+        let (mut ctx, mut st, f) = load_fn(src);
+        assert_eq!(run_with_mode(&mut ctx, &mut st, true), 0);
         assert_eq!(count_allocas(&ctx, f), 1);
     }
 }

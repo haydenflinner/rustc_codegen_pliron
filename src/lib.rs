@@ -55,7 +55,7 @@ pub use pliron_clif_lower::{eh, hot, lower, obj_sym, objmerge};
 pub use pliron_clif_opt::*;
 pub use pliron_ir_opt::{
     address_taken, callgvn, constload, domcheck, guardelim, h2s, has_body, inline, instcombine, lutcorr,
-    memcpyopt, nnret, nocapture, nounwind, nowrite, pgo, phisimp, ptrfwd, retarg, spec, sroa, willreturn,
+    memcpyopt, nnret, nocapture, nounwind, nowrite, pgo, phisimp, ptrfwd, retarg, sccp, spec, sroa, willreturn,
     xoridem,
 };
 

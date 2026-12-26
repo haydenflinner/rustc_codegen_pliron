@@ -55,7 +55,7 @@ use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
 use pliron_llvm::attributes::ICmpPredicateAttr;
 use pliron_llvm::ops::{
-    AllocaOp, BitcastOp, CallIntrinsicOp, CallOp, CondBrOp, ExtractValueOp, FreezeOp,
+    AllocaOp, BitcastOp, BrOp, CallIntrinsicOp, CallOp, CondBrOp, ExtractValueOp, FreezeOp,
     GetElementPtrOp, ICmpOp, InsertValueOp, LoadOp, PtrToIntOp, ReturnOp, StoreOp,
 };
 use pliron_llvm::types::{ArrayType, FuncType, PointerType, VoidType};
@@ -533,6 +533,12 @@ fn analyze_alloc(
                             if agg_seen.insert(ar2) {
                                 agg_work.push(ar2);
                             }
+                        } else if Operation::is_op::<BrOp>(au, ctx)
+                            && let Some(dst) = au.deref(ctx).successors(ctx).next()
+                            && aidx < dst.deref(ctx).get_num_arguments()
+                            && !dst.deref(ctx).get_argument(ctx, aidx).is_used(ctx)
+                        {
+                            // Passed into an unused block parameter: cannot escape.
                         } else {
                             // Aggregate escapes!
                             return None;
@@ -579,6 +585,13 @@ fn analyze_alloc(
                     let args = br.successor_operands(ctx, si);
                     for (k, &a) in args.iter().enumerate() {
                         if a != v {
+                            continue;
+                        }
+                        if k < s.deref(ctx).get_num_arguments()
+                            && !s.deref(ctx).get_argument(ctx, k).is_used(ctx)
+                        {
+                            // Passed into an unused block parameter: cannot escape.
+                            matched_any = true;
                             continue;
                         }
                         if !is_exact {
@@ -1927,6 +1940,56 @@ mod tests {
     p = llvm.call @__rust_alloc (sz, al) : llvm.func <llvm.ptr (0) (builtin.integer i64, builtin.integer i64) variadic = false>;
     r = llvm.load p : builtin.integer i32;
     llvm.return r
+  }}
+}}"#
+        );
+        let (mut ctx, mut st, _) = load_fn(&src, &[(0, 16), (1, 4)]);
+        assert_eq!(run_with_limits(&mut ctx, &mut st, 4096, 64), 0);
+    }
+
+    #[test]
+    fn promotes_gep_passed_to_unused_block_param() {
+        let src = format!(
+            r#"builtin.module @m {{
+^block_0_0():
+{DECLS}
+  llvm.func @t: llvm.func <builtin.integer i32 (builtin.integer i32) variadic = false> [] {{
+  ^entry(x: builtin.integer i32):
+    sz = llvm.constant <builtin.integer <16: i64>> : builtin.integer i64;
+    al = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+    idx = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    p = llvm.call @__rust_alloc (sz, al) : llvm.func <llvm.ptr (0) (builtin.integer i64, builtin.integer i64) variadic = false>;
+    q = llvm.gep <builtin.integer i32> (p, idx)[OperandIdx(1)] : llvm.ptr (0);
+    llvm.store *q <- x;
+    llvm.br ^next(q)
+  ^next(dead_bp: llvm.ptr (0)):
+    r = llvm.load q : builtin.integer i32;
+    _c = llvm.call @__rust_dealloc (p, sz, al) : llvm.func <llvm.void (llvm.ptr (0), builtin.integer i64, builtin.integer i64) variadic = false>;
+    llvm.return r
+  }}
+}}"#
+        );
+        let (mut ctx, mut st, _) = load_fn(&src, &[(0, 16), (1, 4)]);
+        assert_eq!(run_with_limits(&mut ctx, &mut st, 4096, 64), 1);
+    }
+
+    #[test]
+    fn rejects_gep_passed_to_used_block_param() {
+        let src = format!(
+            r#"builtin.module @m {{
+^block_0_0():
+{DECLS}
+  llvm.func @t: llvm.func <llvm.ptr (0) () variadic = false> [] {{
+  ^entry():
+    sz = llvm.constant <builtin.integer <16: i64>> : builtin.integer i64;
+    al = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+    idx = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    p = llvm.call @__rust_alloc (sz, al) : llvm.func <llvm.ptr (0) (builtin.integer i64, builtin.integer i64) variadic = false>;
+    q = llvm.gep <builtin.integer i32> (p, idx)[OperandIdx(1)] : llvm.ptr (0);
+    llvm.br ^next(q)
+  ^next(live_bp: llvm.ptr (0)):
+    _c = llvm.call @__rust_dealloc (p, sz, al) : llvm.func <llvm.void (llvm.ptr (0), builtin.integer i64, builtin.integer i64) variadic = false>;
+    llvm.return live_bp
   }}
 }}"#
         );

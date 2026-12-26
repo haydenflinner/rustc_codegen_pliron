@@ -42,6 +42,7 @@ pub mod pgo;
 pub mod phisimp;
 pub mod ptrfwd;
 pub mod retarg;
+pub mod sccp;
 pub mod spec;
 pub mod sroa;
 pub mod state;
