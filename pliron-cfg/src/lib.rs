@@ -64,6 +64,18 @@ pub const DEFAULT_ON: &[&str] = &[
     // `=0`. (`PLIRON_X64_TLS_FS` flips default-on in `context.rs`.)
     "PLIRON_STOREMERGE",
     "PLIRON_TLS_IE_BIN",
+    // 2026-12-26 (`docs/history/2026-12-26-rayon.md`): fold AArch64 `is_nonzero`
+    // on `band(ushr(x, s), k)` and `band(ireduce(ushr(x, s)), k)` directly into
+    // `tst x, #(k << s)` when the shifted mask fits `ImmLogic`, gating on
+    // `value_single_direct_use` so single-use `band` conditions feeding
+    // multi-use `select` chains still fuse into `tst`. rayon exact (2 iters):
+    // `FilterConsumer` 15.34M -> 11.40M (-3.93M, -1.18M below LLVM), total
+    // 147.01M (1.0705x) -> 143.00M (1.0413x, -4.01M; macOS 1.0728x -> 1.0405x
+    // instr, 1.0581x -> 1.0382x cycles); 10/10 popular crates flat or better
+    // (zstd exact -10k), checksums equal, smoke+std 8,581 fns 0 bad under
+    // `PLIRON_VERIFY=full`. Test `a64_tst_shift.rs`.
+    // Off switch: `PLIRON_A64_TST_SHIFT=0`.
+    "PLIRON_A64_TST_SHIFT",
     // 2026-12-26 (`docs/history/2026-12-26-tokio-x64.md`): tokio x86-64 exact
     // callgrind 1.1834x -> 1.1751x (-2.07M; with `PLIRON_INLINE_DROPLIM=256`
     // 1.1485x, -8.75M; `mfence` 309 -> 216 static, -0.72M dynamic); 10/10

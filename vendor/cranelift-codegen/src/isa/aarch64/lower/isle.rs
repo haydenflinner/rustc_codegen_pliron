@@ -2496,7 +2496,7 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         ImmLogic::maybe_from_u64(mask, wide)
     }
 
-    /// PLIRON (`PLIRON_A64_TST_SHIFT=1`, opt-in): `tst x, #(k << s)` for
+    /// PLIRON (`PLIRON_A64_TST_SHIFT=0` off, default on): `tst x, #(k << s)` for
     /// `is_nonzero (band (ushr x, s), k)` and `is_nonzero (band (ireduce (ushr x, s)), k)`,
     /// checking direct single-use so multi-use `select` chains still fuse.
     fn pliron_bit_tst_shift_imm(
@@ -2508,7 +2508,7 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         s: u64,
     ) -> Option<ImmLogic> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_A64_TST_SHIFT").as_deref() == Ok("1")) {
+        if !*ON.get_or_init(|| std::env::var("PLIRON_A64_TST_SHIFT").as_deref() != Ok("0")) {
             return None;
         }
         if !self.lower_ctx.value_single_direct_use(val) {
@@ -2533,12 +2533,12 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         ImmLogic::maybe_from_u64(shifted, imm_ty)
     }
 
-    /// PLIRON (`PLIRON_A64_TST_SHIFT=1`, opt-in): direct-use `tst x, #k` for
+    /// PLIRON (`PLIRON_A64_TST_SHIFT=0` off, default on): direct-use `tst x, #k` for
     /// `is_nonzero (band x, k)` when `value_has_multiple_uses` was only set
     /// transitively via a multi-use `select` consumer.
     fn pliron_bit_tst_direct_imm(&mut self, val: Value, ty: Type, k: u64) -> Option<ImmLogic> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_A64_TST_SHIFT").as_deref() == Ok("1")) {
+        if !*ON.get_or_init(|| std::env::var("PLIRON_A64_TST_SHIFT").as_deref() != Ok("0")) {
             return None;
         }
         if !self.lower_ctx.value_single_direct_use(val) {

@@ -6411,7 +6411,7 @@ Test `pliron-clif-opt/tests/a64_preidx.rs`.
 
 `isa/aarch64/inst.isle` (`is_nonzero` rules 12–15, 23–30),
 `isa/aarch64/lower/isle.rs` (`pliron_bit_tst_shift_imm`,
-`pliron_bit_tst_direct_imm`; opt-in `=1`, keyed in
+`pliron_bit_tst_direct_imm`; default on since 2026-12-26, `=0` off, keyed in
 `stepcache.rs::VENDOR_KNOBS`). Folds `is_nonzero` on `band(ushr(x, s), k)` and
 `band(ireduce(ushr(x, s)), k)` directly into `tst x, #((k & band_mask) << (s & (wide_bits - 1)))`
 when the shifted mask fits AArch64 `ImmLogic`, and gates on

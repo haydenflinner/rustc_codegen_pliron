@@ -10,9 +10,6 @@ use cranelift_codegen::ir::Function;
 use cranelift_codegen::settings::{self, Configurable};
 
 fn compile_disasm(clif: &str) -> String {
-    if std::env::var_os("PLIRON_A64_TST_SHIFT").is_none() {
-        unsafe { std::env::set_var("PLIRON_A64_TST_SHIFT", "1") };
-    }
     let mut b = settings::builder();
     b.set("opt_level", "speed").unwrap();
     let isa = cranelift_codegen::isa::lookup("aarch64-unknown-linux-gnu".parse().unwrap())
@@ -130,9 +127,6 @@ block0(v0: i64, v1: i64):
     v16 = select v14, v15, v11
     return v16
 }";
-    if std::env::var_os("PLIRON_A64_TST_SHIFT").is_none() {
-        unsafe { std::env::set_var("PLIRON_A64_TST_SHIFT", "1") };
-    }
     let mut b = settings::builder();
     b.set("opt_level", "speed").unwrap();
     let isa = cranelift_codegen::isa::lookup_by_name("aarch64-apple-darwin")
