@@ -731,6 +731,10 @@ pub enum FlagKind {
     /// forms). A later `Cmp` with the same `key` and unchanged `a`/`b`
     /// recomputes these exact flags and may be elided.
     Cmp { key: u64, a: PReg, b: PReg },
+    /// Side-effecting instruction (e.g. aarch64 `AtomicCASLoop`) that
+    /// leaves the condition flags equal to `Cmp { key, a, b }` on exit,
+    /// but must NEVER itself be elided as a duplicate compare.
+    SetsCmp { key: u64, a: PReg, b: PReg },
     /// Provably does not write condition flags (moves, loads, lea,
     /// cmov, setcc, nops, ...). It may still rewrite a compare's
     /// operand pregs, which the emitter checks separately.

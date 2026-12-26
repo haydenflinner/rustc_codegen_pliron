@@ -3594,7 +3594,7 @@ impl<I: VCodeInst> VCode<I> {
                                 || inst.trap_code().is_some()
                                 || inst.is_safepoint()
                                 || inst.is_args()
-                                || matches!(inst.flag_kind(), FlagKind::Cmp { .. })
+                                || matches!(inst.flag_kind(), FlagKind::Cmp { .. } | FlagKind::SetsCmp { .. })
                             {
                                 return None;
                             }
@@ -4191,7 +4191,7 @@ impl<I: VCodeInst> VCode<I> {
                 // also the block-boundary reset).
                 if flagdup {
                     match inst.flag_kind() {
-                        FlagKind::Cmp { key, a, b } => {
+                        FlagKind::Cmp { key, a, b } | FlagKind::SetsCmp { key, a, b } => {
                             flag_state.set(Some((key, a, b)));
                             // A new compare overwrites every flag:
                             // prior edge polarity is stale.
@@ -6292,7 +6292,7 @@ impl<I: VCodeInst> VCode<I> {
                                                 return false;
                                             }
                                         }
-                                        FlagKind::Other => {
+                                        FlagKind::Other | FlagKind::SetsCmp { .. } => {
                                             if !(zero_flags
                                                 && this_insts[jx.index()]
                                                     .flag_clobber_zero_to_mov()
@@ -6669,7 +6669,7 @@ impl<I: VCodeInst> VCode<I> {
                                             }
                                         }
                                     }
-                                    FlagKind::Other => {}
+                                    FlagKind::Other | FlagKind::SetsCmp { .. } => {}
                                 }
                             }
                             // PLIRON FLAGX: a `cmov`-class inst whose
