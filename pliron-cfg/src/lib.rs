@@ -121,6 +121,17 @@ pub const DEFAULT_ON: &[&str] = &[
     // std corpus 5,427 fns 0 bad; appbench-ext flat. Off switch:
     // `PLIRON_CTZCLZ_LOOP=0`.
     "PLIRON_CTZCLZ_LOOP",
+    // 2026-12-26 (`docs/history/2026-12-26-httparse.md`): `SELSET_NEG`
+    // extends `selset` to the De Morgan dual — negated membership
+    // conjunctions (`x != K1 && x != K2 && ...`) held in `select c, 0, rest`
+    // / `select c, rest, 0` / `band` / `icmp ne` chains — folding them to
+    // the same range-check + bitmask test with `brif` targets swapped.
+    // httparse exact: `parse_headers_iter_uninit` 95.64M -> 92.56M (-3.08M),
+    // total 119.62M -> 116.54M (1.1914x -> 1.1608x); 10/10 popular crates
+    // flat or better, checksums equal, smoke+std 8,581 fns 0 bad under
+    // `PLIRON_VERIFY=full`. Test `selset_neg.rs`.
+    // Off switch: `PLIRON_SELSET_NEG=0`.
+    "PLIRON_SELSET_NEG",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`
