@@ -2737,7 +2737,7 @@ fn run_loop(
     {
         bail!("vector-typed loop");
     }
-    if no_vecepi_on() && is_vec_epilogue(func, cfg, la, lp, h) {
+    if !vec_loop && no_vecepi_on() && is_vec_epilogue(func, cfg, la, lp, h) {
         bail!("vector loop scalar epilogue");
     }
     let n_insts = body_insts(func, &chain);
@@ -3546,21 +3546,21 @@ fn is_vec_epilogue(
         if la.is_in_loop(pb, lp) {
             continue;
         }
-        if block_uses_vectors(func, pb) {
+        if la.innermost_loop(pb).is_some() && block_uses_vectors(func, pb) {
             return true;
         }
+        let pb_vec = block_uses_vectors(func, pb);
         for pp in cfg.pred_iter(pb) {
             let ppb = pp.block;
-            if la.is_in_loop(ppb, lp) {
+            if la.is_in_loop(ppb, lp) || la.innermost_loop(ppb).is_none() {
                 continue;
             }
-            if block_uses_vectors(func, ppb) {
+            if pb_vec || block_uses_vectors(func, ppb) {
                 return true;
             }
-            if la.innermost_loop(ppb).is_some()
-                && cfg
-                    .succ_iter(ppb)
-                    .any(|sb| sb != pb && !la.is_in_loop(sb, lp) && block_uses_vectors(func, sb))
+            if cfg
+                .succ_iter(ppb)
+                .any(|sb| sb != pb && !la.is_in_loop(sb, lp) && block_uses_vectors(func, sb))
             {
                 return true;
             }

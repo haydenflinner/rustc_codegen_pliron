@@ -850,6 +850,7 @@ fn loopvec_desc_emits_ymm_end_to_end() {
             fma: true,
             avx512bw: false,
             sse2_only: false,
+            ..pliron_clif_opt::loopvec::WideCaps::BASE
         },
     );
     assert_eq!(n, 1, "loop did not vectorize");

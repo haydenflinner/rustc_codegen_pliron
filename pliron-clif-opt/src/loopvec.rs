@@ -1842,7 +1842,14 @@ fn plan(
                 };
                 let in_body = matches!(func.dfg.value_def(first), ValueDef::Result(ni, _)
                     if func.layout.inst_block(ni).is_some_and(|b| info.body.contains(&b) && !body_deadend(func, &info, b)));
-                if same && pty_ok && in_body {
+                let used_in_body = info.body.iter().any(|&b| {
+                    func.layout.block_insts(b).any(|i| {
+                        func.dfg
+                            .inst_values(i)
+                            .any(|v| func.dfg.resolve_aliases(v) == p)
+                    })
+                });
+                if same && pty_ok && in_body && used_in_body {
                     for_params.push(ForParam {
                         idx: j,
                         param: p,
@@ -8583,6 +8590,74 @@ mod tests {
             );
             assert_eq!(count_vloads(&f2), 2, "expected 2 vector loads with big_unroll2:\n{f2}");
         }
+
+        // Case 3: multi-byte (`i32`) delta FOR (`out[i] = a[i] - prev; prev = a[i]`),
+        // exercising `shift_in_prev`'s `bitcast.i8x16`/`bitcast.i32x4` endianness flags
+        // under the Cranelift verifier.
+        {
+            use cranelift_codegen::ir::{Signature, UserFuncName};
+            use cranelift_codegen::{settings, verify_function};
+            let mut sig = Signature::new(CallConv::SystemV);
+            sig.params.push(AbiParam::new(types::I32));
+            sig.params.push(AbiParam::new(types::I32));
+            sig.params.push(AbiParam::new(types::I32));
+            sig.returns.push(AbiParam::new(types::I32));
+            let mut f = Function::with_name_signature(UserFuncName::user(0, 3), sig);
+            let b0 = f.dfg.make_block();
+            let bh = f.dfg.make_block();
+            let bb = f.dfg.make_block();
+            let bx = f.dfg.make_block();
+            f.layout.append_block(b0);
+            f.layout.append_block(bh);
+            f.layout.append_block(bb);
+            f.layout.append_block(bx);
+            let src = f.dfg.append_block_param(b0, types::I32);
+            let dst = f.dfg.append_block_param(b0, types::I32);
+            let len = f.dfg.append_block_param(b0, types::I32);
+            let iv = f.dfg.append_block_param(bh, types::I32);
+            let prev = f.dfg.append_block_param(bh, types::I32);
+            {
+                let mut cur = FuncCursor::new(&mut f);
+                cur.goto_bottom(b0);
+                let z = cur.ins().iconst(types::I32, 0);
+                cur.ins().jump(bh, &[BlockArg::Value(z), BlockArg::Value(z)]);
+                cur.goto_bottom(bh);
+                let c = cur.ins().icmp(IntCC::UnsignedLessThan, iv, len);
+                cur.ins().brif(c, bb, &[], bx, &[]);
+                cur.goto_bottom(bb);
+                let off = cur.ins().ishl_imm_u(iv, 2);
+                let pa = cur.ins().iadd(src, off);
+                let pb = cur.ins().iadd(dst, off);
+                let x = cur.ins().load(types::I32, MemFlagsData::trusted(), pa, 0);
+                let d = cur.ins().isub(x, prev);
+                cur.ins().store(MemFlagsData::trusted(), d, pb, 0);
+                let one = cur.ins().iconst(types::I32, 1);
+                let ivn = cur.ins().iadd(iv, one);
+                cur.ins().jump(bh, &[BlockArg::Value(ivn), BlockArg::Value(x)]);
+                cur.goto_bottom(bx);
+                cur.ins().return_(&[prev]);
+            }
+            let mut an = crate::pipeline::Analysis::default();
+            assert_eq!(
+                run(
+                    &mut f,
+                    &mut an,
+                    "for_delta_i32",
+                    &FxHashSet::default(),
+                    tcfg32(),
+                    true,
+                    false,
+                    true,
+                    &FxHashMap::default(),
+                    WideCaps::BASE,
+                ),
+                1,
+                "multi-byte i32 FOR delta must vectorize"
+            );
+            let flags = settings::Flags::new(settings::builder());
+            verify_function(&f, &flags)
+                .unwrap_or_else(|e| panic!("verify failed on i32 FOR delta: {e}\n{f}"));
+        }
     }
 }
 
@@ -8635,19 +8710,20 @@ fn shift_in_prev(pos: &mut FuncCursor, vt: Type, prev: Value, next: Value) -> Va
         mask[i] = (16 + i - eb) as u8;
     }
     let imm = pos.func.dfg.immediates.push(mask.as_slice().into());
+    let le = MemFlagsData::new().with_endianness(Endianness::Little);
     let (a, b) = if vt == types::I8X16 {
         (prev, next)
     } else {
         (
-            pos.ins().bitcast(types::I8X16, MemFlagsData::new(), prev),
-            pos.ins().bitcast(types::I8X16, MemFlagsData::new(), next),
+            pos.ins().bitcast(types::I8X16, le, prev),
+            pos.ins().bitcast(types::I8X16, le, next),
         )
     };
     let sh = pos.ins().shuffle(a, b, imm);
     if vt == types::I8X16 {
         sh
     } else {
-        pos.ins().bitcast(vt, MemFlagsData::new(), sh)
+        pos.ins().bitcast(vt, le, sh)
     }
 }
 

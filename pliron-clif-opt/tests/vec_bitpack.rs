@@ -37,6 +37,7 @@ fn run_vec(func: &mut Function, cmp64: bool, x64: bool) -> usize {
         avx512bw: false,
         fma: false,
         sse2_only: false,
+        ..WideCaps::BASE
     };
     let k = run(func, &mut an, "test", &na, tcfg, cmp64, x64, true, &bc, wc);
     let flags = settings::Flags::new(settings::builder());
