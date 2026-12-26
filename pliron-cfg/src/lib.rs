@@ -89,6 +89,19 @@ pub const DEFAULT_ON: &[&str] = &[
     // Off switches: `PLIRON_VEC_BITPACK=0`, `PLIRON_VEC_XLCSSA=0`.
     "PLIRON_VEC_BITPACK",
     "PLIRON_VEC_XLCSSA",
+    // 2026-12-26 (`docs/history/2026-12-26-arrow-vec.md`): `SLP_ACC_SEL`
+    // extends `PLIRON_SLP_ACC` to pack loop-carried `select`-based lane
+    // accumulators (`f64x2`/`f32x4`/`i64x2`/`i32x4`, `bitcast` for
+    // `total_cmp`, narrowed bitmap tests `(ireduce.i32(mask) & (1<<k)) != 0`,
+    // DAG column memoization, cold exit-`brif` trampolines, and extra
+    // back-edge shadow param slots; skips 64-bit vector `icmp` when
+    // `!cmp64`). arrow exact: `Min`/`Max` 14.88M -> 10.21M (-4.67M each,
+    // -0.97M below LLVM), `Sum` 9.27M -> 7.52M (-1.75M), total 163.62M ->
+    // 152.53M (1.0952x LLVM, -11.09M); 9/9 other popular crates 0 size-diff
+    // fns and 10/10 checksums equal; smoke+std 8,581 fns 0 bad under
+    // `PLIRON_VERIFY=full`. Test `slp_acc_sel.rs`.
+    // Off switch: `PLIRON_SLP_ACC_SEL=0`.
+    "PLIRON_SLP_ACC_SEL",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`
