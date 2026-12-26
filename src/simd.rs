@@ -1244,6 +1244,20 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                                 Some(a(0))
                             } else if slice.iter().enumerate().all(|(j, &k)| k == n + j as u64) {
                                 Some(a(1))
+                            } else if let Some(&k0) = slice.first()
+                                && slice.iter().all(|&k| k == k0)
+                            {
+                                // Constant-zero / uniform-splat half (e.g. stdarch's
+                                // `_mm256_castsi128_si256` = `simd_shuffle(a, ZERO, [0, 1, 2, 2])`).
+                                let src = if k0 < n { a(0) } else { a(1) };
+                                let uniform = match self.cval(src) {
+                                    Some(ConstVal::Zero) => true,
+                                    Some(ConstVal::Agg(els)) => els
+                                        .first()
+                                        .is_some_and(|e0| els.iter().all(|e| e == e0)),
+                                    _ => false,
+                                };
+                                uniform.then_some(src)
                             } else {
                                 None
                             }
