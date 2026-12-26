@@ -12767,11 +12767,21 @@ pub fn lcse(func: &mut Function) -> usize {
 /// `lcse` with rustc's value facts (`vfacts`): `nuw` on a mul lets the
 /// ident fold take `(x*2^k)>>k` to `x` without a `vmax` bound.
 pub fn lcse_facts(func: &mut Function, vf: &crate::vfacts::VFacts) -> usize {
+    lcse_facts_target(func, vf, crate::target::Target::host())
+}
+
+/// `lcse` with rustc's value facts (`vfacts`) and target facts.
+pub fn lcse_facts_target(
+    func: &mut Function,
+    vf: &crate::vfacts::VFacts,
+    target: crate::target::Target,
+) -> usize {
     // `pass_enabled` is two string-keyed lookups — read once per pass,
     // not per inst/candidate.
     let extred = crate::pass_enabled("PLIRON_EXTRED");
     let memoff_on = crate::pass_enabled("PLIRON_MEMOFF");
     let memoff_nest = crate::pass_enabled("PLIRON_MEMOFF_NEST");
+    let memoff_hoist = crate::env_is("PLIRON_MEMOFF_HOIST", "1");
     let negfold = crate::pass_enabled("PLIRON_NEGFOLD");
     let subsub = crate::pass_enabled("PLIRON_SUBSUB");
     // In-loop ident folds onto a value already live into the loop
@@ -13000,6 +13010,8 @@ pub fn lcse_facts(func: &mut Function, vf: &crate::vfacts::VFacts) -> usize {
     // carry `k` into the offset too (outer add must be single-use).
     let bigoff = bigoff_on();
     let memoff = |func: &mut Function,
+                  cur_b: Block,
+                  la: &mut Option<cranelift_codegen::loop_analysis::LoopAnalysis>,
                   v: &mut Value,
                   off: &mut i64,
                   ty: Type,
@@ -13053,9 +13065,29 @@ pub fn lcse_facts(func: &mut Function, vf: &crate::vfacts::VFacts) -> usize {
             if !memoff_nest {
                 break;
             }
+            if uses(func, cnt, a) != 1 {
+                break;
+            }
             let mut inner = None;
             for (ix, &c) in args.iter().enumerate() {
-                if let Some((b, k)) = bin_k(func, func.dfg.resolve_aliases(c), Opcode::Iadd) {
+                let cv = func.dfg.resolve_aliases(c);
+                if let Some((b, k)) = bin_k(func, cv, Opcode::Iadd) {
+                    // `PLIRON_MEMOFF_HOIST=1`: on targets without
+                    // `[base + idx + disp]` addressing (aarch64), never
+                    // peel a loop-invariant `base + k` out of `(base + k) + idx`
+                    // — that destroys LICM's preheader hoist and turns one
+                    // `[x_hoisted, x_idx]` load into `add; ldr [t, #k]`.
+                    if memoff_hoist && !target.amode_index_disp() {
+                        let db = def_block(func, cv);
+                        if db != Some(cur_b) {
+                            let la_ref = lcse_la(func, la);
+                            if let Some(lp) = la_ref.innermost_loop(cur_b)
+                                && db.is_some_and(|db| !la_ref.is_in_loop(db, lp))
+                            {
+                                continue;
+                            }
+                        }
+                    }
                     inner = Some((ix, b, k));
                     break;
                 }
@@ -13063,9 +13095,6 @@ pub fn lcse_facts(func: &mut Function, vf: &crate::vfacts::VFacts) -> usize {
             let Some((ix, b, k)) = inner else {
                 break;
             };
-            if uses(func, cnt, a) != 1 {
-                break;
-            }
             let Some(no) = off.checked_add(k).and_then(|x| i32::try_from(x).ok()) else {
                 break;
             };
@@ -13180,7 +13209,7 @@ pub fn lcse_facts(func: &mut Function, vf: &crate::vfacts::VFacts) -> usize {
                     let mut a = arg;
                     let mut off = i64::from(offset);
                     let ty = func.dfg.value_type(func.dfg.first_result(i));
-                    let mut k = memoff(func, &mut a, &mut off, ty, &mut seen, &mut usecnt);
+                    let mut k = memoff(func, b, &mut la, &mut a, &mut off, ty, &mut seen, &mut usecnt);
                     k += split(func, i, &mut a, &mut off, ty, &mut bigmap, &mut usecnt);
                     if k > 0 {
                         if let InstructionData::Load { arg, offset, .. } = &mut func.dfg.insts[i] {
@@ -13195,7 +13224,7 @@ pub fn lcse_facts(func: &mut Function, vf: &crate::vfacts::VFacts) -> usize {
                     let mut a = args[1];
                     let mut off = i64::from(offset);
                     let ty = func.dfg.value_type(args[0]);
-                    let mut k = memoff(func, &mut a, &mut off, ty, &mut seen, &mut usecnt);
+                    let mut k = memoff(func, b, &mut la, &mut a, &mut off, ty, &mut seen, &mut usecnt);
                     k += split(func, i, &mut a, &mut off, ty, &mut bigmap, &mut usecnt);
                     if k > 0 {
                         if let InstructionData::Store { args, offset, .. } = &mut func.dfg.insts[i]

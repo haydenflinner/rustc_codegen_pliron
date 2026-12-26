@@ -4780,7 +4780,7 @@ fn s_selargs(p: &mut Pipe, an: &mut Analysis) -> usize {
 }
 
 fn s_lcse(p: &mut Pipe, _an: &mut Analysis) -> usize {
-    let k = clifpeep::lcse_facts(&mut p.clctx.func, p.vfacts);
+    let k = clifpeep::lcse_facts_target(&mut p.clctx.func, p.vfacts, p.target);
     if k > 0 && p.dump {
         p.dump("lcse");
     }

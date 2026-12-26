@@ -154,6 +154,16 @@ impl Target {
         matches!(self.arch, Arch::Aarch64 | Arch::X86_64)
     }
 
+    /// A load or store encodes both a register index and a nonzero immediate
+    /// displacement in one instruction (`[base + idx + disp]`, x86-64). False
+    /// on aarch64 (`[base, idx]` and `[base, #imm]` are separate modes) and
+    /// wasm32. Uses: `clifpeep::lcse`'s nested-offset peel
+    /// (`PLIRON_MEMOFF_HOIST`: keep a loop-invariant `base + k` hoisted out
+    /// of `(base + k) + idx` instead of forcing an extra in-loop add).
+    pub const fn amode_index_disp(&self) -> bool {
+        self.is_x64()
+    }
+
     /// A load or store may carry a negative immediate offset. False on
     /// wasm32: the memarg offset is unsigned and added without wrapping,
     /// so the emitter would turn `p-4` into `p+0xffff_fffc`. Uses:
