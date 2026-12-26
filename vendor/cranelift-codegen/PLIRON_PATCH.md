@@ -6554,8 +6554,8 @@ out-of-line `__pliron_pliron_clmul64` stack-alloca stub. Test
 
 ### `PLIRON_X64_TWOADDR_ACCUM`: keep loop accumulator params in tied SSE `dst`
 
-`isa/x64/lower.isle`, `isa/x64/lower/isle.rs` (opt-in `=1`, keyed in
-`stepcache.rs::VENDOR_KNOBS`).
+`isa/x64/lower.isle`, `isa/x64/lower/isle.rs` (default on since 2026-12-26,
+`=0` off; keyed in `stepcache.rs::VENDOR_KNOBS`).
 Under non-AVX 2-address SSE, `pliron_tie_accum_rhs` (`rule 5` swap / `rule 4`
 keep-lhs on `fadd`/`fmul`) puts a loop-header accumulator parameter in the tied
 destination register when the current op's result feeds that parameter slot

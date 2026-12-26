@@ -540,7 +540,7 @@ pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
 }
 
 /// Strength-reduce loop parameters derived from a constant-step counter `i`
-/// (`PLIRON_IVSTEP_DERIVED=1`, opt-in):
+/// (`PLIRON_IVSTEP_DERIVED`, default on since 2026-12-26; `=0` off):
 ///
 /// - Rule A (shift-derived): `j: Ti` initialized to `i0 << k` and stepped on
 ///   every backedge as `ishl(i + c, k)` becomes `j + (c << k)` (mod `2^W`),

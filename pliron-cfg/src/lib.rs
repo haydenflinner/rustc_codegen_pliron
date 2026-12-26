@@ -2149,6 +2149,24 @@ pub const DEFAULT_ON: &[&str] = &[
     // 6 other popular crates within +/-221 insns.
     // `PLIRON_DEADSLOT_REACH=0` off.
     "PLIRON_DEADSLOT_REACH",
+    // 2026-12-26: strength-reduce loop parameters derived from a
+    // constant-step counter (`j = (i + c) << k -> j + (c << k)` and
+    // `j = ireduce(i) + B + c -> j + c`), then drop dead root counter
+    // cycles. Exact callgrind on x86-64: image -14.27M x2 / -7.13M/iter
+    // (horizontal_sample -10.21M, resize -4.05M).
+    // `PLIRON_IVSTEP_DERIVED=0` off.
+    "PLIRON_IVSTEP_DERIVED",
+    // 2026-12-26: under non-AVX 2-address SSE, keep loop-header
+    // accumulator params in the tied destination register of `fadd`/`fmul`
+    // (rule 5 swap / rule 4 keep-lhs) when the result feeds the param
+    // slot on a short backedge and no later/reachable use reads the param
+    // before `hdr` redefines it. Exact callgrind on x86-64: image -8.38M
+    // x2 / -4.19M/iter (resize -4.04M, horizontal_sample -3.42M,
+    // filter_symmetric_row -0.47M, filter_symmetric_column -0.46M);
+    // combined with PLIRON_IVSTEP_DERIVED: image 407.47M -> 396.15M
+    // (1.1415x vs LLVM, -22.65M x2); 6 other popular crates flat (csv
+    // +67k in one-time main, +0.008%). `PLIRON_X64_TWOADDR_ACCUM=0` off.
+    "PLIRON_X64_TWOADDR_ACCUM",
     // 2026-11-29: zero-operand symbol materializations keep their
     // out-of-loop hoist, discriminated by loop size (SYMLIM=256) and
     // use-block count (SYMU=2). Compression -60,727 exact; estbc beats
