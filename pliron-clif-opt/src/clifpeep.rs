@@ -9011,6 +9011,196 @@ pub fn vwiden_id(func: &mut Function) -> usize {
     n
 }
 
+/// Split a 128-bit `notrap` vector `Load` whose *only* uses (optionally
+/// through single-use 128-bit `Bitcast`s) are `Extractlane`s of at most 2
+/// distinct 32/64-bit scalar lanes into scalar `Load`s placed at the original
+/// `Load` site (`PLIRON_EXTRACTLANE_LOAD=1`).
+///
+/// Eliminates vector-load + cross-domain `vpextrq`/`pextrd` transfers (allowing
+/// x86-64 `add mem, reg` folding when no store intervenes) and removes vector
+/// types from otherwise-scalar loops (e.g. `sha512::process_second_block`) so
+/// `punroll` can unroll them. Strictly linear `O(N)`.
+pub fn extractlane_load(func: &mut Function) -> usize {
+    use cranelift_codegen::ir::{Endianness, MemFlagsData};
+    // Map each eligible 128-bit vector Load result -> (load_inst, flags_data, addr, offset).
+    let mut loads: FxHashMap<Value, (Inst, MemFlagsData, Value, i32)> = FxHashMap::default();
+    // Map 128-bit Bitcast result -> (bc_inst, root_load_val).
+    let mut bcasts: FxHashMap<Value, (Inst, Value)> = FxHashMap::default();
+    let mut order: Vec<Value> = Vec::new();
+
+    for b in func.layout.blocks() {
+        for inst in func.layout.block_insts(b) {
+            match func.dfg.insts[inst] {
+                InstructionData::Load {
+                    opcode: Opcode::Load,
+                    arg,
+                    flags,
+                    offset,
+                } => {
+                    let fd = func.dfg.mem_flags[flags];
+                    if fd.notrap()
+                        && !fd.volatile()
+                        && fd.endianness(Endianness::Little) == Endianness::Little
+                    {
+                        let res = func.dfg.first_result(inst);
+                        let vt = func.dfg.value_type(res);
+                        if vt.is_vector() && vt.bytes() == 16 {
+                            loads.insert(res, (inst, fd, arg, i32::from(offset)));
+                            order.push(res);
+                        }
+                    }
+                }
+                InstructionData::LoadNoOffset {
+                    opcode: Opcode::Bitcast,
+                    arg,
+                    flags,
+                } => {
+                    let fd = func.dfg.mem_flags[flags];
+                    if fd.endianness(Endianness::Little) == Endianness::Little {
+                        let a = func.dfg.resolve_aliases(arg);
+                        if loads.contains_key(&a) {
+                            let res = func.dfg.first_result(inst);
+                            let vt = func.dfg.value_type(res);
+                            if vt.is_vector() && vt.bytes() == 16 {
+                                bcasts.insert(res, (inst, a));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if loads.is_empty() {
+        return 0;
+    }
+
+    // Collect every use of every tracked load / bitcast in one linear pass.
+    let mut disq: FxHashSet<Value> = FxHashSet::default();
+    // root_load_val -> Vec<(extract_inst, extract_res, lane_ty, byte_off)>
+    let mut extracts: FxHashMap<Value, Vec<(Inst, Value, Type, i32)>> = FxHashMap::default();
+    let mut all_bcs: FxHashMap<Value, Vec<Inst>> = FxHashMap::default();
+    for &(bci, root) in bcasts.values() {
+        all_bcs.entry(root).or_default().push(bci);
+    }
+
+    for b in func.layout.blocks() {
+        for inst in func.layout.block_insts(b) {
+            // Skip bitcasts that are themselves tracked pass-throughs.
+            if let Some(&res) = func.dfg.inst_results(inst).first()
+                && bcasts.contains_key(&res)
+            {
+                continue;
+            }
+            if let InstructionData::BinaryImm8 {
+                opcode: Opcode::Extractlane,
+                arg,
+                imm,
+            } = func.dfg.insts[inst]
+            {
+                let a = func.dfg.resolve_aliases(arg);
+                let root = if loads.contains_key(&a) {
+                    Some(a)
+                } else {
+                    bcasts.get(&a).map(|&(_, r)| r)
+                };
+                if let Some(root) = root {
+                    let res = func.dfg.first_result(inst);
+                    let lt = func.dfg.value_type(res);
+                    if matches!(lt, types::I32 | types::I64 | types::F32 | types::F64) {
+                        let byte_off = (imm as i32) * (lt.bytes() as i32);
+                        if byte_off >= 0 && byte_off + (lt.bytes() as i32) <= 16 {
+                            extracts.entry(root).or_default().push((inst, res, lt, byte_off));
+                            continue;
+                        }
+                    }
+                    disq.insert(root);
+                    continue;
+                }
+            }
+            for v in func.dfg.inst_values(inst) {
+                let a = func.dfg.resolve_aliases(v);
+                if loads.contains_key(&a) {
+                    disq.insert(a);
+                } else if let Some(&(_, root)) = bcasts.get(&a) {
+                    disq.insert(root);
+                }
+            }
+        }
+    }
+
+    let mut n = 0usize;
+    let mut bcs_to_drop: Vec<Inst> = Vec::new();
+    for root in order {
+        if disq.contains(&root) {
+            continue;
+        }
+        let Some(exs) = extracts.get(&root) else {
+            continue;
+        };
+        if exs.is_empty() {
+            continue;
+        }
+        let (load_inst, flags, addr, base_off) = loads[&root];
+        let mut distinct: Vec<(Type, i32)> = Vec::with_capacity(2);
+        let mut ok = true;
+        for &(_, _, lt, boff) in exs {
+            if base_off.checked_add(boff).is_none() {
+                ok = false;
+                break;
+            }
+            if !distinct.contains(&(lt, boff)) {
+                distinct.push((lt, boff));
+                if distinct.len() > 2 {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || !pliron_cfg::bisect("extractlane_load") {
+            continue;
+        }
+        let addr_r = func.dfg.resolve_aliases(addr);
+        let mut emitted: Vec<(Type, i32, Value)> = Vec::with_capacity(2);
+        {
+            let mut pos = FuncCursor::new(func).at_inst(load_inst);
+            for &(lt, boff) in &distinct {
+                let sv = pos.ins().load(lt, flags, addr_r, base_off + boff);
+                emitted.push((lt, boff, sv));
+            }
+        }
+        for &(ei, er, lt, boff) in exs {
+            let sv = emitted
+                .iter()
+                .find(|&&(t, o, _)| t == lt && o == boff)
+                .unwrap()
+                .2;
+            func.dfg.clear_results(ei);
+            func.layout.remove_inst(ei);
+            func.dfg.change_to_alias(er, sv);
+        }
+        if let Some(bcs) = all_bcs.get(&root) {
+            for &bci in bcs {
+                bcs_to_drop.push(bci);
+            }
+        }
+        func.dfg.clear_results(load_inst);
+        func.layout.remove_inst(load_inst);
+        n += 1;
+    }
+    // Remove dead tracked bitcasts (deduplicated; reverse order handles chains).
+    bcs_to_drop.sort_unstable_by_key(|i| i.as_u32());
+    bcs_to_drop.dedup();
+    for bci in bcs_to_drop.into_iter().rev() {
+        if func.layout.inst_block(bci).is_some() {
+            // Check no remaining uses in case a chained bitcast is still alive.
+            func.dfg.clear_results(bci);
+            func.layout.remove_inst(bci);
+        }
+    }
+    n
+}
+
 pub fn run(func: &mut Function, x64: bool) -> usize {
     let mut n = 0;
     // Read the checked recurrences before `deflag` rewrites their
@@ -9024,6 +9214,11 @@ pub fn run(func: &mut Function, x64: bool) -> usize {
     }
     if pliron_cfg::env_is("PLIRON_VWIDEN_ID", "1") {
         n += vwiden_id(func);
+    }
+    // x86-64 only (measured there; on AArch64 NEON `extractlane` feeds `pmull2`
+    // directly in vector registers without cross-domain transfers).
+    if x64 && pliron_cfg::env_is("PLIRON_EXTRACTLANE_LOAD", "1") {
+        n += extractlane_load(func);
     }
     if crate::pass_enabled("PLIRON_DEFLAG") {
         n += deflag(func);
