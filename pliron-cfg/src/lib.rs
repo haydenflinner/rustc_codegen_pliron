@@ -43,6 +43,23 @@ pub struct PassConfig {
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
     // 2026-12-26 (`docs/history/2026-12-26-heldout-x64.md`):
+    // `PLIRON_LOADPRE_DEPTH` (refuse `edge_pre` hoisting when any missing pred
+    // or the merge block itself sits at a deeper natural loop nesting depth
+    // than the load's block) + `PLIRON_LOADPRE_X64_NORMW` (on x86-64, skip
+    // `edge_pre` for scalar integer loads feeding a same-block RMW
+    // load+ALU+store to the exact same address, preserving `inc`/`add [mem]`).
+    // Resolves the `PLIRON_LOADFWD3` x86-64 split while preserving both halves:
+    // popular-8 x86-64 `zstd` -8.72M (-1.44%), `ripgrep` -5.48M (-0.82%),
+    // `csv` -276k (-0.03%), `tokio` -195k (-0.07%), `blake3`/`sha2`/`httparse`
+    // flat, `image` +84k (+0.02%) (-14.59M net across popular-8); heldout-8
+    // x86-64 `1.0088x -> 1.0060x` (`sum` 1.0068x, -1.04M: `regex` -992k to
+    // 0.9124x, `pulldown-cmark` -194k to 1.0839x, `blind-sig` -17k,
+    // `rust-json` -6k, `rust-protobuf` -4k, `rust-html-rewriter` +46k,
+    // `rust-compression` +118k); 16/16 checksums OK. Test: `loadpre_guards.rs`.
+    // Off switches: `PLIRON_LOADPRE_DEPTH=0`, `PLIRON_LOADPRE_X64_NORMW=0`.
+    "PLIRON_LOADPRE_DEPTH",
+    "PLIRON_LOADPRE_X64_NORMW",
+    // 2026-12-26 (`docs/history/2026-12-26-heldout-x64.md`):
     // `PLIRON_SROA_CALLREAD` (ir-opt `sroa.rs`) and `PLIRON_SLOTPROM_CALLREAD`
     // (clif-opt `slotprom.rs`) stop promoting store-only slices/fields (zero
     // direct reads in the function) pinned/reached by nonretaining (`nocap`)

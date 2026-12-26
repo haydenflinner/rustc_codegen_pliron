@@ -132,27 +132,28 @@ rebuilt in the same harness for the comparison:
   (`to_ascii_lowercase` `from_iter`, `token_produced` / `into_bytes`
   devirtualization, `Drain`) plus `foldhash` `u128` sponge and `encoding_rs`.
 - **x86-64 `bench/heldout` 8/8 exact-callgrind post-campaign verification
-  (2026-12-26, `big-vps`, baseline `c3a1b5f6` -> Wave 1 `60ccf00a` -> Wave 2;
-  [`history/2026-12-26-heldout-x64.md`](history/2026-12-26-heldout-x64.md))**:
+  (2026-12-26, `big-vps`, baseline `c3a1b5f6` -> Wave 1 `60ccf00a` -> Wave 2
+  `24e17753` -> Wave 3; [`history/2026-12-26-heldout-x64.md`](history/2026-12-26-heldout-x64.md))**:
   **8/8 checksums equal**. On `c3a1b5f6`, x86-64 heldout-8 measured **`1.0320x`**
   (`exe` `1.0517x`, unweighted sum `1.0334x`, `+11.93M`), trailing aarch64
   (`0.9920x`) by `+4.0%`. Wave 1 (`PLIRON_X64_ALU_ZF_FLAGS` +
-  `arg_is_lea_base`-refined `PLIRON_X64_SUAMODE_LEA`, `-7.38M`, `1.0113x`) plus
-  Wave 2 (`PLIRON_SROA_CALLREAD` + `PLIRON_SLOTPROM_CALLREAD`, skipping
-  `syncable`/slotprom promotion of store-only call-pinned slices such as Rust
-  `FnMut` closure environments: `pulldown-cmark` `-1.035M` with
-  `FirstPass::parse_line` now matching LLVM at 6 insns/byte and 0 spills,
-  `rust-html-rewriter` `-51k`, `blind-sig` `-18k`, plus popular-8 `zstd -2.27M`,
-  `blake3 -90k`, `ripgrep -25k`, 0 regressions) cut **`-8.47M` instructions**
-  (71% of the x86-64 heldout deficit) to geomean **`1.0088x`** (`exe`
-  `1.0253x`, unweighted sum `1.0097x`, `+3.46M`), with 4/8 programs strictly
-  below LLVM (`regex 0.9324x`, `rust-json 0.9704x`, `rust-compression 0.9727x`,
-  `rust-protobuf 0.9888x`), `blake3-scalar 1.0060x`, `blind-sig 1.0344x`,
-  `pulldown-cmark 1.0877x`, `rust-html-rewriter 1.0889x`. Remaining x86-64
-  heldout deficit is inliner economics (`pulldown-cmark` `+4.32M` with exact
-  `PLIRON_REMARKS` refusal inventory documented in `2026-12-26-heldout-x64.md`,
-  `rust-html-rewriter` `+4.84M`) and one regalloc copy in `blind-sig`
-  (`+1.07M`).
+  `arg_is_lea_base`-refined `PLIRON_X64_SUAMODE_LEA`, `-7.38M`, `1.0113x`),
+  Wave 2 (`PLIRON_SROA_CALLREAD` + `PLIRON_SLOTPROM_CALLREAD`: `pulldown-cmark`
+  `-1.035M` with `FirstPass::parse_line` now matching LLVM at 6 insns/byte and
+  0 spills, `zstd -2.27M`, `1.0088x`), and Wave 3 (`PLIRON_LOADPRE_DEPTH` +
+  `PLIRON_LOADPRE_X64_NORMW`, resolving the `LOADFWD3` x86-64 split: heldout
+  `regex -992k` to `0.9124x`, `pulldown-cmark -194k` to `1.0839x`, plus
+  popular-8 **`-14.59M` net**: `zstd -8.72M`, `ripgrep -5.48M`, `csv -276k`,
+  `tokio -195k`, `blake3`/`sha2`/`httparse` flat, `image +0.02%`) cut
+  **`-9.51M` instructions (79.8% of the x86-64 heldout deficit)** to geomean
+  **`1.0060x`** (`exe` `1.0224x`, unweighted sum `1.0068x`, `+2.41M`), with 4/8
+  programs strictly below LLVM (`regex 0.9124x`, `rust-json 0.9702x`,
+  `rust-compression 0.9756x`, `rust-protobuf 0.9887x`), `blake3-scalar 1.0061x`,
+  `blind-sig 1.0338x`, `pulldown-cmark 1.0839x`, `rust-html-rewriter 1.0898x`.
+  Remaining x86-64 heldout deficit is inliner economics (`pulldown-cmark`
+  `+4.13M` with exact `PLIRON_REMARKS` refusal inventory documented in
+  `2026-12-26-heldout-x64.md`, `rust-html-rewriter` `+4.89M`) and one regalloc
+  copy in `blind-sig` (`+1.05M`).
 - **wasm kernels (`70e9a5f1`+`b475b154`)**: 16-kernel geomean **`0.914x`** single-layout
   (`0.937x` `--perturb=4`) — `contains_rng` closed `+13.7% -> +0.6%`
   (`PLIRON_PUNROLL_BASEINV`), `strwork` improved to `+6.5%` (`PLIRON_INLINE_WASM_LEAF`;
