@@ -2343,11 +2343,12 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         *ON.get_or_init(|| std::env::var("PLIRON_A64_NEGSHL").as_deref() != Ok("0"))
     }
 
-    /// PLIRON (`PLIRON_A64_ADDLSL1`, opt-in): `x + (y + y)` / `x - (y + y)`
-    /// as `add`/`sub x, y, lsl #1` (egraph canonicalizes `y << 1` to `y + y`).
+    /// PLIRON (`PLIRON_A64_ADDLSL1`, default on since 2026-12-26, `=0` off):
+    /// `x + (y + y)` / `x - (y + y)` as `add`/`sub x, y, lsl #1` (egraph
+    /// canonicalizes `y << 1` to `y + y`).
     fn pliron_a64_addlsl1(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_A64_ADDLSL1").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_ADDLSL1").as_deref() != Ok("0"))
     }
 
     fn pliron_same_value(&mut self, a: Value, b: Value) -> bool {

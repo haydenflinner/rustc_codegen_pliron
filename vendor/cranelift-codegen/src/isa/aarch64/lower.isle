@@ -159,10 +159,10 @@
       (if-let amt (lshl_from_imm64 ty k))
       (sub_shift ty x y amt))
 
-;; PLIRON (`PLIRON_A64_ADDLSL1`, opt-in): egraph canonicalizes `y << 1` to
-;; `y + y`, missing `iadd_ishl_*` / `isub_ishl` (e.g. rolling-hash
-;; `h = (h << 1) + byte` in memchr Rabin-Karp). Keep immediate adds on
-;; `iadd_imm12*` via `pliron_is_iconst`.
+;; PLIRON (`PLIRON_A64_ADDLSL1`, default on since 2026-12-26, `=0` off):
+;; egraph canonicalizes `y << 1` to `y + y`, missing `iadd_ishl_*` / `isub_ishl`
+;; (e.g. rolling-hash `h = (h << 1) + byte` in memchr Rabin-Karp). Keep
+;; immediate adds on `iadd_imm12*` via `pliron_is_iconst`.
 (decl pure pliron_a64_addlsl1 () bool)
 (extern constructor pliron_a64_addlsl1 pliron_a64_addlsl1)
 (decl pure pliron_same_value (Value Value) bool)

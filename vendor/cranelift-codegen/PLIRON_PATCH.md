@@ -6098,7 +6098,10 @@ aarch64 since 2026-12-26 (`pliron_aarch64_knob`; `PLIRON_ELABKEEP_ADDR=0` off,
 `pliron_same_value`, `pliron_is_iconst`). Cranelift's egraph canonicalizes
 `ishl(y, 1)` into `iadd(y, y)`, so `x + (y << 1)` (e.g. memchr Rabin-Karp's
 hash update `h = (h << 1) + b`) missed `iadd_ishl_*` / `isub_ishl` and
-emitted `add tmp, y, y; add rd, tmp, x`. Under `PLIRON_A64_ADDLSL1=1` (keyed
-in `stepcache.rs::VENDOR_KNOBS`), non-constant `x +/- (y + y)` lowers
-directly to `add/sub rd, x, y, lsl #1`. Test
-`pliron-clif-opt/tests/aarch64_addlsl1.rs`.
+emitted `add tmp, y, y; add rd, tmp, x`. Non-constant `x +/- (y + y)` lowers
+directly to `add/sub rd, x, y, lsl #1`, while constant `x` stays on
+`iadd_imm12*`. Test `pliron-clif-opt/tests/aarch64_addlsl1.rs`. Default on
+since 2026-12-26 (`PLIRON_A64_ADDLSL1=0` off): arrow exact
+`1.0903x -> 1.0827x` (`-1.05M` in `searcher_kind_neon`), 9/9 popular crates
+flat or better (`zstd`, `image`, `csv`, `ripgrep`, `rayon` all down),
+checksums equal.

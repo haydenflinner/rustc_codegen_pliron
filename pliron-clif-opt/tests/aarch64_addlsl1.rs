@@ -26,11 +26,6 @@ block0(v0: i64, v1: i64):
 }";
 
 fn compile_vcode(clif: &str) -> String {
-    if std::env::var_os("PLIRON_A64_ADDLSL1").is_none() {
-        // SAFETY: passing `PLIRON_A64_ADDLSL1=0` overrides this to verify
-        // the test fails without the transform.
-        unsafe { std::env::set_var("PLIRON_A64_ADDLSL1", "1"); }
-    }
     let mut b = settings::builder();
     b.set("opt_level", "speed").unwrap();
     let isa = cranelift_codegen::isa::lookup_by_name("aarch64-apple-darwin")
