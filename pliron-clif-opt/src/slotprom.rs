@@ -452,6 +452,321 @@ pub fn run_lt(
     n
 }
 
+/// `PLIRON_SLOT_SPLITBYTE`: decompose mixed-width plain integer loads/stores
+/// on small (2..=4 B) non-escaping, call-free `ExplicitSlot`s into uniform
+/// `i8` accesses so `slotprom` promotes every byte into SSA (e.g. Rust
+/// `Poll<Option<u8>>` / small-enum aggregates where tag writes are `i8`/`i16`
+/// and aggregate copies/reads are `i16`/`i32`). Restricting to `size <= 4`
+/// with narrow (`<= 2 B`) stores avoids splitting wide non-constant `i32`/`i64`
+/// payload stores + `load.i64` (e.g. `Option<[u8; 4]>`) into long byte-reassembly
+/// shift/or trees.
+///
+/// Little-endian byte composition (all supported targets are little-endian;
+/// explicit big-endian `MemFlags` are rejected). Only splits slots that have
+/// overlapping accesses not already promotable by `CONTAINER`, skips any
+/// access that anchors a lifetime `Kill`, and caps total added byte fields
+/// so `slotprom` never crosses `MAX_FIELDS`.
+fn split_mixed_byte_slots(
+    func: &mut Function,
+    webs: &Webs,
+    reach: &FxHashSet<Block>,
+    accs: &mut FxHashMap<StackSlot, Vec<Acc>>,
+    sync_calls: &FxHashMap<StackSlot, Vec<(Inst, i64, u64)>>,
+    kills: &[Kill],
+) {
+    // Upper bound on fields `slotprom` will already promote from other slots
+    // (counting both disjoint ranges and `CONTAINER` ranges) so splitting
+    // never pushes `fields.len()` over `MAX_FIELDS` and causes `slotprom` to
+    // bail out on the whole function.
+    let mut existing_est = 0usize;
+    for list in accs.values() {
+        let mut ranges: Vec<(i64, i64)> = Vec::new();
+        for a in list {
+            let rr = (a.off, a.bytes);
+            if !ranges.contains(&rr) {
+                ranges.push(rr);
+            }
+        }
+        for &(off, bytes) in &ranges {
+            let has_ov = ranges
+                .iter()
+                .any(|&(o2, b2)| (o2, b2) != (off, bytes) && o2 < off + bytes && off < o2 + b2);
+            if !has_ov {
+                existing_est += 1;
+            } else if *CONTAINER
+                && list.iter().all(|a| {
+                    let ov = (a.off, a.bytes) != (off, bytes)
+                        && a.off < off + bytes
+                        && off < a.off + a.bytes;
+                    !ov || (off <= a.off
+                        && a.off + a.bytes <= off + bytes
+                        && a.load
+                        && a.ty.is_some_and(|t| t.is_int()))
+                })
+            {
+                existing_est += 1;
+            }
+        }
+    }
+    if existing_est >= MAX_FIELDS {
+        return;
+    }
+
+    let mut cand_order: Vec<StackSlot> = Vec::new();
+    let mut cand_set: FxHashSet<StackSlot> = FxHashSet::default();
+    let mut added_bytes = 0usize;
+    for ss in func.sized_stack_slots.keys() {
+        let Some(list) = accs.get(&ss) else {
+            continue;
+        };
+        if sync_calls.contains_key(&ss) {
+            continue;
+        }
+        let size = i64::from(func.sized_stack_slots[ss].size);
+        if !(2..=4).contains(&size) {
+            continue;
+        }
+        // Every access on the slot must be a plain scalar integer load/store
+        // (`i8`/`i16`/`i32`), with stores at most 2 bytes wide so non-constant
+        // 32-bit payload stores are never byte-shredded and reassembled.
+        if !list.iter().all(|a| {
+            a.ty.is_some_and(|t| {
+                t.is_int() && !t.is_vector() && t != types::I128 && i64::from(t.bytes()) == a.bytes
+            }) && (a.load || a.bytes <= 2)
+        }) {
+            continue;
+        }
+        let mut ranges: Vec<(i64, i64)> = Vec::new();
+        for a in list {
+            let rr = (a.off, a.bytes);
+            if !ranges.contains(&rr) {
+                ranges.push(rr);
+            }
+        }
+        if !ranges.iter().any(|&(_, b)| b > 1) {
+            continue;
+        }
+        // Determine which ranges `CONTAINER` already handles so we only split
+        // slots that actually have unpromoted mixed-width overlaps.
+        let is_container = |off: i64, bytes: i64| -> bool {
+            *CONTAINER
+                && list.iter().all(|a| {
+                    let ov = (a.off, a.bytes) != (off, bytes)
+                        && a.off < off + bytes
+                        && off < a.off + a.bytes;
+                    !ov || (off <= a.off && a.off + a.bytes <= off + bytes && a.load)
+                })
+                && list
+                    .iter()
+                    .filter(|a| a.off == off && a.bytes == bytes)
+                    .all(|a| a.ty.is_some_and(|t| t.is_int() && i64::from(t.bytes()) == bytes))
+        };
+        let containers: Vec<(i64, i64)> = ranges
+            .iter()
+            .copied()
+            .filter(|&(off, bytes)| {
+                let has_ov = ranges.iter().any(|&(o2, b2)| {
+                    (o2, b2) != (off, bytes) && o2 < off + bytes && off < o2 + b2
+                });
+                has_ov && is_container(off, bytes)
+            })
+            .collect();
+        let has_unpromoted_overlap = ranges.iter().any(|&(off, bytes)| {
+            let has_ov = ranges
+                .iter()
+                .any(|&(o2, b2)| (o2, b2) != (off, bytes) && o2 < off + bytes && off < o2 + b2);
+            if !has_ov {
+                return false;
+            }
+            if containers.contains(&(off, bytes)) {
+                return false;
+            }
+            // Narrow load strictly inside a valid container is already promoted.
+            let covered_narrow_load = containers
+                .iter()
+                .any(|&(co, cb)| co <= off && off + bytes <= co + cb)
+                && list
+                    .iter()
+                    .filter(|a| a.off == off && a.bytes == bytes)
+                    .all(|a| a.load);
+            !covered_narrow_load
+        });
+        if !has_unpromoted_overlap {
+            continue;
+        }
+        let mut mask = 0u8;
+        for a in list {
+            for k in 0..a.bytes {
+                mask |= 1u8 << ((a.off + k) as u32);
+            }
+        }
+        let nbytes = mask.count_ones() as usize;
+        if added_bytes + nbytes > 24 || existing_est + added_bytes + nbytes > MAX_FIELDS {
+            continue;
+        }
+        added_bytes += nbytes;
+        cand_order.push(ss);
+        cand_set.insert(ss);
+    }
+    if cand_order.is_empty() {
+        return;
+    }
+
+    let kill_anchors: FxHashSet<Inst> = kills.iter().filter_map(|k| k.anchor).collect();
+    let mut rewrites: FxHashMap<StackSlot, Vec<Inst>> = FxHashMap::default();
+    let mut reject: FxHashSet<StackSlot> = FxHashSet::default();
+    for b in func.layout.blocks() {
+        if !reach.contains(&b) {
+            continue;
+        }
+        for i in func.layout.block_insts(b) {
+            match &func.dfg.insts[i] {
+                InstructionData::Load {
+                    opcode: Opcode::Load,
+                    arg,
+                    offset,
+                    ..
+                } => {
+                    let Some((ss, _)) = site(webs, func, i, b, *arg, *offset) else {
+                        continue;
+                    };
+                    if !cand_set.contains(&ss) {
+                        continue;
+                    }
+                    let rty = func.dfg.value_type(func.dfg.first_result(i));
+                    if rty.bytes() > 1 {
+                        let mf = func.dfg.insts[i].memflags_data(&func.dfg);
+                        if mf.is_none_or(|f| {
+                            f.explicit_endianness() == Some(cranelift_codegen::ir::Endianness::Big)
+                        }) || i32::from(*offset)
+                            .checked_add(rty.bytes() as i32 - 1)
+                            .is_none()
+                            || kill_anchors.contains(&i)
+                        {
+                            reject.insert(ss);
+                        } else {
+                            rewrites.entry(ss).or_default().push(i);
+                        }
+                    }
+                }
+                InstructionData::Store {
+                    opcode: Opcode::Store,
+                    args,
+                    offset,
+                    ..
+                } => {
+                    let Some((ss, _)) = site(webs, func, i, b, args[1], *offset) else {
+                        continue;
+                    };
+                    if !cand_set.contains(&ss) {
+                        continue;
+                    }
+                    let vty = func.dfg.value_type(args[0]);
+                    if vty.bytes() > 1 {
+                        let mf = func.dfg.insts[i].memflags_data(&func.dfg);
+                        if mf.is_none_or(|f| {
+                            f.explicit_endianness() == Some(cranelift_codegen::ir::Endianness::Big)
+                        }) || i32::from(*offset)
+                            .checked_add(vty.bytes() as i32 - 1)
+                            .is_none()
+                            || kill_anchors.contains(&i)
+                        {
+                            reject.insert(ss);
+                        } else {
+                            rewrites.entry(ss).or_default().push(i);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for ss in cand_order {
+        if reject.contains(&ss) {
+            continue;
+        }
+        let Some(insts) = rewrites.get(&ss) else {
+            continue;
+        };
+        for &i in insts {
+            match func.dfg.insts[i] {
+                InstructionData::Load {
+                    opcode: Opcode::Load,
+                    arg,
+                    offset,
+                    ..
+                } => {
+                    let Some(mflags) = func.dfg.insts[i].memflags_data(&func.dfg) else {
+                        continue;
+                    };
+                    let res = func.dfg.first_result(i);
+                    let rty = func.dfg.value_type(res);
+                    let bytes = rty.bytes() as usize;
+                    let addr = func.dfg.resolve_aliases(arg);
+                    let acc = {
+                        let mut pos = FuncCursor::new(func).at_inst(i);
+                        let b0 = pos.ins().load(types::I8, mflags, addr, offset);
+                        let mut acc = pos.ins().uextend(rty, b0);
+                        for k in 1..bytes {
+                            let off_k = Offset32::new(i32::from(offset) + k as i32);
+                            let bk = pos.ins().load(types::I8, mflags, addr, off_k);
+                            let ek = pos.ins().uextend(rty, bk);
+                            let sk = pos.ins().ishl_imm_u(ek, (k * 8) as i64);
+                            acc = pos.ins().bor(acc, sk);
+                        }
+                        acc
+                    };
+                    func.dfg.clear_results(i);
+                    func.dfg.change_to_alias(res, acc);
+                    func.layout.remove_inst(i);
+                }
+                InstructionData::Store {
+                    opcode: Opcode::Store,
+                    args,
+                    offset,
+                    ..
+                } => {
+                    let Some(mflags) = func.dfg.insts[i].memflags_data(&func.dfg) else {
+                        continue;
+                    };
+                    let val = func.dfg.resolve_aliases(args[0]);
+                    let addr = func.dfg.resolve_aliases(args[1]);
+                    let vty = func.dfg.value_type(val);
+                    let bytes = vty.bytes() as usize;
+                    {
+                        let mut pos = FuncCursor::new(func).at_inst(i);
+                        let b0 = pos.ins().ireduce(types::I8, val);
+                        pos.ins().store(mflags, b0, addr, offset);
+                        for k in 1..bytes {
+                            let shifted = pos.ins().ushr_imm_u(val, (k * 8) as i64);
+                            let bk = pos.ins().ireduce(types::I8, shifted);
+                            let off_k = Offset32::new(i32::from(offset) + k as i32);
+                            pos.ins().store(mflags, bk, addr, off_k);
+                        }
+                    }
+                    func.layout.remove_inst(i);
+                }
+                _ => {}
+            }
+        }
+        if let Some(list) = accs.get_mut(&ss) {
+            let mut expanded = Vec::with_capacity(list.len() * 2);
+            for a in list.iter() {
+                for k in 0..a.bytes {
+                    expanded.push(Acc {
+                        off: a.off + k,
+                        bytes: 1,
+                        ty: Some(types::I8),
+                        load: a.load,
+                    });
+                }
+            }
+            *list = expanded;
+        }
+    }
+}
+
 fn run_lt_inner(
     func: &mut Function,
     cfg: &ControlFlowGraph,
@@ -708,6 +1023,10 @@ fn run_lt_inner(
     accs.retain(|s, _| !bad.contains(s));
     if accs.is_empty() {
         return 0;
+    }
+
+    if pliron_cfg::env_is("PLIRON_SLOT_SPLITBYTE", "1") {
+        split_mixed_byte_slots(func, &webs, &reach, &mut accs, &sync_calls, kills);
     }
 
     // Split each slot's accesses into disjoint, uniformly-typed fields.
@@ -988,13 +1307,12 @@ fn run_lt_inner(
     let mut liveins: Vec<Vec<bool>> = Vec::new();
     let mut kept: Vec<usize> = Vec::new();
     for (fi, f) in fields.iter().enumerate() {
-        let ue = std::mem::take(&mut ues[fi]);
+        let mut livein = std::mem::take(&mut ues[fi]);
         let def = &defs[fi];
         // Backward-propagation worklist: a block is live-in when any
         // successor is, unless it stores the field itself. One visit per
         // edge — a chain CFG would otherwise cost a full block scan per
         // fixpoint round (O(blocks²) per field).
-        let mut livein = ue;
         let mut wl: Vec<u32> = Vec::new();
         for (ix, &x) in livein.iter().enumerate() {
             if x {

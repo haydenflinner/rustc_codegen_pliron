@@ -555,6 +555,28 @@ pub trait MachInst: Clone + Debug {
         None
     }
 
+    /// PLIRON (`PLIRON_X64_CAS_FLAGS`): effect of an emitted instruction on
+    /// the tracked CAS accumulator (`rax`) expected value.
+    fn cas_acc_effect(&self, _tracked: Option<(PReg, CasAccVal)>) -> CasAccEffect {
+        CasAccEffect::Clear
+    }
+
+    /// PLIRON (`PLIRON_X64_CAS_FLAGS`): returns whether a `FlagKind::Cmp`
+    /// `(key, a, b)` matches a tracked CAS `ZF`-only state `(sk, sa, sb, vm)`
+    /// (allowing symmetric operand order and `rm`/`mr` or `mi`/`mi_sxb` variants
+    /// of the exact same width).
+    fn cas_zf_cmp_matches(
+        _sk: u64,
+        _sa: PReg,
+        _sb: PReg,
+        _vm: u8,
+        _key: u64,
+        _a: PReg,
+        _b: PReg,
+    ) -> bool {
+        false
+    }
+
     /// PLIRON XZRFOLD: whether this instruction is a single-instruction
     /// integer-zero materialization whose result register the emission
     /// sweep may drop once every read of it has been rewritten to the
@@ -818,6 +840,39 @@ pub enum FlagKind {
     /// flag state unknowable (calls, block boundaries, terminators).
     /// Conservatively the default for every target and inst.
     Other,
+}
+
+/// PLIRON (`PLIRON_X64_CAS_FLAGS`): tracked expected value sitting in the CAS
+/// accumulator register (`rax`) before `lock cmpxchg`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CasAccVal {
+    /// Full-width copy from another GPR.
+    Reg(PReg),
+    /// Known 64-bit constant bit pattern.
+    Imm(u64),
+}
+
+/// PLIRON (`PLIRON_X64_CAS_FLAGS`): effect of an emitted instruction on the
+/// tracked CAS accumulator (`rax`) expected-value state.
+#[derive(Clone, Copy, Debug)]
+pub enum CasAccEffect {
+    /// Writes neither the accumulator nor the tracked source register.
+    Keep,
+    /// Sets `acc` to a copy of `src`.
+    SetReg(PReg, PReg),
+    /// Sets `acc` to a known 64-bit constant bit pattern.
+    SetImm(PReg, u64),
+    /// Executes `lock cmpxchg` on `acc`: sets `ZF = (old == expected)`.
+    Cas {
+        acc: PReg,
+        cmp_rm: u64,
+        test_tag: u64,
+        cmp_mi: u64,
+        valid_mask: u8,
+        width_bytes: u8,
+    },
+    /// Clobbers `acc` or tracked `src`, or has unknown register effects.
+    Clear,
 }
 
 /// PLIRON X64_TWOADDR: a conservative summary of how an instruction

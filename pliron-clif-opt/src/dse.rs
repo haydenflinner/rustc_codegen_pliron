@@ -120,8 +120,97 @@ fn rsub(v: &mut Ranges, o: i64, w: i64, room: usize) -> (bool, isize) {
 static PARTIAL: pliron_cfg::EnvMemo<bool> =
     pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_DSE_PARTIAL", "1"));
 
-/// `a ∩= b` on per-root range maps (entry-wise set intersection).
+/// `PLIRON_DSE_COV_MERGE=1` (opt-in): coalesce adjacent/overlapping ranges in
+/// `Demands::cov` (and intersect `cov` by interval overlap at merges) so
+/// consecutive narrower writes (`store.i64 +0; store.i64 +8`) cover an earlier
+/// wider store (`store.i8x16 +0`, e.g. `Option::take` followed by overwrite).
+static COV_MERGE: pliron_cfg::EnvMemo<bool> =
+    pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_DSE_COV_MERGE", "1"));
+
+/// Insert `[o, o+w)` into a sorted, disjoint `Ranges`, coalescing any
+/// overlapping or directly adjacent intervals (guarded against `i64` width
+/// overflow). Returns `(changed, signed_len_delta)`. Only adds a brand-new
+/// disjoint entry when `can_grow` is true.
+fn rput_coalesce(v: &mut Ranges, o: i64, w: i64, can_grow: bool) -> (bool, isize) {
+    if w <= 0 {
+        return (false, 0);
+    }
+    let (mut lo, mut hi) = (o as i128, o as i128 + w as i128);
+    let mut out = Ranges::new();
+    let mut placed = false;
+    let mut merged_any = false;
+    for &(o2, w2) in v.iter() {
+        let (lo2, hi2) = (o2 as i128, o2 as i128 + w2 as i128);
+        if hi2 < lo {
+            out.push((o2, w2));
+        } else if hi < lo2 {
+            if !placed {
+                out.push((lo as i64, (hi - lo) as i64));
+                placed = true;
+            }
+            out.push((o2, w2));
+        } else {
+            let nlo = lo.min(lo2);
+            let nhi = hi.max(hi2);
+            if nhi - nlo <= i64::MAX as i128 {
+                lo = nlo;
+                hi = nhi;
+                merged_any = true;
+            } else {
+                // Width would overflow `i64`; keep existing interval separate.
+                out.push((o2, w2));
+            }
+        }
+    }
+    if !placed {
+        if !merged_any && !can_grow {
+            return (false, 0);
+        }
+        out.push((lo as i64, (hi - lo) as i64));
+    } else if !merged_any && !can_grow {
+        return (false, 0);
+    }
+    if out == *v {
+        return (false, 0);
+    }
+    let delta = out.len() as isize - v.len() as isize;
+    *v = out;
+    (true, delta)
+}
+
+/// `a ∩= b` on per-root range maps (entry-wise set intersection, or interval
+/// intersection when `COV_MERGE` is enabled).
 fn isect(a: &mut PMap<Root, Ranges>, b: &PMap<Root, Ranges>) {
+    if *COV_MERGE {
+        a.intersect_with(b, |v, bv| {
+            let mut nv = Ranges::new();
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < v.len() && j < bv.len() {
+                let (o1, w1) = v[i];
+                let (o2, w2) = bv[j];
+                let (lo1, hi1) = (o1 as i128, o1 as i128 + w1 as i128);
+                let (lo2, hi2) = (o2 as i128, o2 as i128 + w2 as i128);
+                let lo = lo1.max(lo2);
+                let hi = hi1.min(hi2);
+                if lo < hi {
+                    nv.push((lo as i64, (hi - lo) as i64));
+                }
+                if hi1 <= hi2 {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            if nv.is_empty() {
+                Meet::Empty
+            } else if nv == *v {
+                Meet::Same
+            } else {
+                Meet::New(nv)
+            }
+        });
+        return;
+    }
     a.intersect_with(b, |v, bv| {
         if v.iter().all(|x| bv.binary_search(x).is_ok()) {
             return Meet::Same;
@@ -281,14 +370,20 @@ impl Demands {
             }
         }
         let mut cv = self.cov.get(&r).cloned();
-        if let Some(v) = cv.as_mut() {
-            let k = rkill(v, o, w);
-            self.ncov -= k;
-        }
-        if self.ncov < MAX_LOCS {
+        if *COV_MERGE {
             let v = cv.get_or_insert_with(Ranges::new);
-            if rput(v, o, w) {
-                self.ncov += 1;
+            let (_, delta) = rput_coalesce(v, o, w, self.ncov < MAX_LOCS);
+            self.ncov = (self.ncov as isize + delta).max(0) as usize;
+        } else {
+            if let Some(v) = cv.as_mut() {
+                let k = rkill(v, o, w);
+                self.ncov -= k;
+            }
+            if self.ncov < MAX_LOCS {
+                let v = cv.get_or_insert_with(Ranges::new);
+                if rput(v, o, w) {
+                    self.ncov += 1;
+                }
             }
         }
         // Write back only what changed, so an untouched entry stays shared.

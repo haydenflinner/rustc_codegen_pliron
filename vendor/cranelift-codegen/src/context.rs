@@ -9985,7 +9985,7 @@ impl Context {
     }
 
     fn shrink_split(&mut self, x64: bool) {
-        use crate::ir::{BlockArg, InstructionData, Opcode, Value};
+        use crate::ir::{BlockArg, InstBuilder, InstructionData, Opcode, Value};
         use crate::cursor::{Cursor, FuncCursor};
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         crate::machinst::vcode::PLIRON_SPLIT_BLOCK.with(|c| c.set(None));
@@ -10097,6 +10097,122 @@ impl Context {
                 self.loop_analysis.innermost_loop(sb).is_some()
             );
         }
+        let small_ret = |f: &crate::ir::Function, b: crate::ir::Block| {
+            f.layout.last_inst(b).is_some_and(|t| {
+                let op = f.dfg.insts[t].opcode();
+                op.is_return() || (sw_retcall && is_retcall(op))
+            }) && f.layout.block_insts(b).count() <= 4
+        };
+        static PREHEAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prehead_on = *PREHEAD.get_or_init(|| {
+            std::env::var("PLIRON_SHRINKWRAP_PREHEAD").as_deref() == Ok("1")
+        });
+        let mut created_prehead = false;
+        // PLIRON (`PLIRON_SHRINKWRAP_PREHEAD=1`, opt-in): when the NCD `sb` of
+        // frame-needing blocks is a loop header with outside non-back-edge
+        // entries (e.g. `if len == 0 { return; } for x in slice { call(x); }`),
+        // climbing out of the loop lands back on `entry` and forfeits
+        // shrink-wrapping. Split the outside entry edges into a dedicated
+        // preheader block `pre` (outside the loop) whenever `sb`'s region is
+        // already closed and avoided by a warm exit.
+        if prehead_on && sb != entry {
+            if let Some(mut top_lp) = self.loop_analysis.innermost_loop(sb) {
+                while let Some(p) = self.loop_analysis.loop_parent(top_lp) {
+                    top_lp = p;
+                }
+                if self.loop_analysis.loop_header(top_lp) == sb {
+                    let outside_preds: Vec<crate::flowgraph::BlockPredecessor> = self
+                        .cfg
+                        .pred_iter(sb)
+                        .filter(|p| !self.loop_analysis.is_in_loop(p.block, top_lp))
+                        .collect();
+                    let preds_ok = !outside_preds.is_empty()
+                        && outside_preds.iter().all(|p| {
+                            p.block != sb
+                                && matches!(
+                                    self.func.dfg.insts[p.inst],
+                                    InstructionData::Jump { .. } | InstructionData::Brif { .. }
+                                )
+                        });
+                    if preds_ok {
+                        // Verify `sb` is a closed region (modulo `small_ret`)
+                        // and has a non-cold exit avoiding `sb` BEFORE mutating
+                        // the CFG so we never leave unused preheaders behind.
+                        let mut seen: crate::FxHashSet<crate::ir::Block> =
+                            crate::FxHashSet::default();
+                        let mut wl: Vec<crate::ir::Block> = self.cfg.succ_iter(sb).collect();
+                        let mut closed = true;
+                        while let Some(b) = wl.pop() {
+                            if !seen.insert(b) {
+                                continue;
+                            }
+                            if !self.domtree.block_dominates(sb, b) {
+                                if small_ret(&self.func, b) {
+                                    continue;
+                                }
+                                closed = false;
+                                break;
+                            }
+                            wl.extend(self.cfg.succ_iter(b));
+                        }
+                        let is_ret = |b: crate::ir::Block| {
+                            self.func.layout.last_inst(b).is_some_and(|t| {
+                                let op = self.func.dfg.insts[t].opcode();
+                                op.is_return() || (sw_retcall && is_retcall(op))
+                            })
+                        };
+                        let warm_exit = closed
+                            && self.func.layout.blocks().any(|b| {
+                                !self.domtree.block_dominates(sb, b)
+                                    && !self.func.layout.is_cold(b)
+                                    && (is_ret(b)
+                                        || self
+                                            .cfg
+                                            .succ_iter(b)
+                                            .any(|s| s != sb && is_ret(s)))
+                            });
+                        if warm_exit {
+                            let pre = self.func.dfg.make_block();
+                            self.func.layout.insert_block(pre, sb);
+                            let param_tys: Vec<crate::ir::Type> = self
+                                .func
+                                .dfg
+                                .block_params(sb)
+                                .iter()
+                                .map(|&p| self.func.dfg.value_type(p))
+                                .collect();
+                            let pre_args: Vec<BlockArg> = param_tys
+                                .into_iter()
+                                .map(|ty| BlockArg::Value(self.func.dfg.append_block_param(pre, ty)))
+                                .collect();
+                            {
+                                let mut pos = FuncCursor::new(&mut self.func).at_bottom(pre);
+                                pos.ins().jump(sb, &pre_args);
+                            }
+                            for p in outside_preds {
+                                let dfg = &mut self.func.dfg;
+                                for bc in dfg.insts[p.inst].branch_destination_mut(
+                                    &mut dfg.jump_tables,
+                                    &mut dfg.exception_tables,
+                                ) {
+                                    if bc.block(&dfg.value_lists) == sb {
+                                        bc.set_block(pre, &mut dfg.value_lists);
+                                    }
+                                }
+                            }
+                            self.compute_cfg();
+                            self.compute_domtree();
+                            self.compute_loop_analysis();
+                            sb = pre;
+                            created_prehead = true;
+                            if dbg {
+                                eprintln!("shrink_split: created preheader {pre} for loop header");
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Out of loops: the save runs once, before the outermost loop.
         while sb != entry && self.loop_analysis.innermost_loop(sb).is_some() {
             match self.domtree.idom(sb) {
@@ -10109,12 +10225,6 @@ impl Context {
         // value used past S's region stays live across S's calls and keeps
         // its callee-saved register from the entry on (pulldown's
         // `scan_nextline`: the end pointer, used after the SIMD loop rejoins).
-        let small_ret = |f: &crate::ir::Function, b: crate::ir::Block| {
-            f.layout.last_inst(b).is_some_and(|t| {
-                let op = f.dfg.insts[t].opcode();
-                op.is_return() || (sw_retcall && is_retcall(op))
-            }) && f.layout.block_insts(b).count() <= 4
-        };
         let mut climbs = 0;
         loop {
             if sb == entry || climbs > 32 {
@@ -10290,7 +10400,19 @@ impl Context {
         if dbg {
             eprintln!("shrink_split: {} live-ins into {sb}", liveins.len());
         }
-        if liveins.is_empty() || liveins.len() > max_livein {
+        let is_konst = |v: Value| match self.func.dfg.value_def(v) {
+            crate::ir::ValueDef::Result(i, _) => matches!(
+                self.func.dfg.insts[i].opcode(),
+                Opcode::Iconst | Opcode::F32const | Opcode::F64const
+            ),
+            _ => false,
+        };
+        let eff_liveins = if prehead_on {
+            liveins.iter().filter(|&&v| !is_konst(v)).count()
+        } else {
+            liveins.len()
+        };
+        if (liveins.is_empty() && !created_prehead) || eff_liveins > max_livein {
             return;
         }
         crate::machinst::vcode::PLIRON_SPLIT_BLOCK.with(|c| c.set(Some(sb)));

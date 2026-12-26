@@ -1728,46 +1728,52 @@ impl asm::RegisterVisitor<external::CraneliftRegisters> for FrameFreeScan {
 fn external_frame_free(inst: &external::AsmInst) -> bool {
     use asm::inst::Inst as I;
     // Simple atomic RMW/exchange forms are ordinary external-assembler
-    // instructions on x64. Keep them frame-required just like the larger CAS
-    // pseudo-instructions; the mnemonic printer hides the LOCK prefix for
-    // those forms, so they cannot be separated from normal ALU instructions
-    // by spelling. `xchg` with a memory operand is implicitly locking.
-    if matches!(
-        inst,
-        I::lock_addb_mr(_)
-            | I::lock_addw_mr(_)
-            | I::lock_addl_mr(_)
-            | I::lock_addq_mr(_)
-            | I::lock_subb_mr(_)
-            | I::lock_subw_mr(_)
-            | I::lock_subl_mr(_)
-            | I::lock_subq_mr(_)
-            | I::lock_andb_mr(_)
-            | I::lock_andw_mr(_)
-            | I::lock_andl_mr(_)
-            | I::lock_andq_mr(_)
-            | I::lock_orb_mr(_)
-            | I::lock_orw_mr(_)
-            | I::lock_orl_mr(_)
-            | I::lock_orq_mr(_)
-            | I::lock_xorb_mr(_)
-            | I::lock_xorw_mr(_)
-            | I::lock_xorl_mr(_)
-            | I::lock_xorq_mr(_)
-            | I::lock_xaddb_mr(_)
-            | I::lock_xaddw_mr(_)
-            | I::lock_xaddl_mr(_)
-            | I::lock_xaddq_mr(_)
-            | I::lock_cmpxchgb_mr(_)
-            | I::lock_cmpxchgw_mr(_)
-            | I::lock_cmpxchgl_mr(_)
-            | I::lock_cmpxchgq_mr(_)
-            | I::lock_cmpxchg16b_m(_)
-            | I::xchgb_rm(_)
-            | I::xchgw_rm(_)
-            | I::xchgl_rm(_)
-            | I::xchgq_rm(_)
-    ) {
+    // instructions on x64. By default keep them frame-required just like the
+    // larger CAS pseudo-instructions (`lock_cmpxchg16b_m` always stays
+    // frame-required). Under opt-in `PLIRON_X64_ATOMFREE=1`, let single-insn
+    // `lock_*`/`xchg` forms fall through to `FrameFreeScan` + `ra.inst_allocs`
+    // so leaf/fast-path atomic functions can shrink-wrap.
+    if matches!(inst, I::lock_cmpxchg16b_m(_)) {
+        return false;
+    }
+    let atomfree = std::env::var("PLIRON_X64_ATOMFREE").as_deref() == Ok("1");
+    if !atomfree
+        && matches!(
+            inst,
+            I::lock_addb_mr(_)
+                | I::lock_addw_mr(_)
+                | I::lock_addl_mr(_)
+                | I::lock_addq_mr(_)
+                | I::lock_subb_mr(_)
+                | I::lock_subw_mr(_)
+                | I::lock_subl_mr(_)
+                | I::lock_subq_mr(_)
+                | I::lock_andb_mr(_)
+                | I::lock_andw_mr(_)
+                | I::lock_andl_mr(_)
+                | I::lock_andq_mr(_)
+                | I::lock_orb_mr(_)
+                | I::lock_orw_mr(_)
+                | I::lock_orl_mr(_)
+                | I::lock_orq_mr(_)
+                | I::lock_xorb_mr(_)
+                | I::lock_xorw_mr(_)
+                | I::lock_xorl_mr(_)
+                | I::lock_xorq_mr(_)
+                | I::lock_xaddb_mr(_)
+                | I::lock_xaddw_mr(_)
+                | I::lock_xaddl_mr(_)
+                | I::lock_xaddq_mr(_)
+                | I::lock_cmpxchgb_mr(_)
+                | I::lock_cmpxchgw_mr(_)
+                | I::lock_cmpxchgl_mr(_)
+                | I::lock_cmpxchgq_mr(_)
+                | I::xchgb_rm(_)
+                | I::xchgw_rm(_)
+                | I::xchgl_rm(_)
+                | I::xchgq_rm(_)
+        )
+    {
         return false;
     }
     let mnemonic = inst.mnemonic();
@@ -2599,6 +2605,274 @@ impl MachInst for Inst {
             }
             _ => None,
         }
+    }
+
+    fn cas_acc_effect(&self, tracked: Option<(PReg, CasAccVal)>) -> CasAccEffect {
+        use asm::inst::Inst as I;
+        let rax = PReg::from(regs::rax().to_real_reg().unwrap());
+        let to_preg = |r: Reg| -> Option<PReg> { r.to_real_reg().map(PReg::from) };
+        let clobbers_tracked = |dst: PReg| -> bool {
+            if dst == rax {
+                return true;
+            }
+            matches!(tracked, Some((_, CasAccVal::Reg(s))) if s == dst)
+        };
+        match self {
+            Inst::DummyUse { .. }
+            | Inst::Unwind { .. }
+            | Inst::SequencePoint
+            | Inst::XmmZeros { .. }
+            | Inst::XmmCmove { .. } => CasAccEffect::Keep,
+            Inst::GprZeros { dst } => {
+                let Some(d) = to_preg(dst.to_reg().to_reg()) else {
+                    return CasAccEffect::Clear;
+                };
+                if d == rax {
+                    CasAccEffect::SetImm(rax, 0)
+                } else if clobbers_tracked(d) {
+                    CasAccEffect::Clear
+                } else {
+                    CasAccEffect::Keep
+                }
+            }
+            Inst::LabelAddress { dst, .. } | Inst::LoadExtName { dst, .. } => {
+                match to_preg(*dst.to_reg()) {
+                    Some(d) if !clobbers_tracked(d) => CasAccEffect::Keep,
+                    _ => CasAccEffect::Clear,
+                }
+            }
+            Inst::External { inst } => match inst {
+                I::lock_cmpxchgq_mr(_) => CasAccEffect::Cas {
+                    acc: rax,
+                    cmp_rm: 0x01,
+                    test_tag: 0x09,
+                    cmp_mi: 0x11,
+                    valid_mask: XF_ZF,
+                    width_bytes: 8,
+                },
+                I::lock_cmpxchgl_mr(_) => CasAccEffect::Cas {
+                    acc: rax,
+                    cmp_rm: 0x02,
+                    test_tag: 0x0a,
+                    cmp_mi: 0x12,
+                    valid_mask: XF_ZF,
+                    width_bytes: 4,
+                },
+                I::lock_cmpxchgw_mr(_) => CasAccEffect::Cas {
+                    acc: rax,
+                    cmp_rm: 0x03,
+                    test_tag: 0x0b,
+                    cmp_mi: 0x13,
+                    valid_mask: XF_ZF,
+                    width_bytes: 2,
+                },
+                I::lock_cmpxchgb_mr(_) => CasAccEffect::Cas {
+                    acc: rax,
+                    cmp_rm: 0x04,
+                    test_tag: 0x0c,
+                    cmp_mi: 0x14,
+                    valid_mask: XF_ZF,
+                    width_bytes: 1,
+                },
+                I::movq_mr(asm::inst::movq_mr {
+                    rm64: asm::GprMem::Gpr(dst),
+                    r64,
+                }) => {
+                    let (Some(d), Some(s)) = (to_preg(*dst.to_reg()), to_preg(r64.as_ref().to_reg()))
+                    else {
+                        return CasAccEffect::Clear;
+                    };
+                    if d == rax {
+                        CasAccEffect::SetReg(rax, s)
+                    } else if clobbers_tracked(d) {
+                        CasAccEffect::Clear
+                    } else {
+                        CasAccEffect::Keep
+                    }
+                }
+                I::movq_rm(asm::inst::movq_rm {
+                    r64,
+                    rm64: asm::GprMem::Gpr(src),
+                }) => {
+                    let (Some(d), Some(s)) =
+                        (to_preg(*r64.as_ref().to_reg()), to_preg(src.to_reg()))
+                    else {
+                        return CasAccEffect::Clear;
+                    };
+                    if d == rax {
+                        CasAccEffect::SetReg(rax, s)
+                    } else if clobbers_tracked(d) {
+                        CasAccEffect::Clear
+                    } else {
+                        CasAccEffect::Keep
+                    }
+                }
+                I::movl_oi(i) => {
+                    let Some(d) = to_preg(*i.r32.as_ref().to_reg()) else {
+                        return CasAccEffect::Clear;
+                    };
+                    if d == rax {
+                        CasAccEffect::SetImm(rax, u64::from(i.imm32.value()))
+                    } else if clobbers_tracked(d) {
+                        CasAccEffect::Clear
+                    } else {
+                        CasAccEffect::Keep
+                    }
+                }
+                I::movq_mi_sxl(i) => match &i.rm64 {
+                    asm::GprMem::Gpr(dst) => {
+                        let Some(d) = to_preg(*dst.to_reg()) else {
+                            return CasAccEffect::Clear;
+                        };
+                        if d == rax {
+                            CasAccEffect::SetImm(rax, (i.imm32.value() as i64) as u64)
+                        } else if clobbers_tracked(d) {
+                            CasAccEffect::Clear
+                        } else {
+                            CasAccEffect::Keep
+                        }
+                    }
+                    asm::GprMem::Mem(_) => CasAccEffect::Keep,
+                },
+                I::movabsq_oi(i) => {
+                    let Some(d) = to_preg(*i.r64.as_ref().to_reg()) else {
+                        return CasAccEffect::Clear;
+                    };
+                    if d == rax {
+                        CasAccEffect::SetImm(rax, i.imm64.value())
+                    } else if clobbers_tracked(d) {
+                        CasAccEffect::Clear
+                    } else {
+                        CasAccEffect::Keep
+                    }
+                }
+                I::xorl_rm(i) => {
+                    let Some(d) = to_preg(i.r32.as_ref().write.to_reg().to_reg()) else {
+                        return CasAccEffect::Clear;
+                    };
+                    let self_xor = matches!(
+                        &i.rm32,
+                        asm::GprMem::Gpr(src) if to_preg(src.to_reg()) == Some(d)
+                    );
+                    if self_xor && d == rax {
+                        CasAccEffect::SetImm(rax, 0)
+                    } else if clobbers_tracked(d) {
+                        CasAccEffect::Clear
+                    } else {
+                        CasAccEffect::Keep
+                    }
+                }
+                other => {
+                    let mn = other.mnemonic();
+                    let mn = mn.as_ref();
+                    if mn.starts_with("call")
+                        || mn.starts_with("ret")
+                        || mn.starts_with("jmp")
+                        || mn.starts_with("j")
+                        || mn.starts_with("xchg")
+                        || mn.starts_with("cmpxchg")
+                        || mn.starts_with("lock")
+                    {
+                        return CasAccEffect::Clear;
+                    }
+                    struct WriteScan {
+                        rax: PReg,
+                        src: Option<PReg>,
+                        clobbered: bool,
+                    }
+                    impl WriteScan {
+                        fn chk(&mut self, r: Reg) {
+                            match r.to_real_reg().map(PReg::from) {
+                                Some(p) if p == self.rax || Some(p) == self.src => {
+                                    self.clobbered = true;
+                                }
+                                None => self.clobbered = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    impl asm::RegisterVisitor<external::CraneliftRegisters> for WriteScan {
+                        fn read_gpr(&mut self, _reg: &mut Gpr) {}
+                        fn read_write_gpr(&mut self, reg: &mut external::PairedGpr) {
+                            self.chk(reg.write.to_reg().to_reg());
+                        }
+                        fn write_gpr(&mut self, reg: &mut WritableGpr) {
+                            self.chk(reg.to_reg().to_reg());
+                        }
+                        fn fixed_read_gpr(&mut self, _reg: &mut Gpr, _enc: u8) {}
+                        fn fixed_read_write_gpr(&mut self, reg: &mut external::PairedGpr, _enc: u8) {
+                            self.chk(reg.write.to_reg().to_reg());
+                        }
+                        fn fixed_write_gpr(&mut self, reg: &mut WritableGpr, _enc: u8) {
+                            self.chk(reg.to_reg().to_reg());
+                        }
+                        fn read_xmm(&mut self, _reg: &mut Xmm) {}
+                        fn read_write_xmm(&mut self, _reg: &mut external::PairedXmm) {}
+                        fn write_xmm(&mut self, _reg: &mut WritableXmm) {}
+                        fn fixed_read_xmm(&mut self, _reg: &mut Xmm, _enc: u8) {}
+                        fn fixed_read_write_xmm(&mut self, _reg: &mut external::PairedXmm, _enc: u8) {}
+                        fn fixed_write_xmm(&mut self, _reg: &mut WritableXmm, _enc: u8) {}
+                    }
+                    let mut copy = other.clone();
+                    let mut scan = WriteScan {
+                        rax,
+                        src: match tracked {
+                            Some((_, CasAccVal::Reg(s))) => Some(s),
+                            _ => None,
+                        },
+                        clobbered: false,
+                    };
+                    copy.visit(&mut scan);
+                    if scan.clobbered {
+                        CasAccEffect::Clear
+                    } else {
+                        CasAccEffect::Keep
+                    }
+                }
+            },
+            _ => CasAccEffect::Clear,
+        }
+    }
+
+    fn cas_zf_cmp_matches(
+        sk: u64,
+        sa: PReg,
+        sb: PReg,
+        vm: u8,
+        key: u64,
+        a: PReg,
+        b: PReg,
+    ) -> bool {
+        if vm != XF_ZF {
+            return false;
+        }
+        let stag = sk & 0xff;
+        let ktag = key & 0xff;
+        // 1. Reg-reg `cmp` (64/32/16/8-bit: `rm` 0x01..=0x04, `mr` 0x05..=0x08).
+        // `ZF` (`a == b`) is symmetric in operands and encoding direction.
+        if (0x01..=0x04).contains(&stag) {
+            return (ktag == stag || ktag == stag + 4)
+                && ((sa == a && sb == b) || (sa == b && sb == a));
+        }
+        // 2. Zero expected (`test` 0x09..=0x0c): also matches `cmp $0` (`mi`/`mi_sxb`).
+        if (0x09..=0x0c).contains(&stag) {
+            if sa != a || sb != b {
+                return false;
+            }
+            if key == sk {
+                return true;
+            }
+            let mi = stag + 8; // 0x11..=0x14
+            return (key >> 8) == 0 && (ktag == mi || (stag <= 0x0b && ktag == mi + 4));
+        }
+        // 3. Immediate expected (`cmp_mi` 0x11..=0x14): also matches `cmp_mi_sxb` (+4).
+        if (0x11..=0x14).contains(&stag) {
+            return sa == a
+                && sb == b
+                && (key >> 8) == (sk >> 8)
+                && (ktag == stag || (stag <= 0x13 && ktag == stag + 4));
+        }
+        false
     }
 
     fn flag_reads_exact(&self) -> Option<u8> {

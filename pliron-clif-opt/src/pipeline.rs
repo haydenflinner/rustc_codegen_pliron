@@ -7053,6 +7053,17 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
         },
+        // Early dead copy-of-uninit removal (`PLIRON_UNINITCOPY_EARLY=1`,
+        // opt-in): erase `store(load(uninit_slot), dst)` before `slotprom`
+        // promotes unwritten slot slices into live loop-carried `iconst 0`
+        // block params (Rust async coroutine temporaries).
+        step(
+            "uninitcopy0",
+            "uninitcopy",
+            Gate::OptIn("PLIRON_UNINITCOPY_EARLY"),
+            s_uninitcopy,
+        )
+        .needs(shape::SLOT),
         // Stack-slot SSA promotion before the loop passes so the promoted
         // fields are loop-carried SSA values indvars/licm/bcheck can see.
         step(

@@ -4768,6 +4768,292 @@ pub fn fusechains(func: &mut Function) -> usize {
     n
 }
 
+/// `PLIRON_EDGEARG_EQ`: propagate branch-edge equalities into `brif` edge
+/// arguments so `webmerge` can collapse redundant merge params (e.g. Rust
+/// `Drain`/`IntoIter` drop loops where `end = base + len`, the empty edge
+/// `len == 0` passes `base`, and the loop exit edge `cur == end` passes `cur`).
+///
+/// Linear over blocks/edges (`target` pred checks capped at 16 preds):
+/// 1. Direct equality: on the equal edge of `brif (icmp eq/ne x, y)`, replace
+///    arg `x -> y` when `y` dominates both the branch block and `target`, and
+///    either `x` does not dominate `target` or another edge into `target`
+///    already passes `y` in the same param slot.
+/// 2. Zero-offset identity: on an edge where `k == 0` (from `icmp eq/ne k, 0`
+///    or bare `brif k`'s else-edge), replace arg `a -> s` when another edge
+///    into `target` already passes `s` in that slot, `s` is `iadd(k, a)` /
+///    `iadd(a, k)` / `isub(a, k)`, and `s` dominates both the branch block
+///    and `target`.
+fn edgearg_eq(func: &mut Function, wctx: &WmCtx) -> usize {
+    const MAX_PREDS: usize = 16;
+    let dom = &wctx.dom;
+    let edges = &wctx.edges;
+
+    let dom_val = |func: &Function, v: Value, blk: Block| -> bool {
+        let v = func.dfg.resolve_aliases(v);
+        match func.dfg.value_def(v) {
+            ValueDef::Result(inst, _) => func
+                .layout
+                .inst_block(inst)
+                .is_some_and(|db| dom.block_dominates(db, blk)),
+            ValueDef::Param(pb, _) => dom.block_dominates(pb, blk),
+            ValueDef::Union(..) => false,
+        }
+    };
+    let is_zero = |func: &Function, v: Value| -> bool {
+        let v = func.dfg.resolve_aliases(v);
+        matches!(
+            func.dfg.value_def(v),
+            ValueDef::Result(i, _)
+                if matches!(
+                    func.dfg.insts[i],
+                    InstructionData::UnaryImm {
+                        opcode: Opcode::Iconst,
+                        imm,
+                    } if imm.bits() == 0
+                )
+        )
+    };
+    let other_edge_passes = |func: &Function, target: Block, term: Inst, d_self: usize, slot: usize, cand: Value| -> bool {
+        let Some(es) = edges.get(&target) else {
+            return false;
+        };
+        if es.len() > MAX_PREDS {
+            return false;
+        }
+        es.iter().any(|&(ei, ed)| {
+            if ei == term && ed == d_self {
+                return false;
+            }
+            let bc = func.dfg.insts[ei]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)[ed];
+            matches!(
+                bc.args(&func.dfg.value_lists).nth(slot),
+                Some(BlockArg::Value(v)) if func.dfg.resolve_aliases(v) == cand
+            )
+        })
+    };
+
+    let blocks: Vec<Block> = func.layout.blocks().collect();
+    let mut n = 0usize;
+
+    // Pass 1: direct `x == y` substitution on equal edges.
+    for &b in &blocks {
+        let Some(term) = func.layout.last_inst(b) else {
+            continue;
+        };
+        let InstructionData::Brif { arg, blocks: dests, .. } = func.dfg.insts[term] else {
+            continue;
+        };
+        let c = func.dfg.resolve_aliases(arg);
+        let ValueDef::Result(ci, _) = func.dfg.value_def(c) else {
+            continue;
+        };
+        let (eq_idx, x, y) = match func.dfg.insts[ci] {
+            InstructionData::IntCompare {
+                cond: IntCC::Equal,
+                args: [a, b],
+                ..
+            } => (0usize, func.dfg.resolve_aliases(a), func.dfg.resolve_aliases(b)),
+            InstructionData::IntCompare {
+                cond: IntCC::NotEqual,
+                args: [a, b],
+                ..
+            } => (1usize, func.dfg.resolve_aliases(a), func.dfg.resolve_aliases(b)),
+            _ => continue,
+        };
+        if x == y {
+            continue;
+        }
+        let bc = dests[eq_idx];
+        let target = bc.block(&func.dfg.value_lists);
+        if func.dfg.num_block_params(target) == 0 {
+            continue;
+        }
+        let orig: Vec<BlockArg> = bc.args(&func.dfg.value_lists).collect();
+        let mut updated = orig.clone();
+        let mut changed = false;
+        let dom_xb = dom_val(func, x, b);
+        let dom_yb = dom_val(func, y, b);
+        let dom_xt = dom_val(func, x, target);
+        let dom_yt = dom_val(func, y, target);
+        for (slot, ba) in orig.iter().enumerate() {
+            let BlockArg::Value(v) = *ba else { continue };
+            let rv = func.dfg.resolve_aliases(v);
+            if rv == x
+                && dom_yb
+                && dom_yt
+                && (!dom_xt || other_edge_passes(func, target, term, eq_idx, slot, y))
+            {
+                updated[slot] = BlockArg::Value(y);
+                changed = true;
+            } else if rv == y
+                && dom_xb
+                && dom_xt
+                && (!dom_yt || other_edge_passes(func, target, term, eq_idx, slot, x))
+            {
+                updated[slot] = BlockArg::Value(x);
+                changed = true;
+            }
+        }
+        if changed {
+            let nc = BlockCall::new(target, updated, &mut func.dfg.value_lists);
+            let dfg = &mut func.dfg;
+            dfg.insts[term]
+                .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
+                [eq_idx] = nc;
+            n += 1;
+        }
+    }
+
+    // Pass 2: `k == 0` additive identity (`a` -> `iadd(k, a)` / `iadd(a, k)` /
+    // `isub(a, k)`) when another incoming edge of `target` already passes that
+    // sum/diff in the same param slot.
+    for &b in &blocks {
+        let Some(term) = func.layout.last_inst(b) else {
+            continue;
+        };
+        let InstructionData::Brif { arg, blocks: dests, .. } = func.dfg.insts[term] else {
+            continue;
+        };
+        let c = func.dfg.resolve_aliases(arg);
+        let (eq_idx, k) = match func.dfg.value_def(c) {
+            ValueDef::Result(ci, _) => match func.dfg.insts[ci] {
+                InstructionData::IntCompare {
+                    cond: IntCC::Equal,
+                    args: [a, b],
+                    ..
+                } => {
+                    if is_zero(func, b) {
+                        (0usize, func.dfg.resolve_aliases(a))
+                    } else if is_zero(func, a) {
+                        (0usize, func.dfg.resolve_aliases(b))
+                    } else {
+                        continue;
+                    }
+                }
+                InstructionData::IntCompare {
+                    cond: IntCC::NotEqual,
+                    args: [a, b],
+                    ..
+                } => {
+                    if is_zero(func, b) {
+                        (1usize, func.dfg.resolve_aliases(a))
+                    } else if is_zero(func, a) {
+                        (1usize, func.dfg.resolve_aliases(b))
+                    } else {
+                        continue;
+                    }
+                }
+                _ => (1usize, c),
+            },
+            _ => (1usize, c),
+        };
+        let bc = dests[eq_idx];
+        let target = bc.block(&func.dfg.value_lists);
+        if func.dfg.num_block_params(target) == 0 {
+            continue;
+        }
+        let Some(es) = edges.get(&target) else {
+            continue;
+        };
+        if es.len() < 2 || es.len() > MAX_PREDS {
+            continue;
+        }
+        let orig: Vec<BlockArg> = bc.args(&func.dfg.value_lists).collect();
+        let mut updated = orig.clone();
+        let mut changed = false;
+        for (slot, ba) in orig.iter().enumerate() {
+            let BlockArg::Value(v) = *ba else { continue };
+            let a = func.dfg.resolve_aliases(v);
+            let mut replacement = None;
+            for &(ei, ed) in es {
+                if ei == term && ed == eq_idx {
+                    continue;
+                }
+                let obc = func.dfg.insts[ei]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)[ed];
+                let Some(BlockArg::Value(ov)) = obc.args(&func.dfg.value_lists).nth(slot) else {
+                    continue;
+                };
+                let s = func.dfg.resolve_aliases(ov);
+                if s == a {
+                    continue;
+                }
+                let ValueDef::Result(si, _) = func.dfg.value_def(s) else {
+                    continue;
+                };
+                let zero_when_k = |v: Value| -> bool {
+                    if v == k {
+                        return true;
+                    }
+                    let ValueDef::Result(vi, _) = func.dfg.value_def(v) else {
+                        return false;
+                    };
+                    match func.dfg.insts[vi] {
+                        InstructionData::Binary {
+                            opcode: Opcode::Ishl | Opcode::Imul,
+                            args: [x, y],
+                        } => {
+                            let (rx, ry) = (
+                                func.dfg.resolve_aliases(x),
+                                func.dfg.resolve_aliases(y),
+                            );
+                            rx == k || (func.dfg.insts[vi].opcode() == Opcode::Imul && ry == k)
+                        }
+                        InstructionData::Unary {
+                            opcode: Opcode::Uextend | Opcode::Sextend,
+                            arg: x,
+                        } => func.dfg.resolve_aliases(x) == k,
+                        _ => false,
+                    }
+                };
+                let matches_id = match func.dfg.insts[si] {
+                    InstructionData::Binary {
+                        opcode: Opcode::Iadd,
+                        args: [lhs, rhs],
+                    } => {
+                        let (l, r) = (
+                            func.dfg.resolve_aliases(lhs),
+                            func.dfg.resolve_aliases(rhs),
+                        );
+                        (zero_when_k(l) && r == a) || (l == a && zero_when_k(r))
+                    }
+                    InstructionData::Binary {
+                        opcode: Opcode::Isub,
+                        args: [lhs, rhs],
+                    } => {
+                        func.dfg.resolve_aliases(lhs) == a
+                            && zero_when_k(func.dfg.resolve_aliases(rhs))
+                    }
+                    _ => false,
+                };
+                if matches_id
+                    && func.dfg.value_type(s) == func.dfg.value_type(a)
+                    && dom_val(func, s, b)
+                    && dom_val(func, s, target)
+                {
+                    replacement = Some(s);
+                    break;
+                }
+            }
+            if let Some(s) = replacement {
+                updated[slot] = BlockArg::Value(s);
+                changed = true;
+            }
+        }
+        if changed {
+            let nc = BlockCall::new(target, updated, &mut func.dfg.value_lists);
+            let dfg = &mut func.dfg;
+            dfg.insts[term]
+                .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
+                [eq_idx] = nc;
+            n += 1;
+        }
+    }
+
+    n
+}
+
 /// Block params that receive the same value on every incoming edge are
 /// pure copy overhead: regalloc materializes a parallel copy per arg on
 /// each conditional pred (that's most of the `mov;b` edge-split blocks).
@@ -4793,6 +5079,9 @@ pub fn sameargs(func: &mut Function) -> (usize, FxHashMap<Value, Value>) {
     // rather than per call.
     let mut wctx = WmCtx::new(func);
     wctx.keep_count = pliron_cfg::pass_enabled("PLIRON_WM_KEEPCOUNT");
+    if pliron_cfg::env_is("PLIRON_EDGEARG_EQ", "1") {
+        n += edgearg_eq(func, &wctx);
+    }
     // A round's merges rebind only values inside the merged blocks'
     // dominated regions — the next round's scan is confined to those
     // regions plus their out-edge targets (`merge_dirty`).

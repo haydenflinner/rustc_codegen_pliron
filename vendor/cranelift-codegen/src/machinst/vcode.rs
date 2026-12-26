@@ -3216,6 +3216,11 @@ impl<I: VCodeInst> VCode<I> {
         // intervening `lea`s from shrinking to flag-clobbering `add` when a
         // matching `test` ahead can be elided safely for its flag consumers.
         let alu_zf_flags = std::env::var("PLIRON_X64_ALU_ZF_FLAGS").as_deref() != Ok("0");
+        // PLIRON (`PLIRON_X64_CAS_FLAGS=1`, opt-in): track `rax` expected value
+        // into `lock cmpxchg` and elide a redundant following `cmp`/`test` when
+        // every reachable consumer reads only `ZF`.
+        let cas_flags = std::env::var("PLIRON_X64_CAS_FLAGS").as_deref() == Ok("1");
+        let cas_acc = std::cell::Cell::new(None::<(PReg, CasAccVal)>);
         let flag_state = std::cell::Cell::new(None::<(u64, PReg, PReg, u8)>);
         // PLIRON FLAGX (`PLIRON_FLAGX=1` opt-in): propagate the tracked
         // compare — plus the flag bits a conditional predecessor's edge
@@ -4012,6 +4017,7 @@ impl<I: VCodeInst> VCode<I> {
                 // block boundary — another pred may enter without having
                 // emitted the tracked compare.
                 flag_state.set(None);
+                cas_acc.set(None);
                 continue;
             }
 
@@ -4269,6 +4275,68 @@ impl<I: VCodeInst> VCode<I> {
                             flag_known.set((0, 0));
                         }
                     }
+                    if cas_flags {
+                        match inst.cas_acc_effect(cas_acc.get()) {
+                            CasAccEffect::Keep => {}
+                            CasAccEffect::SetReg(acc, src) => {
+                                if acc != src {
+                                    cas_acc.set(Some((acc, CasAccVal::Reg(src))));
+                                }
+                            }
+                            CasAccEffect::SetImm(acc, bits) => {
+                                cas_acc.set(Some((acc, CasAccVal::Imm(bits))));
+                            }
+                            CasAccEffect::Cas {
+                                acc,
+                                cmp_rm,
+                                test_tag,
+                                cmp_mi,
+                                valid_mask,
+                                width_bytes,
+                            } => {
+                                if let Some((pacc, val)) = cas_acc.replace(None)
+                                    && pacc == acc
+                                {
+                                    match val {
+                                        CasAccVal::Reg(src) => {
+                                            flag_state.set(Some((cmp_rm, acc, src, valid_mask)));
+                                            flag_known.set((0, 0));
+                                        }
+                                        CasAccVal::Imm(bits) => {
+                                            let sval: i64 = match width_bytes {
+                                                1 => (bits as i8) as i64,
+                                                2 => (bits as i16) as i64,
+                                                4 => (bits as i32) as i64,
+                                                _ => bits as i64,
+                                            };
+                                            if sval == 0 {
+                                                flag_state.set(Some((
+                                                    test_tag,
+                                                    acc,
+                                                    acc,
+                                                    valid_mask,
+                                                )));
+                                                flag_known.set((0, 0));
+                                            } else if width_bytes < 8
+                                                || i32::try_from(sval).is_ok()
+                                            {
+                                                flag_state.set(Some((
+                                                    cmp_mi | ((sval as u64) << 8),
+                                                    acc,
+                                                    acc,
+                                                    valid_mask,
+                                                )));
+                                                flag_known.set((0, 0));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            CasAccEffect::Clear => {
+                                cas_acc.set(None);
+                            }
+                        }
+                    }
                 }
                 if want_disasm && !inst.is_args() {
                     let mut s = state.clone();
@@ -4335,6 +4403,7 @@ impl<I: VCodeInst> VCode<I> {
                 };
                 if let Some((st, fb)) = entry {
                     flag_state.set(st.map(|(k, a, b)| (k, a, b, 0xff)));
+                    cas_acc.set(None);
                     if let Some(fb) = fb {
                         let l = MachLabel::from_block(block);
                         if fb.taken == l {
@@ -4345,6 +4414,7 @@ impl<I: VCodeInst> VCode<I> {
                     }
                 } else {
                     flag_state.set(None);
+                    cas_acc.set(None);
                 }
                 flag_known.set(kb);
                 if std::env::var_os("PLIRON_FLAGX_TRACE").is_some()
@@ -4361,6 +4431,7 @@ impl<I: VCodeInst> VCode<I> {
                 }
             } else {
                 flag_state.set(None);
+                cas_acc.set(None);
                 flag_known.set((0, 0));
             }
             let mut zero_gprs = 0u16;
@@ -6792,7 +6863,11 @@ impl<I: VCodeInst> VCode<I> {
                                         if flagdup_forms & form_bit != 0
                                             && flagdup_fn_ok
                                             && let Some((sk, sa, sb, vm)) = flag_state.get()
-                                            && (sk, sa, sb) == (key, a, b)
+                                            && ((sk, sa, sb) == (key, a, b)
+                                                || (cas_flags
+                                                    && I::cas_zf_cmp_matches(
+                                                        sk, sa, sb, vm, key, a, b,
+                                                    )))
                                             && partial_flags_safe_after(
                                                 k,
                                                 vm,

@@ -6580,3 +6580,31 @@ keyed in `pliron-clif-opt/src/stepcache.rs::VENDOR_KNOBS`:
   of the `mov; cmp; cmovb` clamp.
 
 Test `pliron-clif-opt/tests/x64_switch_pretest.rs` (x86-64 only).
+
+## 2026-12-26: tokio x86-64 Wave 3 atomics & shrink-wrap preheader
+
+- `PLIRON_X64_CAS_FLAGS` (`machinst/{mod,vcode}.rs`, `isa/x64/inst/mod.rs`;
+  keyed in `stepcache.rs::VENDOR_KNOBS`): track the expected value loaded into
+  `rax` before `lock cmpxchg{b,w,l,q}` via `CasAccEffect`, record `flag_state`
+  with `valid_mask = XF_ZF`, and elide a redundant following `cmp`/`test` when
+  `partial_flags_safe_after` proves only `ZF` is read (signed/unsigned order
+  branches keep their `cmp`).
+- `PLIRON_X64_ATOMIC_SUB_IMM` (`isa/x64/{lower.isle,lower/isle.rs}`; keyed in
+  `stepcache.rs::VENDOR_KNOBS`): lower constant `atomic_rmw Sub` via
+  `x64_atomic_sub_rhs` / `pliron_ty_wrapping_neg` (masked to `ty.bits()`) to
+  `(imm ty (-c))` + `lock xadd` instead of `mov $c; neg; lock xadd`.
+- `PLIRON_X64_ATOMFREE` (`isa/x64/inst/mod.rs`; keyed in
+  `stepcache.rs::VENDOR_KNOBS`): in `external_frame_free`, let single-insn
+  `lock_*`/`xchg` (keeping `lock_cmpxchg16b_m` frame-required) fall through to
+  `FrameFreeScan` so atomic fast paths can shrink-wrap.
+- `PLIRON_X64_ATOMIC_AMODE` (`machinst/lower.rs`; keyed in
+  `stepcache.rs::VENDOR_KNOBS`): treat `AtomicCas`/`AtomicRmw` address operand
+  (`pos == 0`) as an amode use for `value_reg_use` (x86-64
+  `PLIRON_X64_SUAMODE_LEA`, leaving aarch64 `value_non_amode_use` untouched),
+  so `to_amode` folds `iadd(base, imm32)` into `lock cmpxchg`/`lock xadd`.
+- `PLIRON_SHRINKWRAP_PREHEAD` (`context.rs`; keyed in
+  `stepcache.rs::VENDOR_KNOBS`): in `shrink_split`, when the NCD `sb` of
+  frame-needing blocks is a closed loop header avoided by a warm exit, split
+  outside `Jump`/`Brif` entry edges into a dedicated preheader block outside
+  the loop and exclude cloned constants from `max_livein`.
+- Covered by `pliron-clif-opt/tests/x64_tokio_wave3.rs`.
