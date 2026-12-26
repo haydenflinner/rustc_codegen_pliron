@@ -1708,7 +1708,7 @@ fn kill_inner_alt(
         let (sr0, so0) = plain_pair?;
         let (er0, eo0) = match (r2, stop0) {
             (Root::V(x), Some(f)) => match f(x) {
-                Some((rx, ox)) => (rx, ox.wrapping_add(o2)),
+                Some((rx, ox)) => (rx, ox.checked_add(o2)?),
                 None => (r2, o2),
             },
             _ => (r2, o2),
@@ -3391,8 +3391,9 @@ fn transfer(
                     }
                     _ => Vec::new(),
                 };
-                let (r0, o0) = nm.n0(func, ps, na0, args[1]);
-                let o0 = o0.wrapping_add(i64::from(i32::from(offset)));
+                let (r0_base, o0_base) = nm.n0(func, ps, na0, args[1]);
+                let o0_checked = o0_base.checked_add(i64::from(i32::from(offset)));
+                let (r0, o0) = (r0_base, o0_base.wrapping_add(i64::from(i32::from(offset))));
                 // `PLIRON_SCOPED_NOALIAS`: with a scoped stop one object
                 // has two names, and the kills below compare roots by
                 // name: a store to `a+0` would evict the caller-named
@@ -3453,7 +3454,9 @@ fn transfer(
                     (has_stops && na.contains(&x) && !na0.contains(&x))
                         .then(|| nm.n0(func, ps, na0, x))
                 };
-                let alt = (stop_alt && (r0 != r || o0 != o)).then_some((r0, o0));
+                let alt = (stop_alt && (r0 != r || o0 != o))
+                    .then_some(o0_checked.map(|oc| (r0, oc)))
+                    .flatten();
                 let stop0_opt: Option<&dyn Fn(Value) -> Option<(Root, i64)>> =
                     stop_alt.then_some(&stop0);
                 kill_inner_alt(
@@ -3503,9 +3506,12 @@ fn transfer(
                         } else {
                             Vec::new()
                         };
-                        let (ra0, oa0) = nm.n0(func, ps, na0, a);
-                        let oa0 = oa0.wrapping_add(o);
-                        let aalt = (stop_alt && (ra0 != ra || oa0 != oa)).then_some((ra0, oa0));
+                        let (ra0, oa0_base) = nm.n0(func, ps, na0, a);
+                        let oa0_checked = oa0_base.checked_add(o);
+                        let oa0 = oa0_base.wrapping_add(o);
+                        let aalt = (stop_alt && (ra0 != ra || oa0 != oa))
+                            .then_some(oa0_checked.map(|oc| (ra0, oc)))
+                            .flatten();
                         kill_inner_alt(
                             av, ra, oa, ty, ms, aalt, stop0_opt, &aown, iso, ncc, invs, cur, invreg, rpar, sp_ctx,
                         );
@@ -4363,14 +4369,16 @@ fn kill_st(
             return o2 >= o.saturating_add(n) || o >= o2.saturating_add(i64::from(t2.bytes()));
         }
         if let Some((sr0, so0)) = plain_pair {
-            let (er0, eo0) = match (r2, stop0) {
+            let er_opt = match (r2, stop0) {
                 (Root::V(x), Some(f)) => match f(x) {
-                    Some((rx, ox)) => (rx, ox.wrapping_add(o2)),
-                    None => (r2, o2),
+                    Some((rx, ox)) => ox.checked_add(o2).map(|eo0| (rx, eo0)),
+                    None => Some((r2, o2)),
                 },
-                _ => (r2, o2),
+                _ => Some((r2, o2)),
             };
-            if sr0 == er0 {
+            if let Some((er0, eo0)) = er_opt
+                && sr0 == er0
+            {
                 return disjoint_bytes(so0, n, eo0, i64::from(t2.bytes()));
             }
         }
@@ -5478,14 +5486,17 @@ fn pre(
                         Root::V(rv) => ms_of(rv, o),
                         _ => None,
                     };
-                    let (r0, o0) = nm.n0(func, ps, na0, args[1]);
-                    let o0 = o0.wrapping_add(i64::from(i32::from(offset)));
+                    let (r0_base, o0_base) = nm.n0(func, ps, na0, args[1]);
+                    let o0_checked = o0_base.checked_add(i64::from(i32::from(offset)));
+                    let (r0, o0) = (r0_base, o0_base.wrapping_add(i64::from(i32::from(offset))));
                     let stop_alt = has_stops && *STOPALT;
                     let stop0 = |x: Value| {
                         (has_stops && na.contains(&x) && !na0.contains(&x))
                             .then(|| nm.n0(func, ps, na0, x))
                     };
-                    let alt = (stop_alt && (r0 != r || o0 != o)).then_some((r0, o0));
+                    let alt = (stop_alt && (r0 != r || o0 != o))
+                        .then_some(o0_checked.map(|oc| (r0, oc)))
+                        .flatten();
                     let stop0_opt: Option<&dyn Fn(Value) -> Option<(Root, i64)>> =
                         stop_alt.then_some(&stop0);
                     kill_st(&mut st, r, o, ty, ms, alt, stop0_opt, &iso, ncc);
@@ -5520,9 +5531,12 @@ fn pre(
                                 Root::V(arv) => ms_of(arv, oa),
                                 _ => None,
                             };
-                            let (ra0, oa0) = nm.n0(func, ps, na0, a);
-                            let oa0 = oa0.wrapping_add(o);
-                            let aalt = (stop_alt && (ra0 != ra || oa0 != oa)).then_some((ra0, oa0));
+                            let (ra0, oa0_base) = nm.n0(func, ps, na0, a);
+                            let oa0_checked = oa0_base.checked_add(o);
+                            let oa0 = oa0_base.wrapping_add(o);
+                            let aalt = (stop_alt && (ra0 != ra || oa0 != oa))
+                                .then_some(oa0_checked.map(|oc| (ra0, oc)))
+                                .flatten();
                             let al = (ra, oa, ty);
                             kill_st(&mut st, al.0, al.1, al.2, ms, aalt, stop0_opt, &iso, ncc);
                             writes.push((al, ms));
@@ -6558,6 +6572,251 @@ mod tests {
         );
         assert!(av2.contains_key(&(Root::V(v3698), 0, types::I32)));
         assert!(!av2.contains_key(&(Root::V(v3700), 0, types::I32)));
+    }
+
+    #[test]
+    fn stopalt_adversarial_overlaps_overflow_iso_and_dyn_owner() {
+        let v0 = Value::from_u32(0); // iso root
+        let v17 = Value::from_u32(17); // non-iso root
+        let v_s24 = Value::from_u32(100); // v17 + 24
+        let v_s32 = Value::from_u32(101); // v17 + 32
+        let v_smax = Value::from_u32(102); // v17 + (i64::MAX - 2)
+        let v_sunk = Value::from_u32(103); // opaque/dynamic stop
+        let v_iso32 = Value::from_u32(104); // v0 + 32
+        let v_dyn = Value::from_u32(105); // v0 + dyn_idx (in dyn_owner)
+        let val = Value::from_u32(200);
+        let stop0 = |x: Value| -> Option<(Root, i64)> {
+            if x == v_s24 {
+                Some((Root::V(v17), 24))
+            } else if x == v_s32 {
+                Some((Root::V(v17), 32))
+            } else if x == v_smax {
+                Some((Root::V(v17), i64::MAX - 2))
+            } else if x == v_sunk {
+                Some((Root::V(v_sunk), 0))
+            } else if x == v_iso32 {
+                Some((Root::V(v0), 32))
+            } else {
+                None
+            }
+        };
+        let empty = FxHashSet::default();
+        let invs = FxHashSet::default();
+        let invreg = FxHashMap::default();
+        let rpar = pliron::cols::ColMap::default();
+        let iso_empty = RootSet::new(empty.clone());
+        let ncc = RootSet::new(empty.clone());
+
+        // 1. Partial overlaps: store.i32 at v_s24+5 (plain [29,33)) kills:
+        //    (v17, 28, i32) [28,32), (v17, 32, i32) [32,36), (v_s32, 0, i32) [32,36)
+        //    and keeps (v17, 25, i32) [25,29) and (v17, 33, i32) [33,37).
+        let mut av = Avail::default();
+        av.insert((Root::V(v17), 25, types::I32), val);
+        av.insert((Root::V(v17), 28, types::I32), val);
+        av.insert((Root::V(v17), 32, types::I32), val);
+        av.insert((Root::V(v17), 33, types::I32), val);
+        av.insert((Root::V(v_s32), 0, types::I32), val);
+        kill_inner_alt(
+            &mut av,
+            Root::V(v_s24),
+            5,
+            types::I32,
+            None,
+            Some((Root::V(v17), 29)),
+            Some(&stop0),
+            &[],
+            &iso_empty,
+            &ncc,
+            &invs,
+            None,
+            &invreg,
+            &rpar,
+            None,
+        );
+        assert!(av.contains_key(&(Root::V(v17), 25, types::I32)));
+        assert!(av.contains_key(&(Root::V(v17), 33, types::I32)));
+        assert!(!av.contains_key(&(Root::V(v17), 28, types::I32)));
+        assert!(!av.contains_key(&(Root::V(v17), 32, types::I32)));
+        assert!(!av.contains_key(&(Root::V(v_s32), 0, types::I32)));
+
+        // 2. Narrow 1-byte store at v_s24+9 (plain [33,34)) inside (v_s32, 0, i32) [32,36) kills it.
+        let mut av = Avail::default();
+        av.insert((Root::V(v_s32), 0, types::I32), val);
+        av.insert((Root::V(v17), 32, types::I32), val);
+        av.insert((Root::V(v17), 34, types::I8), val);
+        kill_inner_alt(
+            &mut av,
+            Root::V(v_s24),
+            9,
+            types::I8,
+            None,
+            Some((Root::V(v17), 33)),
+            Some(&stop0),
+            &[],
+            &iso_empty,
+            &ncc,
+            &invs,
+            None,
+            &invreg,
+            &rpar,
+            None,
+        );
+        assert!(!av.contains_key(&(Root::V(v_s32), 0, types::I32)));
+        assert!(!av.contains_key(&(Root::V(v17), 32, types::I32)));
+        assert!(av.contains_key(&(Root::V(v17), 34, types::I8)));
+
+        // 3. Negative-offset partial overlap: (v17, -2, i32) [-2,2) vs store at v17+0 [0,4).
+        let mut av = Avail::default();
+        av.insert((Root::V(v17), -2, types::I32), val);
+        av.insert((Root::V(v17), -4, types::I32), val);
+        kill_inner_alt(
+            &mut av,
+            Root::V(v_s24),
+            -24,
+            types::I32,
+            None,
+            Some((Root::V(v17), 0)),
+            Some(&stop0),
+            &[],
+            &iso_empty,
+            &ncc,
+            &invs,
+            None,
+            &invreg,
+            &rpar,
+            None,
+        );
+        assert!(!av.contains_key(&(Root::V(v17), -2, types::I32)));
+        assert!(av.contains_key(&(Root::V(v17), -4, types::I32)));
+
+        // 4. Offset overflow on stop entry: ox = i64::MAX - 2, o2 = 8 overflows -> conservative kill!
+        let mut av = Avail::default();
+        av.insert((Root::V(v_smax), 8, types::I32), val);
+        kill_inner_alt(
+            &mut av,
+            Root::V(v_s32),
+            0,
+            types::I32,
+            None,
+            Some((Root::V(v17), 32)),
+            Some(&stop0),
+            &[],
+            &iso_empty,
+            &ncc,
+            &invs,
+            None,
+            &invreg,
+            &rpar,
+            None,
+        );
+        assert!(!av.contains_key(&(Root::V(v_smax), 8, types::I32)));
+
+        // 5. Unknown/dynamic n0 stop (v_sunk) must be conservatively killed by store to (v17, 0).
+        let mut av = Avail::default();
+        av.insert((Root::V(v_sunk), 0, types::I32), val);
+        kill_inner_alt(
+            &mut av,
+            Root::V(v_s32),
+            0,
+            types::I32,
+            None,
+            Some((Root::V(v17), 32)),
+            Some(&stop0),
+            &[],
+            &iso_empty,
+            &ncc,
+            &invs,
+            None,
+            &invreg,
+            &rpar,
+            None,
+        );
+        assert!(!av.contains_key(&(Root::V(v_sunk), 0, types::I32)));
+
+        // 6. iso root + dyn_owner + stop alias:
+        //    - Store through iso v0+32 kills overlapping (v_iso32, 0) and dyn_owner (v_dyn, 0),
+        //      while keeping disjoint (v0, 0).
+        //    - Store through stop v_iso32 (plain v0+32) kills overlapping (v0, 32) and dyn_owner (v_dyn, 0),
+        //      while keeping disjoint (v0, 0).
+        let mut iso_set = FxHashSet::default();
+        iso_set.insert(Root::V(v0));
+        let mut dyn_owner = FxHashMap::default();
+        dyn_owner.insert(Root::V(v_dyn), Root::V(v0));
+        let iso = RootSet::with_dyn_owner(iso_set, dyn_owner);
+
+        let mut av = Avail::default();
+        av.insert((Root::V(v0), 0, types::I32), val);
+        av.insert((Root::V(v_iso32), 0, types::I32), val);
+        av.insert((Root::V(v_dyn), 0, types::I32), val);
+        kill_inner_alt(
+            &mut av,
+            Root::V(v0),
+            32,
+            types::I32,
+            None,
+            None,
+            Some(&stop0),
+            &[],
+            &iso,
+            &ncc,
+            &invs,
+            None,
+            &invreg,
+            &rpar,
+            None,
+        );
+        assert!(av.contains_key(&(Root::V(v0), 0, types::I32)));
+        assert!(!av.contains_key(&(Root::V(v_iso32), 0, types::I32)));
+        assert!(!av.contains_key(&(Root::V(v_dyn), 0, types::I32)));
+
+        let mut av = Avail::default();
+        av.insert((Root::V(v0), 0, types::I32), val);
+        av.insert((Root::V(v0), 32, types::I32), val);
+        av.insert((Root::V(v_dyn), 0, types::I32), val);
+        kill_inner_alt(
+            &mut av,
+            Root::V(v_iso32),
+            0,
+            types::I32,
+            None,
+            Some((Root::V(v0), 32)),
+            Some(&stop0),
+            &[],
+            &iso,
+            &ncc,
+            &invs,
+            None,
+            &invreg,
+            &rpar,
+            None,
+        );
+        assert!(av.contains_key(&(Root::V(v0), 0, types::I32)));
+        assert!(!av.contains_key(&(Root::V(v0), 32, types::I32)));
+        assert!(!av.contains_key(&(Root::V(v_dyn), 0, types::I32)));
+
+        // 7. kill_st (PRE) mirror: partial overlap, overflow, and unknown stop.
+        let mut st: FxHashMap<Loc, St> = FxHashMap::default();
+        st.insert((Root::V(v17), 25, types::I32), St::Local(val));
+        st.insert((Root::V(v17), 28, types::I32), St::Local(val));
+        st.insert((Root::V(v_s32), 0, types::I32), St::Local(val));
+        st.insert((Root::V(v_smax), 8, types::I32), St::Local(val));
+        st.insert((Root::V(v_sunk), 0, types::I32), St::Local(val));
+        kill_st(
+            &mut st,
+            Root::V(v_s24),
+            5,
+            types::I32,
+            None,
+            Some((Root::V(v17), 29)),
+            Some(&stop0),
+            &iso_empty,
+            &ncc,
+        );
+        assert!(st.contains_key(&(Root::V(v17), 25, types::I32)));
+        assert!(!st.contains_key(&(Root::V(v17), 28, types::I32)));
+        assert!(!st.contains_key(&(Root::V(v_s32), 0, types::I32)));
+        assert!(!st.contains_key(&(Root::V(v_smax), 8, types::I32)));
+        assert!(!st.contains_key(&(Root::V(v_sunk), 0, types::I32)));
     }
 }
 
