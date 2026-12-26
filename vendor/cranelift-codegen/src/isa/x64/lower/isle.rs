@@ -1114,13 +1114,15 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             .lower_ctx
             .use_constant(VCodeConstantData::Generated(ConstantData::from(&bytes[..])));
         XmmMem256::unwrap_new(RegMem::mem(SyntheticAmode::ConstantOffset(c)))
-    /// pliron: `PLIRON_X64_POPCNT_SSSE3=1` lowers scalar `do_popcnt`
-    /// (`i32`/`i64`) via SSSE3/AVX `pshufb` nibble lookup + `psadbw` when
-    /// `!has_popcnt` (9 insns vs 18-insn SWAR).
+    }
+
+    /// pliron: `PLIRON_X64_POPCNT_SSSE3=0` disables lowering scalar
+    /// `do_popcnt` (`i32`/`i64`) via SSSE3/AVX `pshufb` nibble lookup +
+    /// `psadbw` when `!has_popcnt` (default on since 2026-12-26).
     #[inline]
     fn pliron_x64_popcnt_ssse3(&mut self) -> bool {
         static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_POPCNT_SSSE3").as_deref() == Ok("1"));
+            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_POPCNT_SSSE3").as_deref() != Ok("0"));
         *ON
     }
 

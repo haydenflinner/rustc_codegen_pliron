@@ -439,11 +439,12 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
     fn pliron_reduce_push_ok(&mut self, w: Value) -> bool {
         let dfg = &self.ctx.func.dfg;
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        // Default `iadd` since 2026-12-26 (`=0` off, `=1` all ops, `=uextadd`).
         let mode = *MODE.get_or_init(|| match std::env::var("PLIRON_REDUCE_PUSH_ONEUSE").as_deref() {
+            Ok("0") => 0,
             Ok("1") => 1,
-            Ok("iadd") => 2,
             Ok("uextadd") => 3,
-            _ => 0,
+            _ => 2,
         });
         let wide = dfg.value_type(w).bits() > 64;
         let check = match mode {
