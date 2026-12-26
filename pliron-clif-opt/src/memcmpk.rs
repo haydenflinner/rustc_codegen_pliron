@@ -24,8 +24,8 @@
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    BlockArg, ExternalName, FuncRef, Function, GlobalValueData, Inst, InstBuilder, InstructionData, LibCall,
-    MemFlagsData, Opcode, Value, types,
+    BlockArg, ConstantData, ExternalName, FuncRef, Function, GlobalValueData, Inst, InstBuilder, InstructionData,
+    LibCall, MemFlagsData, Opcode, Value, types,
 };
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::Block;
@@ -150,8 +150,12 @@ pub fn fold_const_loads(func: &mut Function, tables: &Tables, little: bool) -> u
     if !little || tables.is_empty() {
         return 0;
     }
+    static VEC: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_CLIF_CONSTLOAD_VEC", "1"));
+    let allow_vec = *VEC;
     let mut cfg: Option<ControlFlowGraph> = None;
     let mut folds: Vec<(Inst, i64)> = Vec::new();
+    let mut vfolds: Vec<(Inst, [u8; 16])> = Vec::new();
     for b in func.layout.blocks() {
         for i in func.layout.block_insts(b) {
             let InstructionData::Load {
@@ -175,6 +179,22 @@ pub fn fold_const_loads(func: &mut Function, tables: &Tables, little: bool) -> u
             }
             let res = func.dfg.first_result(i);
             let ty = func.dfg.value_type(res);
+            if allow_vec && opcode == Opcode::Load && ty.is_vector() && ty.bytes() == 16 {
+                let c = cfg.get_or_insert_with(|| ControlFlowGraph::with_function(func));
+                let Some(slice) = const_bytes_at(func, Some(c), arg, i64::from(offset), tables) else {
+                    continue;
+                };
+                let Some(bytes) = slice.get(..16) else {
+                    continue;
+                };
+                if !pliron_cfg::bisect("clif_constload") {
+                    continue;
+                }
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(bytes);
+                vfolds.push((i, arr));
+                continue;
+            }
             if !ty.is_int() || ty.bits() > 64 {
                 continue;
             }
@@ -219,11 +239,18 @@ pub fn fold_const_loads(func: &mut Function, tables: &Tables, little: bool) -> u
             folds.push((i, imm));
         }
     }
-    let n = folds.len();
+    let n = folds.len() + vfolds.len();
     for (i, imm) in folds {
         func.dfg.insts[i] = InstructionData::UnaryImm {
             opcode: Opcode::Iconst,
             imm: imm.into(),
+        };
+    }
+    for (i, arr) in vfolds {
+        let constant_handle = func.dfg.constants.insert(ConstantData::from(&arr[..]));
+        func.dfg.insts[i] = InstructionData::UnaryConst {
+            opcode: Opcode::Vconst,
+            constant_handle,
         };
     }
     n
