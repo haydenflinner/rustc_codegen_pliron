@@ -807,16 +807,16 @@ column; instructions take the minimum over rounds.
 
 | crate | instr | cycles | exact (callgrind) |
 |---|---:|---:|---:|
-| ripgrep | 1.032x (**0.963x**††) | 0.991x (**0.985x**††) | 1.093x (**0.993x**††) |
-| rayon (1 worker) | 1.102x | 1.043x | 1.103x |
+| ripgrep | 1.032x (**0.963x**††) | 0.991x (**0.985x**††) | 1.093x (**0.993x**††, **-3.05M**‡‡) |
+| rayon (1 worker) | 1.102x | 1.043x | 1.103x (**1.102x**‡‡) |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
-| ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x (1.130x at `e3c71e43`, 1.125x♭, 1.121x♭, **1.123x**♭) |
-| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶, 0.963x‖) |
-| arrow (polars slot) | 1.355x (**1.132x**⋄) | 1.010x (**0.942x**⋄) | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, 1.267x‖, 1.175x⋄, **1.095x**⋄) |
-| csv | 1.093x | 0.984x | 1.097x |
+| ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x (1.130x at `e3c71e43`, 1.125x♭, 1.121x♭, 1.123x♭, **1.123x**‡‡) |
+| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶, 0.963x‖, **0.950x**‡‡) |
+| arrow (polars slot) | 1.355x (**1.132x**⋄) | 1.010x (**0.942x**⋄) | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, 1.267x‖, 1.175x⋄, 1.095x⋄, **1.091x**‡‡) |
+| csv | 1.093x | 0.984x | 1.097x (**1.053x**‡‡) |
 | sha2 | 1.511x | 1.016x | 1.250x |
 | httparse | 1.173x (**1.016x**✦) | 0.943x (**0.768x**✦) | 1.187x (**1.028x**✦) |
-| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, **1.0809x**♭) |
+| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, 1.0809x♭, **1.077x**‡‡) |
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
 (1.082x), exact **1.142x** (1.177x). Only image's code moved (exact
@@ -1051,6 +1051,23 @@ remaining exit merge's `brif` to `jump` (-4.44M). 10/10 popular crates flat or
 better, checksums equal, `smoke`+`std` 8,581 fns 0 bad under
 `PLIRON_VERIFY=full`. Remaining +2.84M is largely `TOKEN_MAP`/`HEADER_VALUE_MAP`
 GOT loads deliberately capped by `PLIRON_ELABKEEP_SYMLIM=256`.
+
+‡‡ 2026-12-26 (`docs/history/2026-12-26-csv-attrib.md`): csv attributed at
+1.0982x (572.22M vs 521.05M, +51.18M; 75.8% in `<csv_core::reader::Reader>::read_record`).
+Two default-on fixes closed 45.8% of the gap:
+(1) `PLIRON_MEMOFF_HOIST` (`Target::amode_index_disp()`, `clifpeep::lcse_facts_target`):
+on targets without `[base + idx + disp]` addressing (aarch64/wasm32),
+`memoff_nest` keeps loop-invariant `base + k` hoisted out of `(base + k) + idx`
+instead of destroying LICM's preheader hoist. csv 572.22M -> 561.35M (-10.87M),
+ripgrep 594.16M -> 591.11M (-3.05M), rayon -0.09M, tokio -0.05M, arrow -0.01M;
+x86-64 unchanged (byte-identical).
+(2) `PLIRON_LOADFWD_EXTSRC` (`loadfwd.rs`): records unforwarded
+`uloadN`/`sloadN` results under their memory width `mty` so later
+`load.<mty>` / `uloadN` / `sloadN` reuse them (`ireduce` / `sextend` / exact
+`Fwd::V`; wider loads never match). csv 561.35M -> **548.78M (1.0532x,
+-23.45M total; `scan_and_copy` at 10-for-10 LLVM parity)**, zstd -0.29M,
+image -0.14M, blake3 -0.01M; 10/10 popular crates equal checksums and flat or
+better (prior to `c3093765`).
 
 image at the same close: exact **0.9626x** (232.97M against 242.02M, the
 same with `PLIRON_ELABKEEP_EXACT=0`). It was 0.942x at ¶ and 0.9511x after
