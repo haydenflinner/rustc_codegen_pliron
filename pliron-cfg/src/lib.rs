@@ -111,6 +111,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // `PLIRON_VERIFY=full`. Test `slp_acc_sel.rs`.
     // Off switch: `PLIRON_SLP_ACC_SEL=0`.
     "PLIRON_SLP_ACC_SEL",
+    // 2026-12-26 (`docs/history/2026-12-26-csv-attrib.md`): on targets
+    // without `[base + idx + disp]` addressing (`!target.amode_index_disp()`,
+    // i.e. aarch64/wasm32), `lcse`'s `memoff_nest` does not peel a
+    // loop-invariant `base + k` out of `(base + k) + idx` inside a loop,
+    // preserving LICM's preheader hoist. csv exact 572.22M -> 561.35M
+    // (-10.87M, 1.0982x -> 1.0774x), ripgrep 594.16M -> 591.11M (-3.05M),
+    // rayon -0.09M, tokio -0.05M, arrow -0.01M, image/zstd/httparse flat;
+    // x86-64 unchanged (`amode_index_disp()` is true). Test `memoff_hoist.rs`.
+    // Off switch: `PLIRON_MEMOFF_HOIST=0`.
+    "PLIRON_MEMOFF_HOIST",
     // 2026-12-26 (HD §5-3 / §5-4): recognize guarded `ctz`/`clz` loops
     // (pre-tested, rotated, and pre-shifted rotated `clz`), placed before
     // `indvars`/`licm` so `x << 1` is not pipelined into chained `imul 2`

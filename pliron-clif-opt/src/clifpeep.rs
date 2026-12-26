@@ -12781,7 +12781,7 @@ pub fn lcse_facts_target(
     let extred = crate::pass_enabled("PLIRON_EXTRED");
     let memoff_on = crate::pass_enabled("PLIRON_MEMOFF");
     let memoff_nest = crate::pass_enabled("PLIRON_MEMOFF_NEST");
-    let memoff_hoist = crate::env_is("PLIRON_MEMOFF_HOIST", "1");
+    let memoff_hoist = crate::pass_enabled("PLIRON_MEMOFF_HOIST");
     let negfold = crate::pass_enabled("PLIRON_NEGFOLD");
     let subsub = crate::pass_enabled("PLIRON_SUBSUB");
     // In-loop ident folds onto a value already live into the loop
