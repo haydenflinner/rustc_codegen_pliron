@@ -2747,6 +2747,9 @@ fn sel_split(
     let (rb, ob) = norm_root(func, ps, na, args[2]);
     let t = *av.get(&(ra, oa.wrapping_add(off), ty))?;
     let e = *av.get(&(rb, ob.wrapping_add(off), ty))?;
+    if func.dfg.value_type(t) != ty || func.dfg.value_type(e) != ty {
+        return None;
+    }
     Some(Fwd::Sel {
         c: func.dfg.resolve_aliases(args[0]),
         t,
@@ -2813,7 +2816,7 @@ fn transfer(
                 opcode: Opcode::Load,
                 arg,
                 offset,
-                ..
+                flags,
             } if notrap(func, i) => {
                 let res = func.dfg.first_result(i);
                 let ty = func.dfg.value_type(res);
@@ -2881,7 +2884,21 @@ fn transfer(
                 }
                 if let Some(&v) = av.get(&loc) {
                     if let Some(rw) = rw.as_deref_mut() {
-                        rw.push((i, Fwd::V(v)));
+                        if func.dfg.value_type(v) == ty {
+                            rw.push((i, Fwd::V(v)));
+                        } else if *EXTSRC
+                            && ty.is_int()
+                            && !ty.is_vector()
+                            && func.dfg.value_type(v).bits() > ty.bits()
+                            && (ty == types::I8
+                                || func.dfg.mem_flags[flags].explicit_endianness()
+                                    != Some(cranelift_codegen::ir::Endianness::Big))
+                        {
+                            // `v` came from a `uloadN`/`sloadN` of exact width
+                            // `ty` (`PLIRON_LOADFWD_EXTSRC`): recover the
+                            // narrow value with `ireduce`.
+                            rw.push((i, Fwd::Narrow { v, shift: 0, mty: ty, signed: false }));
+                        }
                     }
                 } else if ty.is_vector()
                     && let Some(rw) = rw.as_deref_mut()
@@ -3005,15 +3022,22 @@ fn transfer(
             }
             // `uloadN`/`sloadN` of an available value (exact width, or the
             // low/high part of a wider store): extract and extend.
-            InstructionData::Load { opcode: lop, arg, offset, .. }
+            // With `PLIRON_LOADFWD_EXTSRC=1`, also record an unforwarded
+            // extending load's result under its memory width `mty` so later
+            // `load.<mty>` / `uloadN` / `sloadN` at the same location can
+            // reuse it (`csv` `scan_and_copy` and DFA read `input[nin]` as
+            // `uload8.i64` then `load.i8` with no store between).
+            InstructionData::Load { opcode: lop, arg, offset, flags }
                 if *NARROW
-                    && rw.is_some()
+                    && (rw.is_some() || *EXTSRC)
                     && notrap(func, i)
                     && matches!(
                         lop,
                         Opcode::Uload8 | Opcode::Uload16 | Opcode::Uload32 | Opcode::Sload8 | Opcode::Sload16 | Opcode::Sload32
                     ) =>
             {
+                let res = func.dfg.first_result(i);
+                let rty = func.dfg.value_type(res);
                 let mty = match lop {
                     Opcode::Uload8 | Opcode::Sload8 => types::I8,
                     Opcode::Uload16 | Opcode::Sload16 => types::I16,
@@ -3022,32 +3046,53 @@ fn transfer(
                 let signed = matches!(lop, Opcode::Sload8 | Opcode::Sload16 | Opcode::Sload32);
                 let (r, o) = nm.pair(func, ps, na, arg).1;
                 let off = o.wrapping_add(i64::from(i32::from(offset)));
-                let hit = av.get(&(r, off, mty)).map(|&v| (v, 0)).or_else(|| narrow_src(func, av, r, off, mty.bytes()));
-                if let Some(bits) = vconst_src(func, av, r, off, mty.bytes()) {
-                    rw.as_deref_mut().unwrap().push((i, Fwd::Const { bits, mty, signed }));
-                } else if let Some((v, shift)) = hit {
-                    rw.as_deref_mut().unwrap().push((i, Fwd::Narrow { v, shift, mty, signed }));
-                } else if vec_fwd
-                    && let Some(f) = vec_extract_src(func, av, i, r, off, mty, signed)
-                {
-                    rw.as_deref_mut().unwrap().push((i, f));
-                } else if *SRCCOPY
-                    && let Some((addr, offset, flags)) = {
-                        let (_, (r2, o2)) = kpair(func, ps, na, nm, arg);
-                        let o2 = o2.wrapping_add(i64::from(i32::from(offset)));
-                        copy_src(func, ps, na, nm, av, r2, o2, mty)
+                let loc = (r, off, mty);
+                let le_ok = mty == types::I8
+                    || func.dfg.mem_flags[flags].explicit_endianness()
+                        != Some(cranelift_codegen::ir::Endianness::Big);
+                if rw.is_some() {
+                    let hit = av.get(&loc).map(|&v| (v, 0)).or_else(|| narrow_src(func, av, r, off, mty.bytes()));
+                    if let Some(bits) = vconst_src(func, av, r, off, mty.bytes()) {
+                        rw.as_deref_mut().unwrap().push((i, Fwd::Const { bits, mty, signed }));
+                    } else if let Some((v, shift)) = hit {
+                        let exact_ext = shift == 0
+                            && func.dfg.value_type(v) == rty
+                            && func
+                                .dfg
+                                .value_def(v)
+                                .inst()
+                                .is_some_and(|di| func.dfg.insts[di].opcode() == lop);
+                        if exact_ext {
+                            rw.as_deref_mut().unwrap().push((i, Fwd::V(v)));
+                        } else {
+                            rw.as_deref_mut().unwrap().push((i, Fwd::Narrow { v, shift, mty, signed }));
+                        }
+                    } else if vec_fwd
+                        && let Some(f) = vec_extract_src(func, av, i, r, off, mty, signed)
+                    {
+                        rw.as_deref_mut().unwrap().push((i, f));
+                    } else if *SRCCOPY
+                        && let Some((addr, offset, flags)) = {
+                            let (_, (r2, o2)) = kpair(func, ps, na, nm, arg);
+                            let o2 = o2.wrapping_add(i64::from(i32::from(offset)));
+                            copy_src(func, ps, na, nm, av, r2, o2, mty)
+                        }
+                    {
+                        rw.as_deref_mut().unwrap().push((
+                            i,
+                            Fwd::SrcLoad {
+                                op: lop,
+                                addr,
+                                offset,
+                                rty,
+                                flags,
+                            },
+                        ));
+                    } else if *EXTSRC && le_ok && !av.contains_key(&loc) && av.len() < MAX_ENTRIES {
+                        av.insert(loc, res);
                     }
-                {
-                    rw.as_deref_mut().unwrap().push((
-                        i,
-                        Fwd::SrcLoad {
-                            op: lop,
-                            addr,
-                            offset,
-                            rty: func.dfg.value_type(func.dfg.first_result(i)),
-                            flags,
-                        },
-                    ));
+                } else if *EXTSRC && le_ok && !av.contains_key(&loc) && av.len() < MAX_ENTRIES {
+                    av.insert(loc, res);
                 }
             }
             InstructionData::Store {
@@ -4095,6 +4140,11 @@ pub(crate) fn may_write_iso(
 /// load from a wider stored value.
 static NARROW: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| !pliron_cfg::env_is("PLIRON_LOADFWD_NARROW", "0"));
 
+/// `PLIRON_LOADFWD_EXTSRC=1` (opt-in): record unforwarded `uloadN`/`sloadN`
+/// results under their memory width `mty` so later `load.<mty>` / `uloadN` /
+/// `sloadN` at the same location reuse them (`ireduce` / `sextend` / exact).
+static EXTSRC: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOADFWD_EXTSRC", "1"));
+
 /// `PLIRON_LOADFWD_SRCCOPY` (opt-in): a load covered by `store (load s)`
 /// re-reads `s` directly instead of the copied destination — memcpy→load
 /// forwarding through a stack round-trip.
@@ -4959,7 +5009,9 @@ fn pre(
             None,
             false,
         );
-        av.get(&loc).copied()
+        av.get(&loc)
+            .copied()
+            .filter(|&v| f.dfg.value_type(v) == loc.2)
     };
     let preserves = |f: &Function, x: Block, loc: Loc| -> bool {
         let mut av = av_sc.borrow_mut();
