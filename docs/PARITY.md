@@ -968,9 +968,17 @@ reads its budget tag through a `gep` of its own temp, and is a guard now
 equal. `PLIRON_INLINE_LEAN_TP_A64=3` (default for aarch64): a lean wrapper
 the two-pass rescore refused still inlines where its argument is a caller
 slot of at most 16 bytes (`unwrap_or` dropping the coop default): tokio
-**1.0809x** (-2.39M), the rest equal, held-out within noise. tokio was 1.242x at the 2026-12-22 attribution. Left: `ResetGuard`'s
-glue (`PLIRON_INLINE_CAPSAVE=1` gets tokio -3.84M for csv +0.40%), the
-task-id and coop budget TLS rows.
+**1.0809x** (-2.39M), the rest equal, held-out within noise. tokio was 1.242x at the 2026-12-22 attribution. **Converged at 1.081x**
+(2026-12-25, coordinator's call: the rows left are each under ~1M with
+mixed or even evidence): (1) `RestoreOnPending::drop` loads the payload
+byte ahead of its branch (`PLIRON_LOADSINK=1`: tokio -0.79M, zstd +0.57M);
+(2) its slow path saves x19/x20 because the cold `get_or_init_slow` call
+shares the path (a regalloc split around a cold call, about 1M); (3)
+`block_on`'s loop rebuilds `core` as `(core + 0x20) - 0x20` (a bump_hoist
+pair, about 0.3M). Also: `ResetGuard`'s glue (`PLIRON_INLINE_CAPSAVE=1`
+-3.84M for csv +0.40%), and the LL/SC atomics against LLVM's outline LSE
+helpers (about even per operation). History
+2026-12-25-tokio-undefmemset §18-19.
 
 The table at `81ff714a` (2026-12-23, the interleave flip):
 
