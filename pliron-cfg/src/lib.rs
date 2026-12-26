@@ -195,6 +195,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // `for_param_vectorizes_word_count_and_delta`. Off switches: `=0`.
     "PLIRON_PUNROLL_NO_VECEPI",
     "PLIRON_VEC_WASM_BIGU2",
+    // 2026-12-26: lower 128+128->256 half-aligned shuffles (`_mm256_set_m128i`,
+    // `_mm256_castsi128_si256`) and 256->128 half-aligned extractions
+    // (`_mm256_extracti128_si256`, `_mm256_castsi256_si128`) directly to
+    // `pliron.vconcat`/`pliron.vextract_{lo,hi}` -> `x86_vconcat128`
+    // (`vinsertf128`) / `x86_vextract128` (0-op low half, `vextractf128` high
+    // half) on native YMM and 0-op split halves on non-AVX targets. x86-64
+    // `sha2` exact 102.70M -> 98.08M (-4.62M, 1.1269x -> 1.0762x), `blake3`
+    // and `httparse` 0.00M delta, checksums equal under `PLIRON_VERIFY=full`.
+    // Test `x64_vhalves.rs`. Off switch: `PLIRON_SIMD_VHALVES=0`.
+    "PLIRON_SIMD_VHALVES",
     // 2026-12-26 (`docs/history/2026-12-26-wasm-simd.md`): flatten small pure
     // short-circuit cascades in `ifconv2` (gated on `p.simd && p.flags.loopvec`)
     // and vectorize first-order recurrences (`p_{i+1} = lane_expr(i)`) in
