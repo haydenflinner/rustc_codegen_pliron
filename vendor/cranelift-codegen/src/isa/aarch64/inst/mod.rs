@@ -441,6 +441,14 @@ fn pairmemarg_operands(pairmemarg: &mut PairAMode, collector: &mut impl OperandV
     }
 }
 
+/// PLIRON: `PLIRON_A64_ATOMFREE=1` (opt-in): the LL/SC loop
+/// pseudo-instructions `AtomicRMWLoop` and `AtomicCASLoop` take allocated
+/// registers instead of the fixed callee-saved x24-x28.
+pub(crate) fn pliron_a64_atomfree() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_A64_ATOMFREE").as_deref() == Ok("1"))
+}
+
 fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
     match inst {
         Inst::AluRRR { rd, rn, rm, .. } => {
@@ -587,12 +595,28 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             scratch2,
             ..
         } => {
-            collector.reg_fixed_use(addr, xreg(25));
-            collector.reg_fixed_use(operand, xreg(26));
-            collector.reg_fixed_def(oldval, xreg(27));
-            collector.reg_fixed_def(scratch1, xreg(24));
-            if *op != AtomicRMWLoopOp::Xchg {
-                collector.reg_fixed_def(scratch2, xreg(28));
+            // PLIRON: `PLIRON_A64_ATOMFREE`: plain uses and early defs (every
+            // def differs from every use and from the others, which is all
+            // the loop needs: `stlxr`'s status register must not be its
+            // data or address register). The fixed x24-x28 are callee-saved:
+            // a leaf with one `fetch_sub` saved five registers and built a
+            // frame. Emission reads the allocated fields either way.
+            if pliron_a64_atomfree() {
+                collector.reg_use(addr);
+                collector.reg_use(operand);
+                collector.reg_early_def(oldval);
+                collector.reg_early_def(scratch1);
+                if *op != AtomicRMWLoopOp::Xchg {
+                    collector.reg_early_def(scratch2);
+                }
+            } else {
+                collector.reg_fixed_use(addr, xreg(25));
+                collector.reg_fixed_use(operand, xreg(26));
+                collector.reg_fixed_def(oldval, xreg(27));
+                collector.reg_fixed_def(scratch1, xreg(24));
+                if *op != AtomicRMWLoopOp::Xchg {
+                    collector.reg_fixed_def(scratch2, xreg(28));
+                }
             }
         }
         Inst::AtomicRMW128Loop {
@@ -658,11 +682,20 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             scratch,
             ..
         } => {
-            collector.reg_fixed_use(addr, xreg(25));
-            collector.reg_fixed_use(expected, xreg(26));
-            collector.reg_fixed_use(replacement, xreg(28));
-            collector.reg_fixed_def(oldval, xreg(27));
-            collector.reg_fixed_def(scratch, xreg(24));
+            // PLIRON: `PLIRON_A64_ATOMFREE`, as `AtomicRMWLoop`.
+            if pliron_a64_atomfree() {
+                collector.reg_use(addr);
+                collector.reg_use(expected);
+                collector.reg_use(replacement);
+                collector.reg_early_def(oldval);
+                collector.reg_early_def(scratch);
+            } else {
+                collector.reg_fixed_use(addr, xreg(25));
+                collector.reg_fixed_use(expected, xreg(26));
+                collector.reg_fixed_use(replacement, xreg(28));
+                collector.reg_fixed_def(oldval, xreg(27));
+                collector.reg_fixed_def(scratch, xreg(24));
+            }
         }
         Inst::AtomicCAS128Loop {
             addr,

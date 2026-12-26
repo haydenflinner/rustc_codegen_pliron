@@ -2037,7 +2037,16 @@ impl MachInstEmit for Inst {
 
                 sink.put4(enc_acq_rel(ty, op, rs, rt, rn));
             }
-            &Inst::AtomicRMWLoop { ty, op, flags, .. } => {
+            &Inst::AtomicRMWLoop {
+                ty,
+                op,
+                flags,
+                addr,
+                operand,
+                oldval,
+                scratch1,
+                scratch2,
+            } => {
                 /* Emit this:
                      again:
                       ldaxr{,b,h}  x/w27, [x25]
@@ -2057,15 +2066,19 @@ impl MachInstEmit for Inst {
                 */
                 // TODO: We should not hardcode registers here, a better idea would be to
                 // pass some scratch registers in the AtomicRMWLoop pseudo-instruction, and use those
+                // PLIRON: the registers are the allocated fields (x24-x28
+                // themselves unless `PLIRON_A64_ATOMFREE`); the names below
+                // keep upstream's roles. `scratch2` is unallocated for `Xchg`
+                // and never read then.
                 let xzr = zero_reg();
-                let x24 = xreg(24);
-                let x25 = xreg(25);
-                let x26 = xreg(26);
-                let x27 = xreg(27);
-                let x28 = xreg(28);
-                let x24wr = writable_xreg(24);
-                let x27wr = writable_xreg(27);
-                let x28wr = writable_xreg(28);
+                let x24 = scratch1.to_reg();
+                let x25 = addr;
+                let x26 = operand;
+                let x27 = oldval.to_reg();
+                let x28 = scratch2.to_reg();
+                let x24wr = scratch1;
+                let x27wr = oldval;
+                let x28wr = scratch2;
                 let again_label = sink.get_label();
 
                 // again:
@@ -2441,7 +2454,15 @@ impl MachInstEmit for Inst {
 
                 sink.put4(enc_casp(rd_lo, rt_lo, rn));
             }
-            &Inst::AtomicCASLoop { ty, flags, .. } => {
+            &Inst::AtomicCASLoop {
+                ty,
+                flags,
+                addr,
+                expected,
+                replacement,
+                oldval,
+                scratch,
+            } => {
                 /* Emit this:
                     again:
                      ldaxr{,b,h} x/w27, [x25]
@@ -2455,14 +2476,15 @@ impl MachInstEmit for Inst {
                      IN:  x25 (addr), x26 (expected value), x28 (replacement value)
                      OUT: x27 (old value), x24 (trashed)
                 */
-                let x24 = xreg(24);
-                let x25 = xreg(25);
-                let x26 = xreg(26);
-                let x27 = xreg(27);
-                let x28 = xreg(28);
+                // PLIRON: the allocated fields (see `AtomicRMWLoop`).
+                let x24 = scratch.to_reg();
+                let x25 = addr;
+                let x26 = expected;
+                let x27 = oldval.to_reg();
+                let x28 = replacement;
                 let xzrwr = writable_zero_reg();
-                let x24wr = writable_xreg(24);
-                let x27wr = writable_xreg(27);
+                let x24wr = scratch;
+                let x27wr = oldval;
                 let again_label = sink.get_label();
                 let out_label = sink.get_label();
 

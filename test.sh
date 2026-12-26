@@ -458,6 +458,31 @@ t_frinta() {
   if objdump -dr --no-show-raw-insn $out/frinta.o | grep -E "_?roundf?$" >/dev/null; then echo "frinta: still calls round" >&2; return 1; fi
 }
 
+t_a64atomfree() {
+  # PLIRON_A64_ATOMFREE (aarch64, vendored): the LL/SC atomic loops (no
+  # LSE) take allocated registers instead of the fixed callee-saved
+  # x24-x28, so a leaf with one `fetch_sub` saves nothing. Every RMW op and
+  # width, compare-exchange, four threads: output equals stock rustc's with
+  # the knob off and on, LSE on and off. On aarch64 `drop_ref` (built
+  # without LSE) saves no x24-x28 with the knob.
+  rustc --edition 2021 -O tests/a64atomfree/main.rs -o $out/a64atomfree-stock$exe || return 1
+  local f e fl
+  fl=""
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) fl="-Ctarget-feature=-lse" ;; esac
+  for e in "PLIRON_A64_ATOMFREE=0" "PLIRON_A64_ATOMFREE=1"; do
+    for f in "" $fl; do
+      env $e PLIRON_VERIFY=full rustc $BE --edition 2021 -O $f tests/a64atomfree/main.rs -o $out/a64atomfree$exe || return 1
+      diff <($out/a64atomfree-stock$exe) <($out/a64atomfree$exe) || { echo "a64atomfree: [$e] $f differs from stock" >&2; return 1; }
+    done
+  done
+  [ -n "$fl" ] || return 0
+  PLIRON_A64_ATOMFREE=1 rustc $BE --edition 2021 -O $fl --emit=obj tests/a64atomfree/main.rs -o $out/a64atomfree.o || return 1
+  local d
+  d=$(objdump -d --no-show-raw-insn $out/a64atomfree.o | awk '/drop_ref.*>:$/{p=1;next} p&&/^$/{p=0} p')
+  echo "$d" | grep -E "ldaxr" >/dev/null || { echo "a64atomfree: no LL/SC loop in drop_ref" >&2; return 1; }
+  if echo "$d" | grep -E "x2[4-8]" >/dev/null; then echo "a64atomfree: drop_ref still uses x24-x28" >&2; return 1; fi
+}
+
 t_a64isb() {
   # PLIRON_A64_ISB (aarch64): `core::hint::spin_loop` is one `isb` (CLIF
   # `a64_isb`) instead of a call to the `__pliron_llvm_aarch64_isb` stub,
@@ -3851,6 +3876,7 @@ want frinta && t_frinta
 want cinc && t_cinc
 want undefmemset && t_undefmemset
 want a64isb && t_a64isb
+want a64atomfree && t_a64atomfree
 want sortfnptr && t_sortfnptr
 want unrollexit && t_unrollexit
 want tapsample && t_tapsample

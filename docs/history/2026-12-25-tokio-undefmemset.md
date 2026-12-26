@@ -325,3 +325,50 @@ Measured but not taken: `drop_glue::<ResetGuard>`, 20 instructions per
 call against LLVM's 18 (its `Drop::drop` also saves three registers for
 the cold dtor-registration call). The +3.26M row is a naming difference:
 LLVM's symbol is `<ResetGuard as Drop>::drop`.
+
+## 15. LL/SC loops in allocated registers (`PLIRON_A64_ATOMFREE`)
+
+The popular crates run on aarch64-linux-musl, whose baseline has no LSE:
+every atomic RMW and compare-exchange is Cranelift's `AtomicRMWLoop` /
+`AtomicCASLoop` pseudo-instruction (`ldaxr; op; stlxr; cbnz`). Upstream
+pins its operands to x24-x28 and hard-codes those registers in emission.
+All five are callee-saved, so a function with one atomic saved five
+registers and built a frame record around it. tokio's
+`<wake_by_val::DropRef as Drop>::drop` is a `fetch_sub` and a test: 20
+instructions, LLVM's 9. tokio has 564 such loops, arrow 6,177, rayon 279.
+
+`PLIRON_A64_ATOMFREE=1`: emission reads the allocated fields (under the
+fixed constraints they are x24-x28, so `=0` emits the same bytes), and the
+operands are plain uses and early defs. Every def then differs from every
+use and from the other defs, which is all the loop needs: the status
+register of `stlxr` must not be its data or address register, and the
+address and operand must survive a retry. The 128-bit loops keep their
+fixed pairs. `DropRef::drop` is 9 instructions, a leaf.
+
+tokio 322.83M -> **305.67M** (1.1737x -> 1.1113x), checksums equal. The
+top rows: `list::Rx::pop` -1.80M, `wake_by_val` -0.86M, `DropRef::drop`
+-0.74M, `add_permits_locked` -0.34M, `poll_acquire` -0.34M,
+`Arc<Handle>::wake` -0.30M, `AtomicWaker::register_by_ref` -0.30M. The
+other seven popular crates are equal to the hundredth of a million (their
+loops are not hot). Held-out: html -72.6k, blind-sig -29k (its noise is
+about that), regex -5.1k, the other five within 20 instructions. Apple
+targets have LSE (`ldaddal` etc.) and do not change.
+
+Stanza `a64atomfree`: every RMW op at every width, compare-exchange strong
+and weak, four threads, checked against stock rustc with the knob off and
+on and LSE off and on; on an aarch64 host the `-lse` object's `drop_ref`
+must have an `ldaxr` and no x24-x28 (fails with the knob off).
+
+Measured on the way and not taken:
+
+- `PLIRON_INLINE_LEAN=16` on aarch64 (the drop glue tokio calls where LLVM
+  inlines: `ResetGuard`, `DropRef`, `Acquire`, lean 8-16): tokio -3.58M,
+  csv -1.60M, arrow -0.90M, protobuf -750k, but zstd +0.82M and
+  compression +60.6k. zstd's loss is `compress_block`'s histogram loop
+  (563k trips, a call inside): with one more inlined wrapper `sp + 0x4080`
+  no longer has a callee-saved register and is rebuilt every trip
+  (`mov x16, #0x4080; add x2, sp, x16; add x0, x2, x0, lsl #3`), +3
+  instructions a trip. `=8` keeps the zstd loss (+0.85M) and loses tokio's
+  win: the culprit wrapper is lean 8 or under. Capping the caller's size
+  did not help (the size is the scan's, early), nor did denying a far slot
+  address the rematerialization weight discount (zstd 328.83M either way).

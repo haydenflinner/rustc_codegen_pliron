@@ -5867,3 +5867,20 @@ was). The CLIF op `a64_isb` is what pliron-clif-lower emits for
 `__pliron_llvm_aarch64_isb` asm stub, so a function that might spin was a
 non-leaf (tokio's `list::Rx::pop` saved ten registers on each of its 150k
 calls for a spin it took 1.5k times).
+
+## LL/SC loops in allocated registers (2026-12-25, `PLIRON_A64_ATOMFREE`)
+
+`isa/aarch64/inst/mod.rs` (`aarch64_get_operands`, `pliron_a64_atomfree`),
+`inst/emit.rs`. Without LSE (aarch64 Linux targets by default) an atomic RMW
+or compare-exchange is the `AtomicRMWLoop`/`AtomicCASLoop` pseudo-instruction,
+whose operands upstream pins to x24-x28 and whose emission hard-codes those
+registers. All five are callee-saved, so any function with one atomic RMW
+saved five registers and built a frame (tokio's `wake_by_val::DropRef` drop:
+20 instructions for a `fetch_sub`, 9 without). Emission now reads the
+allocated fields (x24-x28 themselves under the fixed constraints, so `=0`
+emits the same bytes). Under the knob the operands are plain uses and early
+defs: every def gets a register distinct from every use and from the other
+defs, which is what the loop needs (`stlxr`'s status register must not be its
+data or address register; the address and operand must survive a retry). The
+128-bit loops keep their fixed registers (`casp` needs pairs). Stanza
+`a64atomfree` (`-Ctarget-feature=-lse` on an aarch64 host).
