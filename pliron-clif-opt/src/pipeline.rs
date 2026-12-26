@@ -5407,6 +5407,20 @@ fn s_selknown(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_x64_loadsink(p: &mut Pipe, an: &mut Analysis) -> usize {
+    if !p.target.is_x64() {
+        return 0;
+    }
+    let k = crate::clifpeep::x64_sink_loads_to_use(&mut p.clctx.func);
+    if k > 0 {
+        an.invalidate(&p.clctx.func);
+        if p.dump {
+            p.dump("x64_loadsink");
+        }
+    }
+    k
+}
+
 // A branch repeating its only predecessor's test — see `edgeknown::retests`.
 fn s_ivmerge(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = crate::ivmerge::run(&mut p.clctx.func, an, crate::ivmerge::Amode::of(&p.target));
@@ -8389,6 +8403,16 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // `egraph2` and before `constsink` so one `iconst -1` is shared per
         // block and sunk cleanly. Opt-in: `PLIRON_A64_MASKBIC=1`.
         step("maskbic", "maskbic", Gate::OptIn("PLIRON_A64_MASKBIC"), s_maskbic),
+        // Sink single-use scalar `notrap` loads right before their sole same-block
+        // consumer on x86-64 after `egraph2` hoisted them to block top, restoring
+        // `sinkable_load` memory-operand folding and cutting spills. Opt-in: `PLIRON_X64_LOADSINK_USE=1`.
+        step(
+            "x64_loadsink",
+            "clifpeep",
+            Gate::OptIn("PLIRON_X64_LOADSINK_USE"),
+            s_x64_loadsink,
+        )
+        .needs(shape::LOAD),
         step("constsink", "constsink", Gate::OptIn("PLIRON_CONSTSINK"), s_constsink)
             .needs(shape::ICONST),
         // Last: static branch hints for emission-time placement

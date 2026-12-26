@@ -9201,6 +9201,180 @@ pub fn extractlane_load(func: &mut Function) -> usize {
     n
 }
 
+/// Intra-block sink of single-use scalar `notrap` loads right before their
+/// single same-block use when no store/call/trap/side-effect intervenes
+/// (`PLIRON_X64_LOADSINK_USE=1`, x86-64 only, post-`egraph2`).
+///
+/// Cranelift's `egraph2` elaborator schedules all `notrap` loads as early as
+/// their address is available (top of block), which both bloats live ranges in
+/// unrolled blocks (forcing stack spills on x86-64's 15 GPRs) and bumps
+/// Cranelift's per-load effect color so earlier loads fail `sinkable_load`'s
+/// `src_color + 1 == cur_color` check and cannot fold into `add/cmp/xor mem, reg`.
+/// Moving each single-use load immediately before its sole consumer restores
+/// memory-operand folding and collapses live ranges. Strictly linear `O(N)`.
+pub fn x64_sink_loads_to_use(func: &mut Function) -> usize {
+    // Pass 1: record eligible non-volatile `notrap` 32/64-bit scalar loads.
+    let mut tracked: FxHashMap<Value, (Block, Inst)> = FxHashMap::default();
+    for b in func.layout.blocks() {
+        for inst in func.layout.block_insts(b) {
+            if let InstructionData::Load {
+                opcode: Opcode::Load,
+                flags,
+                ..
+            } = func.dfg.insts[inst]
+            {
+                let fd = func.dfg.mem_flags[flags];
+                if fd.notrap() && !fd.volatile() {
+                    let res = func.dfg.first_result(inst);
+                    let ty = func.dfg.value_type(res);
+                    if matches!(ty, types::I32 | types::I64 | types::F32 | types::F64) {
+                        tracked.insert(res, (b, inst));
+                    }
+                }
+            }
+        }
+    }
+    if tracked.is_empty() {
+        return 0;
+    }
+
+    // Pass 2: count all uses across the entire function and record sole user.
+    let mut uses: FxHashMap<Value, (u32, Block, Inst)> = FxHashMap::default();
+    for b in func.layout.blocks() {
+        for inst in func.layout.block_insts(b) {
+            for v in func.dfg.inst_values(inst) {
+                let rv = func.dfg.resolve_aliases(v);
+                if tracked.contains_key(&rv) {
+                    uses.entry(rv)
+                        .and_modify(|e| e.0 = e.0.saturating_add(1))
+                        .or_insert((1, b, inst));
+                }
+            }
+        }
+    }
+
+    // Pass 3: per block, track memory/effect epochs and count loads per epoch,
+    // and sink eligible loads in reverse block order only when:
+    //  (a) the sole consumer is an x86-64 memory-operand-foldable ALU/cmp op,
+    //  (b) the effect-free epoch has >= 4 loads AND the load sits >= 8 insts
+    //      before its consumer (the hoisted-load spill regime of unrolled
+    //      blocks like `sha512`, not short 2-load scan/DFA blocks where
+    //      extending an address operand's live range hurts register pressure),
+    //  (c) the load's address is a plain base or `base + const` (so sinking
+    //      never extends a 2-register indexed address's live range).
+    let is_foldable_use = |func: &Function, u_inst: Inst, val: Value| -> bool {
+        match func.dfg.insts[u_inst] {
+            InstructionData::Binary { opcode, args } => match opcode {
+                Opcode::Iadd
+                | Opcode::Band
+                | Opcode::Bor
+                | Opcode::Bxor
+                | Opcode::Imul
+                | Opcode::Fadd
+                | Opcode::Fmul => true,
+                Opcode::Isub | Opcode::Fsub | Opcode::Fdiv => {
+                    func.dfg.resolve_aliases(args[1]) == val
+                }
+                _ => false,
+            },
+            InstructionData::IntCompare { .. } | InstructionData::FloatCompare { .. } => true,
+            _ => false,
+        }
+    };
+    let is_simple_addr = |func: &Function, l_inst: Inst| -> bool {
+        let InstructionData::Load { arg, .. } = func.dfg.insts[l_inst] else {
+            return false;
+        };
+        let a = func.dfg.resolve_aliases(arg);
+        let Some(ai) = func.dfg.value_def(a).inst() else {
+            return true; // block param
+        };
+        match func.dfg.insts[ai] {
+            InstructionData::StackAddr { .. } => true,
+            InstructionData::Binary {
+                opcode: Opcode::Iadd,
+                args: [x, y],
+            } => {
+                let is_ic = |v: Value| {
+                    func.dfg
+                        .value_def(func.dfg.resolve_aliases(v))
+                        .inst()
+                        .is_some_and(|ii| {
+                            matches!(
+                                func.dfg.insts[ii],
+                                InstructionData::UnaryImm {
+                                    opcode: Opcode::Iconst,
+                                    ..
+                                }
+                            )
+                        })
+                };
+                is_ic(x) || is_ic(y)
+            }
+            _ => false,
+        }
+    };
+    let blocks: Vec<Block> = func.layout.blocks().collect();
+    let mut moved = 0usize;
+    for b in blocks {
+        let mut epoch = 0usize;
+        let mut epoch_loads: Vec<u32> = vec![0];
+        let mut pos_info: FxHashMap<Inst, (usize, usize)> = FxHashMap::default();
+        let mut cands: Vec<(Inst, Inst)> = Vec::new();
+        for (pos, inst) in func.layout.block_insts(b).enumerate() {
+            pos_info.insert(inst, (pos, epoch));
+            let op = func.dfg.insts[inst].opcode();
+            if op.can_load() {
+                epoch_loads[epoch] += 1;
+            }
+            let barrier = op.can_store()
+                || op.is_call()
+                || op.other_side_effects()
+                || (op.can_trap()
+                    && !matches!(
+                        func.dfg.insts[inst],
+                        InstructionData::Load { flags, .. }
+                            if func.dfg.mem_flags[flags].notrap()
+                    ));
+            if barrier {
+                epoch += 1;
+                epoch_loads.push(0);
+            }
+        }
+        for inst in func.layout.block_insts(b) {
+            let Some(&res) = func.dfg.inst_results(inst).first() else {
+                continue;
+            };
+            if !tracked.contains_key(&res) {
+                continue;
+            }
+            let Some(&(cnt, ub, u_inst)) = uses.get(&res) else {
+                continue;
+            };
+            if cnt != 1
+                || ub != b
+                || u_inst == inst
+                || !is_foldable_use(func, u_inst, res)
+                || !is_simple_addr(func, inst)
+            {
+                continue;
+            }
+            let (l_pos, l_ep) = pos_info[&inst];
+            let (u_pos, u_ep) = pos_info[&u_inst];
+            if u_pos >= l_pos + 8 && l_ep == u_ep && epoch_loads[l_ep] >= 4 {
+                cands.push((inst, u_inst));
+            }
+        }
+        // Apply in reverse order so chained loads sink together cleanly.
+        for (l_inst, u_inst) in cands.into_iter().rev() {
+            func.layout.remove_inst(l_inst);
+            func.layout.insert_inst(l_inst, u_inst);
+            moved += 1;
+        }
+    }
+    moved
+}
+
 pub fn run(func: &mut Function, x64: bool) -> usize {
     let mut n = 0;
     // Read the checked recurrences before `deflag` rewrites their
