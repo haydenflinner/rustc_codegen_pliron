@@ -64,6 +64,19 @@ pub const DEFAULT_ON: &[&str] = &[
     // `=0`. (`PLIRON_X64_TLS_FS` flips default-on in `context.rs`.)
     "PLIRON_STOREMERGE",
     "PLIRON_TLS_IE_BIN",
+    // 2026-12-26 (`docs/history/2026-12-26-rayon.md`): replace `ivptr`'s
+    // back-edge address def in-place with `p + s` (folding `s` into memory
+    // offsets and sinking latch-only defs to the latch block), run a late
+    // `ivptr`+`ivdown` after `looprot2`/`egraph2`, and shift pre-increment
+    // latch `ne` compares in `ivdown` onto the post-decrement counter
+    // (`sub; cbnz` with zero live-range copy). rayon exact (2 iters):
+    // `insertion_sort_shift_left` 19.93M -> 14.95M (-4.98M, -356k below LLVM),
+    // total 143.00M (1.0413x) -> 138.02M (1.0050x, +0.69M vs LLVM; macOS
+    // 1.0412x -> 1.0054x), image macOS 0.9400x -> 0.9364x (-0.86M); 10/10
+    // popular crates flat or better, checksums equal, smoke+std 8,581 fns
+    // 0 bad under `PLIRON_VERIFY=full`. Test `ivptr_def.rs`.
+    // Off switch: `PLIRON_IVPTR_DEF=0`.
+    "PLIRON_IVPTR_DEF",
     // 2026-12-26 (`docs/history/2026-12-26-rayon.md`): fold AArch64 `is_nonzero`
     // on `band(ushr(x, s), k)` and `band(ireduce(ushr(x, s)), k)` directly into
     // `tst x, #(k << s)` when the shifted mask fits `ImmLogic`, gating on
