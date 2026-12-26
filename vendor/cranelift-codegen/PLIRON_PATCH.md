@@ -5946,7 +5946,11 @@ would shift into the result. Dispatching from the base cases guarantees
 0/1 `icmp` (`ineg(uextend(icmp))`, `ineg(icmp)` for `i8`, or `bmask(icmp)`).
 Existing `selects.isle` rules then immediately collapse `hd_min_hack` and
 `hd_max_hack_u64` to `smin`/`umax`. Keyed in `stepcache.rs::VENDOR_KNOBS`.
-Test `pliron-clif-opt/tests/xorsel.rs`. Opt-in (`PLIRON_XORSEL=1`).
+Test `pliron-clif-opt/tests/xorsel.rs`. Default on since 2026-12-26
+(`PLIRON_XORSEL=0` off): `hd_min_hack` aarch64 7 -> 3 (-4), x86-64 10 -> 4
+(-6); `hd_max_hack_u64` aarch64 7 -> 3 (-4), x86-64 9 -> 4 (-5) — all at
+LLVM parity; `std` corpus 5,427 fns 0 bad; `appbench-ext` `lz4_roundtrip`
+1.063x -> 1.063x, `chacha_arx` 0.980x -> 0.980x.
 
 ### `PLIRON_ELABKEEP_EXACT`: `ELABKEEP`'s operand rule by loops, not blocks
 

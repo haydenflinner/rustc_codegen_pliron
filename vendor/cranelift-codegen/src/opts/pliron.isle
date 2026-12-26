@@ -461,7 +461,7 @@
 (decl pure pliron_vnot_ones_on () bool)
 (extern constructor pliron_vnot_ones_on pliron_vnot_ones_on)
 
-;;;; PLIRON (`PLIRON_XORSEL`, opt-in, `=1` on; HD §2-12):
+;;;; PLIRON (`PLIRON_XORSEL`, default on since 2026-12-26, `=0` off; HD §2-12):
 ;; Branchless XOR-mask select `y ^ ((x ^ y) & -cond)` -> `select(cond, x, y)`
 ;; when `cond` is a 0/1 `icmp` (via `ineg(uextend(icmp))`, `ineg(icmp)` for
 ;; `i8`, or `bmask(icmp)`). Existing `selects.isle` rules then immediately
