@@ -25,9 +25,6 @@ fn optimize(func: Function) -> Function {
 
 #[test]
 fn scalar_ch_mux_folds_to_three_ops() {
-    if std::env::var_os("PLIRON_BITMUX").is_none() {
-        unsafe { std::env::set_var("PLIRON_BITMUX", "1") };
-    }
     let mut sig = Signature::new(CallConv::SystemV);
     for _ in 0..3 {
         sig.params.push(AbiParam::new(I64));
@@ -81,9 +78,6 @@ fn scalar_ch_mux_folds_to_three_ops() {
 
 #[test]
 fn vec128_bxor_mux_folds_to_bitselect() {
-    if std::env::var_os("PLIRON_BITMUX").is_none() {
-        unsafe { std::env::set_var("PLIRON_BITMUX", "1") };
-    }
     let mut sig = Signature::new(CallConv::SystemV);
     for _ in 0..3 {
         sig.params.push(AbiParam::new(I64X2));

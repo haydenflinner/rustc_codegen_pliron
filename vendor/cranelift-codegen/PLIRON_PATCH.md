@@ -6228,7 +6228,12 @@ under `PLIRON_VERIFY=full`.
 `(~c & y) ^ z -> (c & y) ^ (z ^ y)` at equal egraph cost (12 vs 12), turning
 3-insn bitwise muxes like SHA-256/SHA-512 `ch(e, f, g) = (e & f) ^ (~e & g)`
 into 4 machine instructions (`and, and, eor, eor`) on 71/80 SHA-512 rounds.
-Under `PLIRON_BITMUX=1` (opt-in, keyed in `stepcache.rs::VENDOR_KNOBS`),
-scalar bitwise muxes fold non-subsumingly to `((x ^ y) & c) ^ y` (3 ops,
-cost 9 < 12, 1 fewer live temp register on every target), and 128-bit vector
-`bxor` muxes fold to `bitselect` (1 `bsl`). Test `pliron-clif-opt/tests/bitmux.rs`.
+Under `PLIRON_BITMUX` (default on since 2026-12-26, `=0` off; keyed in
+`stepcache.rs::VENDOR_KNOBS`), scalar bitwise muxes and distributive
+`(c & y) ^ ((c & x) ^ y)` trees fold non-subsumingly to `((x ^ y) & c) ^ y`
+(3 ops, cost 9 < 12, 1 fewer live temp register on every target), and 128-bit
+vector `bxor` muxes fold to `bitselect` (1 `bsl`). Test
+`pliron-clif-opt/tests/bitmux.rs`. Validated: `sha2` exact `1.0777x -> 1.0528x`
+(`-5.41M` insns, 80/80 SHA-512 rounds at exact arithmetic parity with LLVM),
+8/8 popular crates flat or better, checksums equal, smoke+std 8,581 fns 0 bad
+under `PLIRON_VERIFY=full`.

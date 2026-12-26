@@ -652,7 +652,7 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
 
     fn pliron_bitmux_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_BITMUX").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_BITMUX").as_deref() != Ok("0"))
     }
 
     fn pliron_value_known_nonzero(&mut self, v: Value) -> bool {
