@@ -31,7 +31,7 @@ pub struct PassConfig {
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
 /// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`,
-/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD`, `PLIRON_A64_PMULL_LANE`, `PLIRON_A64_UABDL`, `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT`, `PLIRON_A64_FLAGDUP`, `PLIRON_A64_NEGSHL`, `PLIRON_A64_ADDLSL1`, `PLIRON_A64_BITBIF`, `PLIRON_A64_SHIFTREG`, `PLIRON_A64_TLSOUT`, `PLIRON_A64_ATOMFREE`, `PLIRON_REMAT_SADDR_IDX`, `PLIRON_ELABKEEP_EXACT`, `PLIRON_ELABKEEP_ADDR`, `PLIRON_XORSEL`, `PLIRON_ROTVAR`, `PLIRON_SHIFT_NEG`, `PLIRON_UEXT32_ALU`, `PLIRON_A64_DIV_NONZERO`, `PLIRON_AMODESHARE_ISHL`, `PLIRON_A64_POPCNT_VEC` and `PLIRON_SHRINKWRAP_FRAME` (aarch64; its unset value is mode `2`), `PLIRON_X64_SSE2SHUF` (x86-64 without SSSE3), `PLIRON_X64_ANDZF` (x86-64), and the vendored
+/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD`, `PLIRON_A64_PMULL_LANE`, `PLIRON_A64_UABDL`, `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT`, `PLIRON_A64_FLAGDUP`, `PLIRON_A64_NEGSHL`, `PLIRON_A64_ADDLSL1`, `PLIRON_A64_BITBIF`, `PLIRON_A64_SHIFTREG`, `PLIRON_A64_TLSOUT`, `PLIRON_A64_ATOMFREE`, `PLIRON_REMAT_SADDR_IDX`, `PLIRON_ELABKEEP_EXACT`, `PLIRON_ELABKEEP_ADDR`, `PLIRON_XORSEL`, `PLIRON_ROTVAR`, `PLIRON_SHIFT_NEG`, `PLIRON_UEXT32_ALU`, `PLIRON_A64_DIV_NONZERO`, `PLIRON_PREIDX`, `PLIRON_AMODESHARE_ISHL`, `PLIRON_A64_POPCNT_VEC` and `PLIRON_SHRINKWRAP_FRAME` (aarch64; its unset value is mode `2`), `PLIRON_X64_SSE2SHUF` (x86-64 without SSSE3), `PLIRON_X64_ANDZF` (x86-64), and the vendored
 /// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`,
 /// `PLIRON_WTREE_EFFECT`, `PLIRON_WDCE`, `PLIRON_WIVREBASE`
 /// (and `PLIRON_WBRIF`, whose unset value is the `lean` mode), and
@@ -50,6 +50,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // zstd -0.02M). Off switches: `=0` (`PLIRON_INLINE_DROPLIM=64` prior cap).
     "PLIRON_X64_ATOMIC_ORDER",
     "PLIRON_MASK01_NICHE",
+    // 2026-12-26 (`docs/history/2026-12-26-zstd.md`): extend AArch64 writeback
+    // lowering (`try_postindex`) to pre-indexed `[base + wb]` loads/stores
+    // paired with `base + wb` (`ldr`/`str [rn, #simm9]!`, rejecting self-store
+    // `rt == rn`). rayon exact 75.50M -> 73.51M (-1.99M, 1.0996x -> 1.0706x;
+    // `sort::recurse` -1.99M), zstd 285.16M -> 285.10M (0.9774x, -6.60M below
+    // LLVM), image macOS 0.9236x -> 0.9202x (-0.82M, cycles 0.9430x), 9/9
+    // popular crates flat or better, checksums equal, smoke+std 8,581 fns 0
+    // bad under `PLIRON_VERIFY=full`. Test `a64_preidx.rs`.
+    // Off switch: `PLIRON_PREIDX=0`.
+    "PLIRON_PREIDX",
     // 2026-12-26 (`docs/history/2026-12-26-zstd.md`): skip Cranelift's
     // redundant `cbz; udf` div-by-zero trap in AArch64 `put_nonzero_in_reg`
     // when a dominating single-predecessor `brif` already proved the divisor

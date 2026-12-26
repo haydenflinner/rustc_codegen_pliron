@@ -170,7 +170,7 @@ fn try_postindex(ctx: &mut Lower<Inst>, ir_inst: IRInst) -> Option<InstOutput> {
     {
         return None;
     }
-    let allow_pre = *PRE_ENABLED.get_or_init(|| std::env::var("PLIRON_PREIDX").as_deref() == Ok("1"));
+    let allow_pre = *PRE_ENABLED.get_or_init(|| std::env::var("PLIRON_PREIDX").as_deref() != Ok("0"));
     let f = ctx.f;
     if *POSTIDX_DEBUG.get_or_init(|| std::env::var_os("PLIRON_POSTIDX_DEBUG").is_some()) {
         if let InstructionData::Binary { opcode, .. } = ctx.data(ir_inst) {

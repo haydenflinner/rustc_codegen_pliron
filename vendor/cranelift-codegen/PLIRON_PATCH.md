@@ -6385,8 +6385,8 @@ edge; skips `trap_if_zero_divisor` when proven (`sdiv`/`srem` still keep their
 ### `PLIRON_PREIDX`: AArch64 pre-indexed writeback load/store fusion (`[rn, #simm9]!`)
 
 `isa/aarch64/inst.isle`, `isa/aarch64/inst/mod.rs`, `isa/aarch64/inst/emit.rs`,
-`isa/aarch64/lower.rs` (`try_postindex`, `postindex_mem`; opt-in `=1`, keyed in
-`stepcache.rs::VENDOR_KNOBS`). Extends `PLIRON_POSTIDX`'s lowering-time
+`isa/aarch64/lower.rs` (`try_postindex`, `postindex_mem`; default on since
+2026-12-26, `=0` off, keyed in `stepcache.rs::VENDOR_KNOBS`). Extends `PLIRON_POSTIDX`'s lowering-time
 writeback fusion to pre-indexed `[base + wb]` accesses paired with `base + wb`
 (e.g. backward pointer scans `ldur w, [p, #-4]; sub p, p, #4` -> `ldr w, [p, #-4]!`),
 encoding `0b11` instead of `0b01` in `enc_ldst_simm9`, while rejecting
