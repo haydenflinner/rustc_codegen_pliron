@@ -968,6 +968,111 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         !self.lower_ctx.value_single_direct_use(x) || self.lower_ctx.value_def_block(x) != cur
     }
 
+    fn pliron_tie_accum_rhs(&mut self, cur_inst: Inst, x: Value, y: Value) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_TWOADDR_ACCUM").as_deref() == Ok("1")
+        });
+        if !*ON || self.backend.x64_flags.has_avx() {
+            return false;
+        }
+        let Some(cur_block) = self.lower_ctx.f.layout.inst_block(cur_inst) else {
+            return false;
+        };
+        let is_accum = |v: Value| -> bool {
+            let dfg = &self.lower_ctx.f.dfg;
+            let rv = dfg.resolve_aliases(v);
+            if dfg.inst_results(cur_inst).len() != 1 {
+                return false;
+            }
+            let res = dfg.resolve_aliases(dfg.first_result(cur_inst));
+            let crate::ir::ValueDef::Param(hdr, slot) = dfg.value_def(rv) else {
+                return false;
+            };
+            let single = self.lower_ctx.value_single_direct_use(rv);
+            if !single {
+                // Ensure `rv` is not read later in `cur_block` itself.
+                let mut after = false;
+                for bi in self.lower_ctx.f.layout.block_insts(cur_block) {
+                    if bi == cur_inst {
+                        after = true;
+                        continue;
+                    }
+                    if after && dfg.inst_values(bi).any(|a| dfg.resolve_aliases(a) == rv) {
+                        return false;
+                    }
+                }
+            }
+            let mut stack = [cur_block; 8];
+            let mut sp = 1usize;
+            let mut seen = [cur_block; 8];
+            let mut nseen = 1usize;
+            let mut found_backedge = false;
+            let mut exhausted = true;
+            while sp > 0 {
+                sp -= 1;
+                let b = stack[sp];
+                if !single && b != cur_block {
+                    if self
+                        .lower_ctx
+                        .f
+                        .layout
+                        .block_insts(b)
+                        .any(|bi| dfg.inst_values(bi).any(|a| dfg.resolve_aliases(a) == rv))
+                    {
+                        return false;
+                    }
+                }
+                let Some(term) = self.lower_ctx.f.layout.last_inst(b) else {
+                    continue;
+                };
+                let inst_data = &dfg.insts[term];
+                if !matches!(
+                    inst_data.opcode(),
+                    Opcode::Jump | Opcode::Brif | Opcode::Return | Opcode::Trap
+                ) {
+                    if !single {
+                        return false;
+                    }
+                    continue;
+                }
+                for bc in inst_data.branch_destination(&dfg.jump_tables, &dfg.exception_tables) {
+                    let dst = bc.block(&dfg.value_lists);
+                    if dst == hdr {
+                        if let Some(a) = bc
+                            .args(&dfg.value_lists)
+                            .nth(slot)
+                            .and_then(|z| z.as_value())
+                        {
+                            if dfg.resolve_aliases(a) == res {
+                                found_backedge = true;
+                                if single {
+                                    return true;
+                                }
+                            } else if !single {
+                                return false;
+                            }
+                        } else if !single {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if !seen[..nseen].contains(&dst) {
+                        if nseen >= 8 || sp >= 8 {
+                            exhausted = false;
+                            continue;
+                        }
+                        seen[nseen] = dst;
+                        nseen += 1;
+                        stack[sp] = dst;
+                        sp += 1;
+                    }
+                }
+            }
+            found_backedge && (single || exhausted)
+        };
+        is_accum(y) && !is_accum(x) && self.sinkable_load(y).is_none()
+    }
+
     /// pliron (`PLIRON_X64_TWOADDR_F`, default on, `=0` off): the stock
     /// `(fmul (sinkable_load x) y) => mulpd y, x` swap ties the
     /// destination to `y` so the load can be the memory operand, but SSE

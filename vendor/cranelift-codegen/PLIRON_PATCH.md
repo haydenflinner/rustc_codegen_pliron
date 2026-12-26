@@ -6551,3 +6551,15 @@ out-of-line `__pliron_pliron_clmul64` stack-alloca stub. Test
 (folding a 128-bit memory operand on `hi` via `put_in_xmm_mem_128`), and
 `x86_vextract128(x, imm)` to a 0-instruction low-half alias (`imm == 0`) or
 `vextractf128 $1` (`imm & 1 == 1`). Test `pliron-clif-opt/tests/x64_vhalves.rs`.
+
+### `PLIRON_X64_TWOADDR_ACCUM`: keep loop accumulator params in tied SSE `dst`
+
+`isa/x64/lower.isle`, `isa/x64/lower/isle.rs` (opt-in `=1`, keyed in
+`stepcache.rs::VENDOR_KNOBS`).
+Under non-AVX 2-address SSE, `pliron_tie_accum_rhs` (`rule 5` swap / `rule 4`
+keep-lhs on `fadd`/`fmul`) puts a loop-header accumulator parameter in the tied
+destination register when the current op's result feeds that parameter slot
+along a short backedge path and no later/reachable use reads the param before
+`hdr` redefines it. Eliminates the per-iteration `movdqa` accumulator copy in
+reduction loops such as `image::horizontal_sample` and `resize`. Test
+`pliron-clif-opt/tests/x64_twoaddr_accum.rs`.

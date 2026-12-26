@@ -3507,6 +3507,18 @@
 (extern constructor pliron_sse_unfolded_load pliron_sse_unfolded_load)
 (rule 3 (lower (fadd $F32X4 x y)) (if-let true (pliron_sse_unfolded_load x y)) (x64_addps x y))
 (rule 3 (lower (fadd $F64X2 x y)) (if-let true (pliron_sse_unfolded_load x y)) (x64_addpd x y))
+;; pliron (`PLIRON_X64_TWOADDR_ACCUM=1`, opt-in): keep a single-use loop
+;; accumulator param in the tied destination register under 2-address SSE.
+(decl pure pliron_tie_accum_rhs (Inst Value Value) bool)
+(extern constructor pliron_tie_accum_rhs pliron_tie_accum_rhs)
+(rule 5 (lower i @ (fadd $F32 x y)) (if-let true (pliron_tie_accum_rhs i x y)) (x64_addss y x))
+(rule 5 (lower i @ (fadd $F64 x y)) (if-let true (pliron_tie_accum_rhs i x y)) (x64_addsd y x))
+(rule 5 (lower i @ (fadd $F32X4 x y)) (if-let true (pliron_tie_accum_rhs i x y)) (x64_addps y x))
+(rule 5 (lower i @ (fadd $F64X2 x y)) (if-let true (pliron_tie_accum_rhs i x y)) (x64_addpd y x))
+(rule 4 (lower i @ (fadd $F32 x y)) (if-let true (pliron_tie_accum_rhs i y x)) (x64_addss x y))
+(rule 4 (lower i @ (fadd $F64 x y)) (if-let true (pliron_tie_accum_rhs i y x)) (x64_addsd x y))
+(rule 4 (lower i @ (fadd $F32X4 x y)) (if-let true (pliron_tie_accum_rhs i y x)) (x64_addps x y))
+(rule 4 (lower i @ (fadd $F64X2 x y)) (if-let true (pliron_tie_accum_rhs i y x)) (x64_addpd x y))
 
 ;; Rules for `fsub` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -3547,6 +3559,14 @@
 (rule 2 (lower (fmul $F64X2 x y)) (if-let true (pliron_tie_rhs x y)) (x64_mulpd y x))
 (rule 3 (lower (fmul $F32X4 x y)) (if-let true (pliron_sse_unfolded_load x y)) (x64_mulps x y))
 (rule 3 (lower (fmul $F64X2 x y)) (if-let true (pliron_sse_unfolded_load x y)) (x64_mulpd x y))
+(rule 5 (lower i @ (fmul $F32 x y)) (if-let true (pliron_tie_accum_rhs i x y)) (x64_mulss y x))
+(rule 5 (lower i @ (fmul $F64 x y)) (if-let true (pliron_tie_accum_rhs i x y)) (x64_mulsd y x))
+(rule 5 (lower i @ (fmul $F32X4 x y)) (if-let true (pliron_tie_accum_rhs i x y)) (x64_mulps y x))
+(rule 5 (lower i @ (fmul $F64X2 x y)) (if-let true (pliron_tie_accum_rhs i x y)) (x64_mulpd y x))
+(rule 4 (lower i @ (fmul $F32 x y)) (if-let true (pliron_tie_accum_rhs i y x)) (x64_mulss x y))
+(rule 4 (lower i @ (fmul $F64 x y)) (if-let true (pliron_tie_accum_rhs i y x)) (x64_mulsd x y))
+(rule 4 (lower i @ (fmul $F32X4 x y)) (if-let true (pliron_tie_accum_rhs i y x)) (x64_mulps x y))
+(rule 4 (lower i @ (fmul $F64X2 x y)) (if-let true (pliron_tie_accum_rhs i y x)) (x64_mulpd x y))
 
 ;; Rules for `fdiv` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
