@@ -1066,13 +1066,14 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON
     }
 
-    /// pliron: `PLIRON_X64_VROTR_PSHUFB=1` lowers byte-aligned 32-bit vector
-    /// lane rotates (`(x >>u r) | (x << l)` for `(r,l)` in `(8,24),(16,16),(24,8)`)
-    /// to `pshufb` (SSSE3) / `vpshufb` (AVX2).
+    /// pliron: `PLIRON_X64_VROTR_PSHUFB=0` disables lowering byte-aligned
+    /// 32-bit vector lane rotates (`(x >>u r) | (x << l)` for `(r,l)` in
+    /// `(8,24),(16,16),(24,8)`) to `pshufb` (SSSE3) / `vpshufb` (AVX2)
+    /// (default on since 2026-12-26).
     #[inline]
     fn pliron_x64_vrotr_pshufb(&mut self) -> bool {
         static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_VROTR_PSHUFB").as_deref() == Ok("1"));
+            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_VROTR_PSHUFB").as_deref() != Ok("0"));
         *ON
     }
 

@@ -42,6 +42,17 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-26 (`docs/history/2026-12-26-x64-image-blake3.md`): lower
+    // byte-aligned 32-bit lane vector rotates `(x >>u r) | (x << l)` for
+    // `(r,l)` in `(8,24), (16,16), (24,8)` (through up to two `bitcast`s) to
+    // one `pshufb` (SSSE3) / `vpshufb` (AVX2) instead of
+    // `movdqa + psrld + pslld + por`. x86-64 exact callgrind: `blake3`
+    // 34.46M -> 30.22M (1.1849x -> 1.0391x, -4.24M; `sse41` `pshufb` 0->28,
+    // `movdqa` 144->116; `avx2::hash8` `vpshufb` 48->160, `vpsrld/vpslld/vpor`
+    // 224/224/248 -> 112/112/136 == LLVM); `sha2`/`ripgrep`/`httparse` flat,
+    // checksums OK. Test `x64_vrotr_pshufb.rs`.
+    // Off switch: `PLIRON_X64_VROTR_PSHUFB=0`.
+    "PLIRON_X64_VROTR_PSHUFB",
     // 2026-12-26 (x86-64 image wave): `PLIRON_X64_FCVT_UWIDEN` lowers
     // `fcvt_from_uint.f32x4(uwiden_{low,high})` directly to `cvtdq2ps` (sign
     // bit guaranteed 0; 1 insn vs 9-insn SSE2 split).
