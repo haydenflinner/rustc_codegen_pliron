@@ -3069,6 +3069,9 @@ pub fn run(
         Some(v) => v == "1",
         None => st.target.is_aarch64() && crate::env_is("PLIRON_INLINE_LEAN_WARM_A64", "1"),
     };
+    // `PLIRON_INLINE_LEAN_TP=1` (opt-in): the lean wrapper test after a
+    // two-pass (mode 2) refusal too.
+    let lean_tp: u8 = crate::env_get("PLIRON_INLINE_LEAN_TP").and_then(|s| s.parse().ok()).unwrap_or(0);
     let lean_k: usize = if always_only {
         0
     } else if let Some(k) = TEST_LEAN.with(|c| c.get()) {
@@ -4259,7 +4262,7 @@ pub fn run(
                         }
                         _ => true,
                     };
-                    let lean = lean_k > 0
+                    let mut lean = lean_k > 0
                         && !f.cold
                         && (cost > t || lean_dn + lean_dc > 0 || fanin_bites)
                         && !(lean_warm && doomed.get_or_insert_with(|| doomed_blocks(ctx, st, caller)).contains(&b))
@@ -4459,6 +4462,68 @@ pub fn run(
                                 eff_sn = lc.n;
                             }
                             grow = lc.n;
+                        }
+                    }
+                    // `PLIRON_INLINE_LEAN_TP`: the wrapper test also runs for
+                    // a callee that passed the raw score and that the
+                    // two-pass rescore (mode 2) refuses. The waiver above
+                    // runs only where the raw score failed, so a wrapper
+                    // raw scoring let through and mode 2's scaled threshold
+                    // turned down kept its call (tokio's `Result::unwrap_or`
+                    // dropping its unused `Poll<RestoreOnPending>` default:
+                    // 8 lean ops, one call, 28 against 23).
+                    // `=2`: only where the site passes the callee constants by
+                    // reference (`ref_consts_in`: the default built in a slot).
+                    if lean_tp > 0
+                        && twopass_active
+                        && twopass_mode == 2
+                        && !lean
+                        && !leancost
+                        && cost > t
+                        && lean_k > 0
+                        && !f.cold
+                        && !(lean_warm && doomed.get_or_insert_with(|| doomed_blocks(ctx, st, caller)).contains(&b))
+                        && (lean_tp == 1
+                            || !crate::inline_cost::ref_consts_in(
+                                ctx,
+                                st,
+                                &mut specref_images,
+                                op,
+                                &args,
+                                specref_scan,
+                                true,
+                            )
+                            .is_empty())
+                    {
+                        let (nmax, cmax) = (lean_k.saturating_add(lean_dn), 1usize.saturating_add(lean_dc));
+                        let lc = if let Some(&v) = lean_memo.get(cs) {
+                            Some(v)
+                        } else if lean_over.get(cs).is_some_and(|&(n, c)| nmax <= n && cmax <= c) {
+                            None
+                        } else {
+                            let v = crate::inline_cost::lean_cost_le(ctx, st, ci.op, &lean_pure, nmax, cmax);
+                            match v {
+                                Some(v) => {
+                                    lean_memo.insert(cs.clone(), v);
+                                }
+                                None => {
+                                    lean_over.insert(cs.clone(), (nmax, cmax));
+                                }
+                            }
+                            v
+                        };
+                        if let Some(lc) = lc {
+                            let ln = lc.n.saturating_sub(lean_dn);
+                            let lcalls = lc.ncalls.saturating_sub(lean_dc);
+                            if ln <= lean_k && lcalls <= 1 {
+                                if verbose && pliron_cfg::tracing_on() {
+                                    tracing::debug!(target: "pliron::inline", "lean_tp {sym} <- {cs}: lean={ln} cost={cost} t={t}");
+                                }
+                                lean = true;
+                                lean_n = ln;
+                                lean_calls = lcalls;
+                                t = cost;
+                            }
                         }
                     }
                     // `PLIRON_INLINE_SPECREF_LEAN`: scored by its lean size

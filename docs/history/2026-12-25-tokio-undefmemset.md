@@ -520,3 +520,27 @@ rest within 10. Stanza `partslotgep` (a `Restore(Cell<Option<u8>>)` with a
 `try_with` body: output equal to stock off and on, 1 and 4 CGUs, -O and
 opt-level 0; the guard is copied into `poll2`; keying every `gep` at offset
 0 changes the output).
+
+## 19. Lean wrappers the two-pass rescore refused (`PLIRON_INLINE_LEAN_TP`, measured mixed)
+
+After §18 the hottest coop call is `drop_glue::<Poll<RestoreOnPending>>`,
+200k calls from mpsc `recv`'s `PollFn::poll`: `Result::unwrap_or` drops its
+unused default `Poll::Ready(RestoreOnPending(None))`. The glue is 9 raw ops,
+8 lean, one call. The raw score passes (cost 28), so §17's lean waiver,
+which runs only where the raw score failed, never looks at it; two-pass
+mode 2 then rescores it against its scaled threshold (23) and refuses.
+
+`PLIRON_INLINE_LEAN_TP=1` runs the wrapper test after a mode-2 refusal too.
+It takes 91 sites in tokio, all drop glue (`Option<Waker>`, the
+`Poll`/`Result` coop wrappers, `MutexGuard`, `Notified`, ...): tokio exact
+299.69M -> 297.30M (1.0896x -> 1.0809x); the other seven popular crates
+equal to the instruction. Held-out exact: html -133.5k (-0.145%), blind-sig
+-37.7k (-0.12%), json -5.7k, but regex +134.2k (+0.30%:
+`drop_glue::<[Inst]>` +153k under `c_utf8_seq`) and pulldown +89.8k
+(+0.19%: `scan_containers` no longer goes into `parse_block`, whose growth
+budget the new inlines took: -1.98M there, +1.95M in the call). Not a
+default under "no trading gains". `=2`, only where `ref_consts_in` sees
+constants passed by reference (the default built in a slot), takes nothing
+on tokio: the site is past the `match`'s join. Next: charge these inlines no
+growth (they replace a call with a test), or decide them with the caller's
+known slot bytes after the join.
