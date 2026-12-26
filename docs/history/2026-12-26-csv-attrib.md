@@ -75,8 +75,88 @@ exempting `drop_glue` shifted `+1.066M` into
 | `httparse` | `100.40M` | `119.62M` (`1.1914x`) | `119.62M` (`1.1914x`) | `119.62M` (`1.1914x`) | `0.00M` |
 | `sha2` | `21.73M` | `27.16M` (`1.2496x`) | — | `27.16M` (`1.2496x`) | `0.00M` |
 
-## 4. Remaining open items (documented only)
+## 4. Round 2 follow-up (re-measured on `08234677`)
 
-- `read_record` DFA `b37`: `v1+280`/`v1+354` rematerialized as `add x20, x0, #0x118/0x162` (`+3.02M` net vs pre-`MEMOFF_HOIST`, `+6.03M` vs LLVM), `self.line` reload (`+3.02M`), `v77` reload after `self.line` store in `b41` (`+1.46M`), unconditional `ends` address add (`+2.82M`).
-- `csv_core::writer::Writer::field` (`+4.31M`): LLVM unrolls `should_quote` 8/4-wide and calls out-of-line `memcpy`.
-- `Row::deserialize` / `read_record` inlining split.
+Re-measure on `08234677`: LLVM `521.05M`, pliron `548.51M` (**`1.0527x`**,
+`+27.46M`; `<csv_core::reader::Reader>::read_record` `193.15M -> 208.48M`,
+`+15.34M`).
+
+### Fixes landed default-on
+
+3. **`PLIRON_ELABKEEP_ADDR`** (`adb8a66e` opt-in, default-on on aarch64 via
+   `pliron_aarch64_knob`, `=0` off): with `PLIRON_ELABPOP=1`, a loop whose exit
+   block precedes a body block in domtree preorder pops its loop stack entry
+   early, letting an in-loop `iconst` operand trigger `ELABKEEP`'s
+   operand-in-loop veto and sink `v1 + 280` / `v1 + 354` back into `b37`.
+   Excluding `iconst` operands for hoisted 64-bit `iadd`/`isub` in call-free
+   loops (cloning non-dominating `iconst`s into `e.hoist_block`, copying
+   `value_to_best_value[nv]`, and setting `remat_arg = true`) keeps both bases
+   in the preheader without `ELABPOP=0`'s `+6.70M` `Row::deserialize`
+   regression. Gated to aarch64 by default (x86-64 folds `[base+idx+disp]`).
+   Test: `pliron-clif-opt/tests/elabkeep_addr.rs`.
+   - `csv`: `548.51M -> 542.86M` (**`-5.65M`**, `1.0419x`; `read_record`
+     `208.48M -> 202.86M`).
+   - 10/10 popular crates flat or better, equal checksums: `tokio -0.54M`
+     (`296.15M -> 295.61M`), `zstd -0.03M` (`327.45M -> 327.42M`), `blake3`
+     `-0.02M` (`89.61M -> 89.59M`), `ripgrep +0.03M` (`554.35M -> 554.38M`),
+     `arrow +0.01M` (`151.81M -> 151.82M`), `image` `228.56M` (`0.9444x`),
+     `httparse` `101.90M` (`1.0149x`), `rayon` `75.63M`, `sha2` `27.39M`
+     (`0.00M` each).
+4. **`PLIRON_INDUCT_AMODE_STEP`** (opt-in, default-on, `=0` off): in
+   `indvars.rs`, `evicts_base` overrode the `amode_scale` skip for
+   `ends + nend * 8` even though `nend` is conditionally incremented, so
+   `edge_value` fell back to `emit_lin` (`v6 + v863 * 8`) inside the loop on
+   both back-edges (`block50`/`block270`) — keeping `v6` live anyway and
+   hoisting the address add out of `block41` onto 100% of iterations. Skipping
+   the override unless every back-edge steps cleanly (`iv` or `iv + invariant`)
+   leaves `str x18, [x5, x3, lsl #3]` in `block41`. Test:
+   `pliron-clif-opt/tests/induct_amode_step.rs` (passes `=1`, fails `=0`).
+   - `csv`: `542.86M ->` **`539.84M` (`1.0361x`, `-3.02M`**, `read_record`
+     `202.86M -> 199.84M`, `+6.70M` vs LLVM `193.15M`).
+   - 10/10 popular crates flat or better, equal checksums: `ripgrep +0.01M`
+     (`554.38M -> 554.39M`), `tokio -0.01M` (`295.61M -> 295.60M`), all other
+     crates `0.00M`.
+
+### Opt-in finding (`PLIRON_LOADFWD_LOADADD=1`, NOT flipped default-on)
+
+In `read_record`'s `lf-escape` trace, all four `noalias` parameters (`v1`
+`self`, `v2` `input`, `v4` `output`, `v6` `ends`) were falsely marked escaped
+in `loadfwd::isolated_escapes_x`: `v1`/`v4`/`v6` at `iadd(base, dyn_idx)` and
+`v2` at the 2-pred BOM-strip block param. `PLIRON_LOADFWD_LOADADD=1` (test:
+`pliron-clif-opt/tests/loadfwd_loadadd.rs`, 4/4 on including soundness
+negatives covering `kill_inner`, `kill_st`, and `may_write_iso`; fails on
+positive when `=0`) keeps load-only dynamic-offset `iadd` roots isolated with
+`dyn_owner` invalidation:
+- `csv`: `539.84M -> 535.97M` (**`-3.87M`**, `1.0286x`; `read_record`
+  `199.84M -> 195.57M`, **`-4.27M`**, only `+2.42M` vs LLVM `193.15M`;
+  `Writer::field` `+0.40M` because `loadpre` hoisted `self.state.quoting` into
+  `block0` across `self.state.in_field = true`).
+- With `PLIRON_LOADPRE_CARRY=1` added on top: `read_record` stayed `195.57M`
+  (`0.00M` gain) while `Row::deserialize` regressed `+3.15M` (`54.85M ->
+  58.00M`), so `LOADPRE_CARRY` remains skipped.
+- Kept opt-in because on the other popular crates `ripgrep` regressed `+1.05M`
+  (`554.39M -> 555.43M`, `PikeVM::search_imp`: `pikevm.rs:1298 +2.12M` vs
+  `1379 -1.06M`) and `zstd` `+0.53M` (`327.42M -> 327.95M`), `arrow +0.06M`
+  (all other 6 crates `0.00M`).
+
+### `Writer::field` re-attribution (callgrind `memcpy` caller counts)
+
+Counting `memcpy` calls and inclusive instructions per caller showed that the
+headline `+4.31M` in `<csv_core::writer::Writer>::field` (`16.25M -> 20.56M`)
+is mostly offset by our inline `memcpy` pyramid replacing LLVM's out-of-line
+`memcpy` calls (`184,695` calls / `3.04M` in LLVM vs `210` calls / `0.27M` in
+pliron; the remaining `-3.23M` of total `-6.00M` `memcpy` delta is in
+`__libc_malloc_impl` / `deserialize_string`). Real net `Writer::field` gap is
+**`+1.54M`** (~7.7 insns/call), not `+4.31M`. `csv-core`'s `needs_quotes` is
+already manually 8-wide unrolled in source; LLVM also emits a 4-byte tail loop
+and tail-merges `write_optimistic`'s two `copy_from_slice` arms with `csel`.
+Not touched (anti-overfit).
+
+### Remaining open items
+
+- `<csv_core::reader::Reader>::read_record` `+6.70M` vs LLVM (`self.line`
+  `+3.02M` and `b41` `v77` `+1.46M`, both closed by opt-in
+  `PLIRON_LOADFWD_LOADADD=1`).
+- `Writer::field` `+1.54M` net, `write_record` `+1.88M`, `deserialize_string`
+  `+1.81M`, `drop_glue::<Row>` `+1.27M`, `terminator`/`quote`/`delimiter`
+  `+1.42M`, and `Row::deserialize`/`read_record` inlining split.

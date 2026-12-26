@@ -813,7 +813,7 @@ column; instructions take the minimum over rounds.
 | ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x (1.130x at `e3c71e43`, 1.125x♭, 1.121x♭, 1.123x♭, **1.123x**‡‡) |
 | image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶, 0.963x‖, **0.950x**‡‡) |
 | arrow (polars slot) | 1.355x (**1.132x**⋄) | 1.010x (**0.942x**⋄) | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, 1.267x‖, 1.175x⋄, 1.095x⋄, **1.091x**‡‡) |
-| csv | 1.093x | 0.984x | 1.097x (**1.053x**‡‡) |
+| csv | 1.093x | 0.984x | 1.097x (**1.036x**‡‡) |
 | sha2 | 1.511x | 1.016x | 1.250x |
 | httparse | 1.173x (**1.016x**✦) | 0.943x (**0.768x**✦) | 1.187x (**1.028x**✦) |
 | tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, 1.0809x♭, 1.077x‡‡, **1.033x**§§) |
@@ -1076,6 +1076,19 @@ x86-64 unchanged (byte-identical).
 -23.45M total; `scan_and_copy` at 10-for-10 LLVM parity)**, zstd -0.29M,
 image -0.14M, blake3 -0.01M; 10/10 popular crates equal checksums and flat or
 better (prior to `c3093765`).
+Round 2 (`08234677` baseline `548.51M`, `1.0527x`):
+(3) `PLIRON_ELABKEEP_ADDR` (vendored aarch64 default, `=0` off): keeps
+hoisted 64-bit `iadd`/`isub(base, iconst)` out of call-free loops across
+`PLIRON_ELABPOP=1` (`v1+280`/`v1+354` in `read_record`). csv `548.51M ->
+542.86M` (`-5.65M`), tokio `-0.54M`, zstd `-0.03M`, blake3 `-0.02M`.
+(4) `PLIRON_INDUCT_AMODE_STEP` (`indvars.rs`, default on, `=0` off): skips
+`evicts_base` override on `amode_scale` targets when a back-edge passes a
+conditional IV (stops `emit_lin` from hoisting `ends + nend*8` onto both
+back-edges). csv `542.86M ->` **539.84M (1.0361x, -8.67M round 2 / -32.38M
+total; `read_record` 199.84M vs 193.15M)**; 10/10 popular crates flat or better.
+`PLIRON_LOADFWD_LOADADD` stays opt-in (csv `-3.87M -> 535.97M`, `read_record`
+`195.57M`, but ripgrep `+1.05M` and zstd `+0.53M`). Callgrind `memcpy` caller
+counts show `Writer::field`'s real net gap is `+1.54M`, not `+4.31M`.
 
 image at the same close: exact **0.9626x** (232.97M against 242.02M, the
 same with `PLIRON_ELABKEEP_EXACT=0`). It was 0.942x at ¶ and 0.9511x after
