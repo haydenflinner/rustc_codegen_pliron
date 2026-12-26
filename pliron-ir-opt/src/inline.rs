@@ -2888,6 +2888,15 @@ pub fn run(
     > = std::cell::RefCell::new(FxHashMap::default());
     let cold_sites = crate::env_is("PLIRON_INLINE_COLD", "1");
     let cold_once = crate::env_is("PLIRON_INLINE_COLDONCE", "1");
+    // `PLIRON_INLINE_COLDONCE_LOOP=1` (opt-in): a `#[cold]` single-caller
+    // callee that contains a loop never gets the free single-site inline
+    // into a non-`#[cold]` caller. Pasting a cold loop into a small hot
+    // wrapper (e.g. `BitWriter::write_bits_64 -> write_bits_64_cold`)
+    // injects loop-carried spills into the fast path and bloats the
+    // wrapper past its own callers' inline threshold, while keeping
+    // loop-free cold shims (`RawVecInner::reserve::do_reserve_and_handle`)
+    // unchanged.
+    let cold_once_loop = crate::env_is("PLIRON_INLINE_COLDONCE_LOOP", "1");
     // `PLIRON_INLINE_DROPLIM=<n>` (opt-in): a drop-glue callee's threshold
     // never exceeds n. Glue bodies lower ~1 op:1 insn (stores and calls, no
     // slack), so even mid-size glue is far past LLVM's threshold — LLVM
@@ -3349,9 +3358,9 @@ pub fn run(
         && callers.is_none()
         && crate::env_is("PLIRON_INLINE_XCGU_LATE", "1");
     for sym in order {
-        let (caller, caller_tf) = {
+        let (caller, caller_tf, caller_cold) = {
             let cf = &st.funcs[&sym];
-            (cf.op, cf.target_features)
+            (cf.op, cf.target_features, cf.cold)
         };
         if st.opt_skip.contains(&caller) || (late && st.xcgu_made.contains(sym.as_str())) {
             continue;
@@ -3636,6 +3645,17 @@ pub fn run(
                             }
                             && !rec_caller
                             && !(cold_once && f.cold && !f.inline_hint)
+                            && !{
+                                let blocked = cold_once_loop
+                                    && f.cold
+                                    && !f.inline_hint
+                                    && !caller_cold
+                                    && callee_has_loop(ctx, st, &mut has_loop, cs, ci.op);
+                                if blocked {
+                                    free_guard = "coldloop";
+                                }
+                                blocked
+                            }
                             && !(once1 && free_used.contains(cs.as_str()))
                             && freemax.is_none_or(|m| ci.n <= m)
                             // Guard against pasting multiple huge EH/call-heavy single-caller
