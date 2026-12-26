@@ -304,6 +304,20 @@ pub const DEFAULT_ON: &[&str] = &[
     // or better; smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`. Test
     // `unroll_late_fold.rs`. Off switch: `PLIRON_UNROLL_LATE_FOLD=0`.
     "PLIRON_UNROLL_LATE_FOLD",
+    // 2026-12-26 (`docs/history/2026-12-26-crypto-sha2-blake3.md`): vendored
+    // `PLIRON_BURR_SCHED` (`context.rs::burr_schedule` default on, `=0` off;
+    // listed here for env-matrix visibility) reschedules call-free blocks with
+    // `>= 24` peak in-block live FP/vector values in strictly linear O(N)
+    // bottom-up LIFO order (keeping pinned ops in original order and
+    // committing only when peak live vector pressure strictly drops), and
+    // stops `lastuse_schedule` from pulling destructive AArch64 SHA crypto ops
+    // ahead of three-address `Iadd`/`Bxor` consumers of their tied `arg0`.
+    // macOS sha2 `sha512::aarch64_sha3::compress` 1.210x -> 1.014x (overall
+    // 1.494x -> 1.014x, -32% insns; 54 -> 0 `mov.16b`s in `compress512`);
+    // 9/9 popular crates flat or better; smoke+std 8,581 fns 0 bad under
+    // `PLIRON_VERIFY=full`. Test `burr_sched.rs`.
+    // Off switch: `PLIRON_BURR_SCHED=0`.
+    "PLIRON_BURR_SCHED",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`

@@ -1544,7 +1544,7 @@ impl Context {
 
         let mut scheduled_blocks = FxHashSet::default();
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("PLIRON_BURR_SCHED").as_deref() == Ok("1")) {
+        if !*ENABLED.get_or_init(|| std::env::var("PLIRON_BURR_SCHED").as_deref() != Ok("0")) {
             return scheduled_blocks;
         }
 
@@ -1799,7 +1799,7 @@ impl Context {
         // reader of its `arg0` on behalf of a three-address `Iadd`/`Bxor`.
         static PROTECT_CRYPTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let protect_crypto = *PROTECT_CRYPTO
-            .get_or_init(|| std::env::var("PLIRON_BURR_SCHED").as_deref() == Ok("1"));
+            .get_or_init(|| std::env::var("PLIRON_BURR_SCHED").as_deref() != Ok("0"));
         fn is_tied_crypto(op: Opcode) -> bool {
             use Opcode::*;
             matches!(

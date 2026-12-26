@@ -6266,7 +6266,8 @@ pure DAGs in fixed left-to-right DFS order, which can emit an entire message
 schedule (e.g. SHA-512 hardware crypto's 64 `sha512su0`/`sha512su1` ops) up
 front before any `sha512h`/`sha512h2` round runs, leaving 40+ 128-bit vectors
 live simultaneously and forcing dozens of stack spills and `mov.16b` copies.
-Under `PLIRON_BURR_SCHED` (opt-in `=1`; keyed in `stepcache.rs::VENDOR_KNOBS`),
+Under `PLIRON_BURR_SCHED` (default on since 2026-12-26, `=0` off; keyed in
+`stepcache.rs::VENDOR_KNOBS`),
 call-free blocks whose peak in-block live FP/vector count reaches `>= 24` are
 rescheduled in strictly linear `O(N)` bottom-up LIFO order (pushing deeper-
 height predecessors first so shallow/leaf operands stay adjacent to their
