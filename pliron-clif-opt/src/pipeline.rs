@@ -6480,6 +6480,15 @@ fn s_ivptr(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_ivptr2(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let mut k = crate::ivptr::run_def(&mut p.clctx.func, an);
+    if k > 0 {
+        k += crate::ivdown::run_with(&mut p.clctx.func, an, true);
+        p.dump("ivptr2");
+    }
+    k
+}
+
 fn s_armhoist(p: &mut Pipe, an: &mut Analysis) -> usize {
     // Opt-in, measured on wasm only.
     if !p.target.is_wasm() {
@@ -7902,6 +7911,12 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             s_taildup_latch,
         )
         .needs(shape::BLOCKS2),
+        // Late `ivptr` + `ivdown` after `looprot2`/`egraph2` fold outer-loop
+        // address chains (`insertion_sort_shift_left`'s descending `start - i`
+        // inner shift loop). Replaces the back-edge address def in-place with
+        // `p + s`, folds `s` into load/store offsets, and shifts latch-block
+        // pre-increment `ne` compares onto the post-decrement counter.
+        step("ivptr2", "ivptr", Gate::OptIn("PLIRON_IVPTR_DEF"), s_ivptr2).needs(shape::LOOPS),
         // Legality, not optimization: `iconst.i128` reaches isel with no
         // lowering rule and panics. Any pass can mint one, so sweep last.
         Step {

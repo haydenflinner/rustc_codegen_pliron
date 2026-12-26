@@ -61,6 +61,15 @@ struct Edit {
 }
 
 pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
+    run_with(func, an, pliron_cfg::env_is("PLIRON_IVPTR_DEF", "1"))
+}
+
+/// When `post_dec` is true and a pre-increment compare (`icmp ne/eq i, n`)
+/// feeds only a `brif` in the same block as `i' = i + c`, shift the initial
+/// countdown by `+c` (`r0 = (n - i0) + c`) and branch on the post-decrement
+/// value `r' = r - c` instead of `r`, so `r` dies at `sub` and AArch64 emits
+/// `sub; cbnz` with no live-range copy.
+pub fn run_with(func: &mut Function, an: &mut Analysis, post_dec: bool) -> usize {
     // `ivptr` leaves the index's old address math behind, dead but
     // still a use until something sweeps it. Pure insts only: the CFG
     // and the cached analyses stay valid.
@@ -176,30 +185,6 @@ pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
     }
     let k = edits.len();
     for e in edits {
-        for &(inst, d) in &e.entries {
-            let mut cur = FuncCursor::new(func).at_inst(inst);
-            let dests = cur.func.dfg.insts[inst].branch_destination(&cur.func.dfg.jump_tables, &cur.func.dfg.exception_tables);
-            let i0 = match dests[d].args(&cur.func.dfg.value_lists).nth(e.slot) {
-                Some(BlockArg::Value(v)) => v,
-                _ => unreachable!("checked above"),
-            };
-            let r0 = cur.ins().isub(e.n, i0);
-            let func = cur.func;
-            let dfg = &mut func.dfg;
-            let bc = &mut dfg.insts[inst].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[d];
-            let blk = bc.block(&dfg.value_lists);
-            let mut args: Vec<BlockArg> = bc.args(&dfg.value_lists).collect();
-            args[e.slot] = BlockArg::Value(r0);
-            *bc = cranelift_codegen::ir::BlockCall::new(blk, args, &mut dfg.value_lists);
-        }
-        let ty = func.dfg.value_type(e.i);
-        let mut cur = FuncCursor::new(func).at_inst(e.step);
-        let neg = cur.ins().iconst(ty, e.c.wrapping_neg());
-        cur.func.replace(e.step).iadd(e.i, neg);
-        // A compare feeding only a `brif` becomes the counter itself as
-        // the condition (nonzero = `ne`; `eq` swaps the targets): the
-        // egraph would turn `icmp ne (iadd r, -1), 0` into `icmp ne r, 1`,
-        // keeping `r` and `r'` both live (an extra `mov` per trip).
         let t = func.dfg.first_result(e.cmp);
         let only_brif = match e.cmp_users[..] {
             [u] => match func.dfg.insts[u] {
@@ -208,10 +193,51 @@ pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
             },
             _ => false,
         };
+        let shift_to_post = post_dec
+            && e.x == e.i
+            && only_brif
+            && func.layout.inst_block(e.step) == func.layout.inst_block(e.cmp_users[0]);
+        let ty = func.dfg.value_type(e.i);
+        for &(inst, d) in &e.entries {
+            let mut cur = FuncCursor::new(func).at_inst(inst);
+            let dests = cur.func.dfg.insts[inst].branch_destination(&cur.func.dfg.jump_tables, &cur.func.dfg.exception_tables);
+            let i0 = match dests[d].args(&cur.func.dfg.value_lists).nth(e.slot) {
+                Some(BlockArg::Value(v)) => v,
+                _ => unreachable!("checked above"),
+            };
+            let mut r0 = if shift_to_post && iconst_of(cur.func, i0) == Some(0) {
+                e.n
+            } else {
+                cur.ins().isub(e.n, i0)
+            };
+            if shift_to_post {
+                let c_val = cur.ins().iconst(ty, e.c);
+                r0 = cur.ins().iadd(r0, c_val);
+            }
+            let func = cur.func;
+            let dfg = &mut func.dfg;
+            let bc = &mut dfg.insts[inst].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[d];
+            let blk = bc.block(&dfg.value_lists);
+            let mut args: Vec<BlockArg> = bc.args(&dfg.value_lists).collect();
+            args[e.slot] = BlockArg::Value(r0);
+            *bc = cranelift_codegen::ir::BlockCall::new(blk, args, &mut dfg.value_lists);
+        }
+        let mut cur = FuncCursor::new(func).at_inst(e.step);
+        let neg = cur.ins().iconst(ty, e.c.wrapping_neg());
+        cur.func.replace(e.step).iadd(e.i, neg);
+        // A compare feeding only a `brif` becomes the counter itself as
+        // the condition (nonzero = `ne`; `eq` swaps the targets): the
+        // egraph would turn `icmp ne (iadd r, -1), 0` into `icmp ne r, 1`,
+        // keeping `r` and `r'` both live (an extra `mov` per trip).
         if only_brif {
             let u = e.cmp_users[0];
+            let br_val = if shift_to_post {
+                func.dfg.first_result(e.step)
+            } else {
+                e.x
+            };
             if let InstructionData::Brif { arg, blocks, .. } = &mut func.dfg.insts[u] {
-                *arg = e.x;
+                *arg = br_val;
                 if e.cc == IntCC::Equal {
                     blocks.swap(0, 1);
                 }

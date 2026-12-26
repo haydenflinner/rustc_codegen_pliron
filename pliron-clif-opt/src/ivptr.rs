@@ -156,6 +156,7 @@ fn entry_args(func: &Function, cfg: &cranelift_codegen::flowgraph::ControlFlowGr
 /// A pointer param `p` (slot `kp`) of header `h` with `p = base + s * (i - 1)`
 /// on every trip, `i` the index param in slot `ki`.
 struct Cand {
+    lp: cranelift_codegen::loop_analysis::Loop,
     h: Block,
     latch: cranelift_codegen::ir::Inst,
     di: usize,
@@ -163,6 +164,7 @@ struct Cand {
     ki: usize,
     p: Value,
     s: i64,
+    back_val: Value,
     base: Lin,
     single_entry: bool,
 }
@@ -216,7 +218,18 @@ fn find(func: &Function, an: &mut Analysis, param: bool) -> Vec<Cand> {
                 // Every entry: p0 == B + s * (i0 - 1).
                 let want = base.add(&Lin { k: s.wrapping_mul(i0.wrapping_sub(1)), t: vec![] }, 1);
                 if entries.iter().all(|e| lin(func, e[kp], 0) == want) {
-                    out.push(Cand { h, latch: latch.inst, di, kp, ki, p, s, base, single_entry });
+                    let mut back_val = back[kp];
+                    if let Some(sp) = sp {
+                        let mut n = 0;
+                        while let Some(&a) = sp.get(&back_val) {
+                            back_val = func.dfg.resolve_aliases(a);
+                            n += 1;
+                            if n > 8 {
+                                break;
+                            }
+                        }
+                    }
+                    out.push(Cand { lp, h, latch: latch.inst, di, kp, ki, p, s, back_val, base, single_entry });
                 }
             }
         }
@@ -232,22 +245,148 @@ pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
 /// `param`: linear forms read through the parameters of blocks with one
 /// incoming edge (`PLIRON_IVPTR_PARAM`, see `single_pred_params`).
 pub fn run_with(func: &mut Function, an: &mut Analysis, param: bool) -> usize {
-    let edits: Vec<Cand> = find(func, an, param).into_iter().filter(|_| pliron_cfg::bisect("ivptr")).collect();
+    run_inner(func, an, param, pliron_cfg::env_is("PLIRON_IVPTR_DEF", "1"))
+}
+
+/// Late `ivptr` with in-place back-edge definition replacement and offset
+/// folding into memory uses (`PLIRON_IVPTR_DEF=1`).
+pub fn run_def(func: &mut Function, an: &mut Analysis) -> usize {
+    run_inner(func, an, true, true)
+}
+
+fn run_inner(func: &mut Function, an: &mut Analysis, param: bool, def_replace: bool) -> usize {
+    let mut seen: FxHashMap<(Block, usize), ()> = FxHashMap::default();
+    let edits: Vec<Cand> = find(func, an, param)
+        .into_iter()
+        .filter(|c| seen.insert((c.h, c.kp), ()).is_none())
+        .filter(|_| pliron_cfg::bisect("ivptr"))
+        .collect();
     let n = edits.len();
-    for Cand { latch: inst, di, kp, p, s, .. } in edits {
-        let mut cur = FuncCursor::new(func).at_inst(inst);
-        let np = cur.ins().iadd_imm_s(p, s);
+    if n == 0 {
+        return 0;
+    }
+    // Pre-check which `back_val` definitions live inside their loop and are
+    // dominated by the loop header (so `p` dominates `def_inst`).
+    let mut def_info: Vec<Option<(cranelift_codegen::ir::Inst, Block, Block)>> = Vec::with_capacity(n);
+    if def_replace {
+        let CfgDtLa { dt, la, .. } = an.cfg_dt_la(func);
+        for c in &edits {
+            let info = (c.back_val != c.p
+                && func.dfg.value_type(c.back_val) == func.dfg.value_type(c.p))
+            .then(|| {
+                let def_inst = func.dfg.value_def(c.back_val).inst()?;
+                if func.dfg.inst_results(def_inst) != [c.back_val] {
+                    return None;
+                }
+                let def_blk = func.layout.inst_block(def_inst)?;
+                let latch_blk = func.layout.inst_block(c.latch)?;
+                (la.is_in_loop(def_blk, c.lp) && dt.block_dominates(c.h, def_blk))
+                    .then_some((def_inst, def_blk, latch_blk))
+            })
+            .flatten();
+            def_info.push(info);
+        }
+    } else {
+        def_info.resize(n, None);
+    }
+
+    // Single O(N) pass over the function for all `def_replace` edits:
+    // 1) Fold memory uses (`load`/`store`) of `back_val` into `(p, offset + s)`
+    //    when `offset + s` fits `Offset32`, so body loads don't keep `p + s`
+    //    materialized ahead of a latch store (letting AArch64 fuse `[p], #s`).
+    // 2) Track whether every remaining use of `back_val` is on `c.latch` so
+    //    `def_inst` can sink right before `c.latch`.
+    let mut active_defs: FxHashMap<Value, usize> = FxHashMap::default();
+    for (idx, (c, info)) in edits.iter().zip(&def_info).enumerate() {
+        if info.is_some() {
+            active_defs.entry(c.back_val).or_insert(idx);
+        }
+    }
+    let mut only_latch_use = vec![true; n];
+    if !active_defs.is_empty() {
+        let blocks: Vec<Block> = func.layout.blocks().collect();
+        for b in blocks {
+            let insts: Vec<cranelift_codegen::ir::Inst> = func.layout.block_insts(b).collect();
+            for inst in insts {
+                match func.dfg.insts[inst] {
+                    InstructionData::Load { arg, offset, .. } => {
+                        let v = func.dfg.resolve_aliases(arg);
+                        if let Some(&idx) = active_defs.get(&v) {
+                            if let Ok(s32) = i32::try_from(edits[idx].s)
+                                && let Some(noff) = i32::from(offset).checked_add(s32)
+                            {
+                                if let InstructionData::Load { arg, offset, .. } = &mut func.dfg.insts[inst] {
+                                    *arg = edits[idx].p;
+                                    *offset = noff.into();
+                                }
+                                continue;
+                            }
+                            if inst != edits[idx].latch {
+                                only_latch_use[idx] = false;
+                            }
+                        }
+                    }
+                    InstructionData::Store { args, offset, .. } => {
+                        let v0 = func.dfg.resolve_aliases(args[0]);
+                        if let Some(&idx) = active_defs.get(&v0)
+                            && inst != edits[idx].latch
+                        {
+                            only_latch_use[idx] = false;
+                        }
+                        let v1 = func.dfg.resolve_aliases(args[1]);
+                        if let Some(&idx) = active_defs.get(&v1) {
+                            if let Ok(s32) = i32::try_from(edits[idx].s)
+                                && let Some(noff) = i32::from(offset).checked_add(s32)
+                            {
+                                if let InstructionData::Store { args, offset, .. } = &mut func.dfg.insts[inst] {
+                                    args[1] = edits[idx].p;
+                                    *offset = noff.into();
+                                }
+                            } else if inst != edits[idx].latch {
+                                only_latch_use[idx] = false;
+                            }
+                        }
+                    }
+                    _ => {
+                        for v in func.dfg.inst_values(inst) {
+                            let rv = func.dfg.resolve_aliases(v);
+                            if let Some(&idx) = active_defs.get(&rv)
+                                && inst != edits[idx].latch
+                            {
+                                only_latch_use[idx] = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (idx, (c, info)) in edits.into_iter().zip(def_info).enumerate() {
+        if let Some((def_inst, def_blk, latch_blk)) = info
+            && active_defs.get(&c.back_val) == Some(&idx)
+        {
+            let ty = func.dfg.value_type(c.p);
+            if def_blk != latch_blk && only_latch_use[idx] {
+                func.layout.remove_inst(def_inst);
+                func.layout.insert_inst(def_inst, c.latch);
+            }
+            let mut cur = FuncCursor::new(func).at_inst(def_inst);
+            let k = cur.ins().iconst(ty, c.s);
+            cur.func.replace(def_inst).iadd(c.p, k);
+            continue;
+        }
+        let mut cur = FuncCursor::new(func).at_inst(c.latch);
+        let np = cur.ins().iadd_imm_s(c.p, c.s);
         let func = cur.func;
         let dfg = &mut func.dfg;
-        let bc = &mut dfg.insts[inst].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[di];
+        let bc = &mut dfg.insts[c.latch].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[c.di];
         let blk = bc.block(&dfg.value_lists);
         let mut args: Vec<BlockArg> = bc.args(&dfg.value_lists).collect();
-        args[kp] = BlockArg::Value(np);
+        args[c.kp] = BlockArg::Value(np);
         *bc = cranelift_codegen::ir::BlockCall::new(blk, args, &mut dfg.value_lists);
     }
-    if n > 0 {
-        an.invalidate(func);
-    }
+    an.invalidate(func);
     n
 }
 
