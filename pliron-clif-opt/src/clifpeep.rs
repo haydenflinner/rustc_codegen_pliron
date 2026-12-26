@@ -8628,10 +8628,12 @@ pub fn vrebuild_id(func: &mut Function) -> usize {
     n
 }
 
-/// Trace `v = extractlane(mid, l)` back to `(src, src_lane)`, peeking through
-/// an `insertlane` chain on `mid` when lane `l` was itself copied from an
-/// `extractlane(src, src_lane)`.
-fn trace_extract(func: &Function, v: Value, l: u8) -> Option<(Value, u8)> {
+/// Trace `v = extractlane(mid, el)` back to `(src, src_lane)`, peeking through
+/// an `insertlane` chain on `mid` when lane `el` was itself copied from an
+/// `extractlane(src, src_lane)`. Accepts either low-half (`el == l`, including
+/// through an intermediate 64-bit vector) or direct high-half (`el == l + lc`)
+/// extracts.
+fn trace_extract(func: &Function, v: Value, l: u8, lc: u8) -> Option<(Value, u8)> {
     let v = func.dfg.resolve_aliases(v);
     let ei = func.dfg.value_def(v).inst()?;
     let InstructionData::BinaryImm8 {
@@ -8642,7 +8644,7 @@ fn trace_extract(func: &Function, v: Value, l: u8) -> Option<(Value, u8)> {
     else {
         return None;
     };
-    if el != l {
+    if el != l && el != l.wrapping_add(lc) {
         return None;
     }
     let mut cur = func.dfg.resolve_aliases(mid);
@@ -8660,7 +8662,7 @@ fn trace_extract(func: &Function, v: Value, l: u8) -> Option<(Value, u8)> {
         else {
             break;
         };
-        if il == l {
+        if il == el {
             let lv = func.dfg.resolve_aliases(lv);
             let ei2 = func.dfg.value_def(lv).inst()?;
             let InstructionData::BinaryImm8 {
@@ -8750,7 +8752,7 @@ pub fn vwiden_id(func: &mut Function) -> usize {
                         ok = false;
                         break;
                     }
-                    let Some((s, sl)) = trace_extract(pos.func, ev, l) else {
+                    let Some((s, sl)) = trace_extract(pos.func, ev, l, lc as u8) else {
                         ok = false;
                         break;
                     };
@@ -17519,6 +17521,49 @@ mod tests {
         {
             panic!("dem64 narrow shift miscompiled: {m}\n{}", after.display());
         }
+    }
+
+    /// Regression for `simd_adler32::reduce_add_blocks` under `PLIRON_VSPLAT=1`:
+    /// when lowering already folded `vget_high_u8`'s intermediate `insertlane`
+    /// chain into direct `extractlane(src_i8x16, l + 8)`, `vwiden_id` must
+    /// still recognize the chain and fold it to `uwiden_high(src)`.
+    #[test]
+    fn vwiden_id_direct_high_half_extract() {
+        let src = "function %f(i8x16) -> i16x8 {
+            const0 = 0x00000000000000000000000000000000
+        block0(v0: i8x16):
+            v1 = vconst.i16x8 const0
+            v2 = extractlane v0, 8
+            v3 = uextend.i16 v2
+            v4 = insertlane v1, v3, 0
+            v5 = extractlane v0, 9
+            v6 = uextend.i16 v5
+            v7 = insertlane v4, v6, 1
+            v8 = extractlane v0, 10
+            v9 = uextend.i16 v8
+            v10 = insertlane v7, v9, 2
+            v11 = extractlane v0, 11
+            v12 = uextend.i16 v11
+            v13 = insertlane v10, v12, 3
+            v14 = extractlane v0, 12
+            v15 = uextend.i16 v14
+            v16 = insertlane v13, v15, 4
+            v17 = extractlane v0, 13
+            v18 = uextend.i16 v17
+            v19 = insertlane v16, v18, 5
+            v20 = extractlane v0, 14
+            v21 = uextend.i16 v20
+            v22 = insertlane v19, v21, 6
+            v23 = extractlane v0, 15
+            v24 = uextend.i16 v23
+            v25 = insertlane v22, v24, 7
+            return v25
+        }";
+        let mut f = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let n = vwiden_id(&mut f);
+        assert_eq!(n, 1, "expected direct high-half extractlane chain to fold:\n{}", f.display());
+        let txt = format!("{}", f.display());
+        assert!(txt.contains("uwiden_high v0"), "expected uwiden_high v0:\n{txt}");
     }
 }
 
