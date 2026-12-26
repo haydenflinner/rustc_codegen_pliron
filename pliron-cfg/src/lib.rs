@@ -164,6 +164,19 @@ pub const DEFAULT_ON: &[&str] = &[
     // zstd -0.02M). Off switches: `=0` (`PLIRON_INLINE_DROPLIM=64` prior cap).
     "PLIRON_X64_ATOMIC_ORDER",
     "PLIRON_MASK01_NICHE",
+    // 2026-12-26 (`docs/history/2026-12-26-wasm-simd.md`): skip `punroll`
+    // unrolling of `loopvec` scalar remainder/epilogue loops (runs `< VF*UNROLL`
+    // iterations, 0 on aligned lengths; `-1,984 B` on wasm32 SIMD bench with
+    // zero runtime loss) and cap `loopvec` unroll at 2 on wasm32 for heavy
+    // multi-stage widening (`elem*4 <= acc` or `Widen::Mul`) and FOR loops
+    // (`-1,622 B` more, `k_i16_dot` 0.972x, `k_count_eq`/`k_sum_u8`/`k_split_ws`
+    // flat `1.000-1.006x` min-of-9; total wasm32 SIMD module `26,439 B ->
+    // 23,280 B`, `2.533x -> 2.231x` stock even after vectorizing 3 more
+    // kernels). smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`. Tests
+    // `no_vecepi_skips_loopvec_scalar_tail` and
+    // `for_param_vectorizes_word_count_and_delta`. Off switches: `=0`.
+    "PLIRON_PUNROLL_NO_VECEPI",
+    "PLIRON_VEC_WASM_BIGU2",
     // 2026-12-26 (`docs/history/2026-12-26-wasm-simd.md`): flatten small pure
     // short-circuit cascades in `ifconv2` (gated on `p.simd && p.flags.loopvec`)
     // and vectorize first-order recurrences (`p_{i+1} = lane_expr(i)`) in
