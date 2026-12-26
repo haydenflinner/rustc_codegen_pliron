@@ -61,11 +61,6 @@ block4(v16: f64x2):
 }";
 
 fn compile_vcode(clif: &str) -> String {
-    if std::env::var_os("PLIRON_LATCH_EQ_INV").is_none() {
-        // SAFETY: `PLIRON_LATCH_EQ_INV=0` overrides this to verify the test
-        // fails without the transform.
-        unsafe { std::env::set_var("PLIRON_LATCH_EQ_INV", "1"); }
-    }
     let mut b = settings::builder();
     b.set("opt_level", "speed").unwrap();
     let isa = cranelift_codegen::isa::lookup_by_name("aarch64-apple-darwin")

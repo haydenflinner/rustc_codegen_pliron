@@ -208,6 +208,19 @@ pub const DEFAULT_ON: &[&str] = &[
     // smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`. Test
     // `mergethread_backedge.rs`. Off switch: `PLIRON_MERGETHREAD_BACKEDGE=0`.
     "PLIRON_MERGETHREAD_BACKEDGE",
+    // 2026-12-26 (`docs/history/2026-12-26-arrow-round2.md`): vendored
+    // `PLIRON_LATCH_EQ_INV` (`context.rs::latch_eq_inv` default on, `=0` off;
+    // listed here for env-matrix visibility) shifts loop-header pre-bump
+    // equality compares `icmp eq/ne(x, end)` to `icmp eq/ne(x +/- K, end +/- K)`
+    // against loop-invariant bounds (dominating values, constants, or
+    // loop-invariant header params) when all other uses of `x` precede the
+    // bump and `x` is dead on exit, unlocking AArch64 post-index `ldr [x], #K`
+    // and dropping back-edge pointer copies. arrow exact: 149.14M -> 145.80M
+    // (1.0709x -> 1.0469x, -3.35M across `Sum`/`Min`/`Max` nullable lanes;
+    // `Min`/`Max` now -2.57M below LLVM); 9/9 popular crates flat or better,
+    // checksums equal, smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`.
+    // Test `latch_eq_inv.rs`. Off switch: `PLIRON_LATCH_EQ_INV=0`.
+    "PLIRON_LATCH_EQ_INV",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`

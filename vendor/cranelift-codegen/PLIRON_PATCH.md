@@ -6139,5 +6139,10 @@ forcing a back-edge pointer `mov`. Under `PLIRON_LATCH_EQ_INV=1` (keyed in
 `stepcache.rs::VENDOR_KNOBS`), when all other uses of `x` precede the bump and
 compare and `x` is dead on exit, `icmp eq/ne(x, end)` rewrites to
 `icmp eq/ne(x ± K, end ± K)` with `end ± K` computed outside the loop (folding
-into existing `base + C` offsets when present). Opt-in. Test
-`pliron-clif-opt/tests/latch_eq_inv.rs`.
+into existing `base + C` offsets when present). Test
+`pliron-clif-opt/tests/latch_eq_inv.rs`. Default on since 2026-12-26
+(`PLIRON_LATCH_EQ_INV=0` off): arrow exact `1.0709x -> 1.0469x` (`-3.35M`
+across `Sum`/`Min`/`Max` nullable lanes, `Min`/`Max` now `-2.57M` below LLVM),
+9/9 popular crates flat or better (`blake3` 0 changed fns, `ripgrep` 0 hot
+regressions), checksums equal, smoke+std 8,581 fns 0 bad under
+`PLIRON_VERIFY=full`.

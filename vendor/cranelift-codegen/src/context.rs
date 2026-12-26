@@ -1801,17 +1801,18 @@ impl Context {
         }
     }
 
-    /// PLIRON (`PLIRON_LATCH_EQ_INV`, opt-in): shift a loop-header pre-bump
-    /// equality compare `icmp eq/ne(x, end)` to `icmp eq/ne(x ± K, end ± K)`
-    /// when `x` is bumped by constant `K` in the header, all other uses of
-    /// `x` in the header precede both the bump and the compare (e.g. a load
-    /// `[x]` before `x_next = iadd(x, K)`), `x` is dead on exit, and `end` is
-    /// loop-invariant (either a dominating value outside the loop, a constant,
-    /// or a loop-invariant header parameter whose only other uses are
-    /// self-passing back-edges). Modular `2^W` addition/subtraction by a
-    /// constant is a bijection so `Equal`/`NotEqual` are bit-exact with no
-    /// overflow assumptions, while `x` now dies at `x ± K` — exposing AArch64
-    /// post-index `ldr [x], #K` and eliminating the back-edge pointer copy.
+    /// PLIRON (`PLIRON_LATCH_EQ_INV`, default on since 2026-12-26, `=0` off):
+    /// shift a loop-header pre-bump equality compare `icmp eq/ne(x, end)` to
+    /// `icmp eq/ne(x ± K, end ± K)` when `x` is bumped by constant `K` in the
+    /// header, all other uses of `x` in the header precede both the bump and
+    /// the compare (e.g. a load `[x]` before `x_next = iadd(x, K)`), `x` is
+    /// dead on exit, and `end` is loop-invariant (either a dominating value
+    /// outside the loop, a constant, or a loop-invariant header parameter
+    /// whose only other uses are self-passing back-edges). Modular `2^W`
+    /// addition/subtraction by a constant is a bijection so `Equal`/`NotEqual`
+    /// are bit-exact with no overflow assumptions, while `x` now dies at
+    /// `x ± K` — exposing AArch64 post-index `ldr [x], #K` and eliminating the
+    /// back-edge pointer copy.
     fn latch_eq_inv(&mut self) {
         use crate::cursor::{Cursor, FuncCursor};
         use crate::ir::condcodes::IntCC;
@@ -1824,7 +1825,7 @@ impl Context {
         use smallvec::SmallVec;
 
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_LATCH_EQ_INV").as_deref() == Ok("1")) {
+        if !*ON.get_or_init(|| std::env::var("PLIRON_LATCH_EQ_INV").as_deref() != Ok("0")) {
             return;
         }
         if self.func.layout.num_blocks() == 0 {
