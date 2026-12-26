@@ -74,6 +74,21 @@ pub const DEFAULT_ON: &[&str] = &[
     // 5,427 fns 0 bad; appbench-ext lz4 1.063x, chacha 0.980x flat.
     // Off switch: `PLIRON_POPCNT_SWAR=0`.
     "PLIRON_POPCNT_SWAR",
+    // 2026-12-26 (`docs/history/2026-12-26-arrow-vec.md`): `VEC_BITPACK`
+    // loop-vectorizes lane-index bit-packing OR reductions
+    // `acc |= (pred as T) << shift` (i8/i16/i32/i64/f32/f64 lanes into
+    // i16/i32/i64 accumulators, LSB-first or MSB-first, aligned or unaligned
+    // wrapping shifts; skips i64 on baseline SSE2 without `cmp64`);
+    // `VEC_XLCSSA` LCSSA-closes dedicated arg-free exits of exact-multiple
+    // constant-trip post-tested loops (and skips `TryCallRet`/`TryCallExn`
+    // in `exit_bare`'s forward cone) so `XARGS` eliminates the scalar tail.
+    // arrow exact: `collect_bool<i64>` 8.27M -> 2.38M (-5.90M),
+    // `apply_op<i32>` 8.24M -> 1.34M (-6.90M, -1.02M below LLVM); 10/10
+    // popular crates flat or better, checksums equal, smoke+std 8,581 fns
+    // 0 bad under `PLIRON_VERIFY=full`. Test `vec_bitpack.rs`.
+    // Off switches: `PLIRON_VEC_BITPACK=0`, `PLIRON_VEC_XLCSSA=0`.
+    "PLIRON_VEC_BITPACK",
+    "PLIRON_VEC_XLCSSA",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`
