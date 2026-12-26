@@ -1796,6 +1796,112 @@ fn counted_on() -> bool {
     *ON
 }
 
+/// `PLIRON_PUNROLL_COUNTED_CARRY=1` (opt-in): a branchless carry-stepping
+/// counted loop — a header parameter `p` updated on the latch backedge by
+/// `iadd(p, uextend(icmp ...))` or `select(icmp ..., p + 1, p)` — unrolls
+/// even when its trip count is unknown. Covers `branchless_partition` /
+/// compact / count loops (e.g. `rayon::slice::sort::recurse`) without
+/// unrolling unrelated short table loops (e.g. `fdeflate::read_compressed`).
+fn counted_carry_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_COUNTED_CARRY", "1"));
+    *ON
+}
+
+fn has_carry_step(func: &Function, h: Block, latch: Block, chain: &[Block]) -> bool {
+    if chain.iter().any(|&b| {
+        func.layout.block_insts(b).any(|i| {
+            let op = func.dfg.insts[i].opcode();
+            op.is_call() || op.other_side_effects()
+        })
+    }) {
+        return false;
+    }
+    let Some(term) = func.layout.last_inst(latch) else {
+        return false;
+    };
+    let hparams = func.dfg.block_params(h);
+    let Some(bc) = func.dfg.insts[term]
+        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+        .iter()
+        .find(|bc| bc.block(&func.dfg.value_lists) == h)
+    else {
+        return false;
+    };
+    let is_uext_icmp = |v: Value| -> bool {
+        let v = func.dfg.resolve_aliases(v);
+        let Some(di) = func.dfg.value_def(v).inst() else {
+            return false;
+        };
+        match func.dfg.insts[di] {
+            InstructionData::Unary {
+                opcode: Opcode::Uextend,
+                arg,
+            } => {
+                let arg = func.dfg.resolve_aliases(arg);
+                func.dfg
+                    .value_def(arg)
+                    .inst()
+                    .is_some_and(|ci| func.dfg.insts[ci].opcode() == Opcode::Icmp)
+            }
+            InstructionData::IntCompare { .. } => true,
+            _ => false,
+        }
+    };
+    let is_succ = |base: Value, cand: Value| -> bool {
+        let base = func.dfg.resolve_aliases(base);
+        let cand = func.dfg.resolve_aliases(cand);
+        let Some(di) = func.dfg.value_def(cand).inst() else {
+            return false;
+        };
+        match func.dfg.insts[di] {
+            InstructionData::Binary {
+                opcode: Opcode::Iadd,
+                args,
+            } => {
+                let a = func.dfg.resolve_aliases(args[0]);
+                let b = func.dfg.resolve_aliases(args[1]);
+                (a == base && iconst(func, b) == Some(1))
+                    || (b == base && iconst(func, a) == Some(1))
+            }
+            _ => false,
+        }
+    };
+    for (idx, arg) in bc.args(&func.dfg.value_lists).enumerate() {
+        let BlockArg::Value(v) = arg else { continue };
+        let Some(&p) = hparams.get(idx) else { continue };
+        let v = func.dfg.resolve_aliases(v);
+        let Some(di) = func.dfg.value_def(v).inst() else {
+            continue;
+        };
+        match func.dfg.insts[di] {
+            InstructionData::Binary {
+                opcode: Opcode::Iadd,
+                args,
+            } => {
+                let a = func.dfg.resolve_aliases(args[0]);
+                let b = func.dfg.resolve_aliases(args[1]);
+                if (a == p && is_uext_icmp(b)) || (b == p && is_uext_icmp(a)) {
+                    return true;
+                }
+            }
+            InstructionData::Ternary {
+                opcode: Opcode::Select,
+                args,
+            } => {
+                let c = args[0];
+                let t = func.dfg.resolve_aliases(args[1]);
+                let f = func.dfg.resolve_aliases(args[2]);
+                if is_uext_icmp(c) && ((t == p && is_succ(p, f)) || (f == p && is_succ(p, t))) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// `PLIRON_PUNROLL_FILL=1` (opt-in): a pure splat fill — every memory
 /// effect in the chain a store of a loop-invariant value, no loads, no
 /// calls — unrolls even when its trip count is unknown. The stores of K
@@ -2869,7 +2975,8 @@ fn run_loop(
         })();
         if known.is_none_or(|t| t < 2 * k) {
             let fill = fill_on() && pure_fill(func, &body, &chain);
-            if wk < 2 && !fill && !cvec {
+            let carry = counted_carry_on() && has_carry_step(func, h, latch, &chain);
+            if wk < 2 && !fill && !cvec && !carry {
                 bail!("counted loop of unknown length");
             }
             if wk >= 2 {
