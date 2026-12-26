@@ -31,7 +31,7 @@ pub struct PassConfig {
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
 /// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`,
-/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD`, `PLIRON_A64_PMULL_LANE`, `PLIRON_A64_UABDL`, `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT`, `PLIRON_A64_FLAGDUP`, `PLIRON_A64_NEGSHL`, `PLIRON_A64_ADDLSL1`, `PLIRON_A64_BITBIF`, `PLIRON_A64_SHIFTREG`, `PLIRON_A64_TLSOUT`, `PLIRON_A64_ATOMFREE`, `PLIRON_REMAT_SADDR_IDX`, `PLIRON_ELABKEEP_EXACT`, `PLIRON_ELABKEEP_ADDR`, `PLIRON_XORSEL`, `PLIRON_ROTVAR`, `PLIRON_SHIFT_NEG`, `PLIRON_AMODESHARE_ISHL`, `PLIRON_A64_POPCNT_VEC` and `PLIRON_SHRINKWRAP_FRAME` (aarch64; its unset value is mode `2`), `PLIRON_X64_SSE2SHUF` (x86-64 without SSSE3), `PLIRON_X64_ANDZF` (x86-64), and the vendored
+/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD`, `PLIRON_A64_PMULL_LANE`, `PLIRON_A64_UABDL`, `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT`, `PLIRON_A64_FLAGDUP`, `PLIRON_A64_NEGSHL`, `PLIRON_A64_ADDLSL1`, `PLIRON_A64_BITBIF`, `PLIRON_A64_SHIFTREG`, `PLIRON_A64_TLSOUT`, `PLIRON_A64_ATOMFREE`, `PLIRON_REMAT_SADDR_IDX`, `PLIRON_ELABKEEP_EXACT`, `PLIRON_ELABKEEP_ADDR`, `PLIRON_XORSEL`, `PLIRON_ROTVAR`, `PLIRON_SHIFT_NEG`, `PLIRON_UEXT32_ALU`, `PLIRON_AMODESHARE_ISHL`, `PLIRON_A64_POPCNT_VEC` and `PLIRON_SHRINKWRAP_FRAME` (aarch64; its unset value is mode `2`), `PLIRON_X64_SSE2SHUF` (x86-64 without SSSE3), `PLIRON_X64_ANDZF` (x86-64), and the vendored
 /// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`,
 /// `PLIRON_WTREE_EFFECT`, `PLIRON_WDCE`, `PLIRON_WIVREBASE`
 /// (and `PLIRON_WBRIF`, whose unset value is the `lean` mode), and
@@ -50,6 +50,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // zstd -0.02M). Off switches: `=0` (`PLIRON_INLINE_DROPLIM=64` prior cap).
     "PLIRON_X64_ATOMIC_ORDER",
     "PLIRON_MASK01_NICHE",
+    // 2026-12-26 (`docs/history/2026-12-26-zstd.md`): extend `PLIRON_UEXT32_CLEAN`
+    // on AArch64 to the 12 audited 32-bit W-writing ALU ops (`Iadd`/`Isub`/
+    // `Ineg`/`Imul`/`Ishl`/`Ushr`/`Sshr`/`Bnot`/`Udiv`/`Sdiv`/`Urem`/`Srem`),
+    // skipping redundant `mov w, w` on `uextend.i64`. zstd exact 290.33M ->
+    // 287.45M (-2.88M, 0.9953x -> 0.9854x, -4.25M below LLVM; macOS 0.9733x
+    // instr, 0.9209x cycles), image macOS 0.9506x -> 0.9227x (-6.75M!),
+    // ripgrep -0.60M, rayon -0.24M, 9/9 popular crates flat or better,
+    // checksums equal, smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`.
+    // Test `uext32_alu.rs`. Off switch: `PLIRON_UEXT32_ALU=0`.
+    "PLIRON_UEXT32_ALU",
     // 2026-12-26 (`docs/history/2026-12-26-zstd.md`): rewrite `x & ((1 << n) - 1)`
     // to `x & ~(-1 << n)` on AArch64 so `band_not` emits `lsl; bic` (dropping
     // `sub #1`), sharing one `iconst -1` per block. zstd exact 292.72M ->

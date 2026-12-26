@@ -255,12 +255,12 @@ pub(crate) fn uext32_clean_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("PLIRON_UEXT32_CLEAN").as_deref() != Ok("0"))
 }
 
-/// PLIRON: `PLIRON_UEXT32_ALU=1` (opt-in) extends `i32_uext_clean` to
-/// 32-bit ALU ops whose AArch64 lowerings always write a W-register
-/// (architecturally zeroing bits 32..63).
+/// PLIRON: `PLIRON_UEXT32_ALU` (default on since 2026-12-26, `=0` off) extends
+/// `i32_uext_clean` to 32-bit ALU ops whose AArch64 lowerings always write a
+/// W-register (architecturally zeroing bits 32..63).
 pub(crate) fn uext32_alu_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_UEXT32_ALU").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("PLIRON_UEXT32_ALU").as_deref() != Ok("0"))
 }
 
 fn i32_uext_clean(

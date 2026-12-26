@@ -6362,8 +6362,8 @@ variable rotates remain recognized when `W - s` folds to `-s`. Test
 
 ### `PLIRON_UEXT32_ALU`: 32-bit W-register ALU ops are already zero-extended to `i64`
 
-`isa/aarch64/lower/isle.rs` (`uext32_alu_enabled`, `i32_uext_clean`; opt-in
-`=1`, keyed in `stepcache.rs::VENDOR_KNOBS`). Extends `PLIRON_UEXT32_CLEAN`
+`isa/aarch64/lower/isle.rs` (`uext32_alu_enabled`, `i32_uext_clean`; default on
+since 2026-12-26, `=0` off, keyed in `stepcache.rs::VENDOR_KNOBS`). Extends `PLIRON_UEXT32_CLEAN`
 to the 12 audited 32-bit integer ALU opcodes whose AArch64 lowering rules
 always write a 32-bit W-register (`Iadd`, `Isub`, `Ineg`, `Imul`, `Ishl`,
 `Ushr`, `Sshr`, `Bnot`, `Udiv`, `Sdiv`, `Urem`, `Srem`), architecturally
