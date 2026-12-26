@@ -6454,3 +6454,15 @@ permutation mask, replacing `movdqa + psrld + pslld + por`. Test
   `iadd` into a second `iadd.i32` copy (`csv` `read_record` `-6.04M`,
   `ripgrep` flat with `-1.5 KB` `.text`). Keyed in `stepcache.rs::VENDOR_KNOBS`.
   Test `pliron-clif-opt/tests/x64_rgcsv_wave1.rs`.
+
+### `PLIRON_X64_FCVT_INRANGE`: guarded in-range `fcvt_to_uint_sat` -> `cvttss2si`/`cvttsd2si`
+
+`machinst/lower.rs`, `isa/x64/inst.isle`, `isa/x64/lower/isle.rs`,
+`isa/x64/lower.isle` (opt-in `=1`, keyed in `stepcache.rs::VENDOR_KNOBS`).
+Mirrors `div_guarded_nonzero`: walks up to 8 immediate dominators for unique-
+predecessor `brif` edges proving `val` is strictly ordered in
+`(-1.0, min(max_k + 1, 2^31))` (rejecting all `UnorderedOr*` bounds so NaN is
+never accepted). When proven, lowers `fcvt_to_uint_sat.{i8,i16,i32}` and the
+widened `ireduce.{i8,i16}(umin(umax(fcvt_to_uint_sat.i32 val, 0), max_k))`
+forms directly to `x64_cvttss2si32`/`x64_cvttsd2si32` with no `maxss`/`minss`
+clamp or overflow repair. Test `pliron-clif-opt/tests/x64_fcvt_inrange.rs`.

@@ -2829,6 +2829,115 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         false
     }
 
+    /// PLIRON (`PLIRON_X64_FCVT_INRANGE`): is `val` proven strictly ordered in
+    /// `(-1.0, min(max_k + 1, 2^31))` at `cur_inst` by dominating single-
+    /// predecessor `brif` guards (e.g. Rust's `f32`/`f64` range check before
+    /// `to_int_saturating` / `fcvt_to_uint_sat`)?
+    ///
+    /// On that range (NaN and +/-inf excluded because only strictly ordered
+    /// `FloatCC` bounds are accepted), truncation toward zero (`cvttss2si` /
+    /// `cvttsd2si` to signed `i32`) yields an integer in `[0, min(max_k, i32::MAX)]`,
+    /// matching `fcvt_to_uint_sat` identically including on `(-1.0, 0.0]`.
+    /// Walks at most 8 immediate dominators (bounded O(1) per conversion).
+    pub(crate) fn fcvt_in_u_range(&mut self, val: Value, max_k: u64) -> bool {
+        use crate::ir::condcodes::{CondCode, FloatCC};
+
+        let Some(cur_inst) = self.cur_inst else {
+            return false;
+        };
+        let Some(cur_block) = self.f.layout.inst_block(cur_inst) else {
+            return false;
+        };
+        let val = self.f.dfg.resolve_aliases(val);
+        let lim = (max_k as f64 + 1.0).min(2_147_483_648.0);
+
+        // Ensure lazy CFG + domtree are initialized.
+        let _ = self.postindex_dominates(cur_block, cur_block);
+
+        let fconst_f64 = |v: Value| -> Option<f64> {
+            let v = self.f.dfg.resolve_aliases(v);
+            let inst = self.f.dfg.value_def(v).inst()?;
+            match self.f.dfg.insts[inst] {
+                InstructionData::UnaryIeee32 {
+                    opcode: crate::ir::Opcode::F32const,
+                    imm,
+                } => Some(f64::from(f32::from_bits(imm.bits()))),
+                InstructionData::UnaryIeee64 {
+                    opcode: crate::ir::Opcode::F64const,
+                    imm,
+                } => Some(f64::from_bits(imm.bits())),
+                _ => None,
+            }
+        };
+
+        let mut lo_ok = false;
+        let mut hi_ok = false;
+        let mut blk = cur_block;
+        for _ in 0..8 {
+            let pred_inst = {
+                let cfg = self.analysis_cfg.as_ref().unwrap();
+                let mut preds = cfg.pred_iter(blk);
+                match (preds.next(), preds.next()) {
+                    (Some(p), None) => Some(p.inst),
+                    _ => None,
+                }
+            };
+            if let Some(pinst) = pred_inst
+                && let InstructionData::Brif { arg, blocks, .. } = self.f.dfg.insts[pinst]
+            {
+                let then_b = blocks[0].block(&self.f.dfg.value_lists);
+                let else_b = blocks[1].block(&self.f.dfg.value_lists);
+                if then_b != else_b {
+                    let arg = self.f.dfg.resolve_aliases(arg);
+                    if let Some(cinst) = self.f.dfg.value_def(arg).inst()
+                        && let InstructionData::FloatCompare { cond, args, .. } =
+                            self.f.dfg.insts[cinst]
+                    {
+                        let a0 = self.f.dfg.resolve_aliases(args[0]);
+                        let a1 = self.f.dfg.resolve_aliases(args[1]);
+                        let cc = if then_b == blk {
+                            cond
+                        } else {
+                            debug_assert_eq!(else_b, blk);
+                            cond.complement()
+                        };
+                        let (cc, c) = if a0 == val {
+                            (cc, fconst_f64(a1))
+                        } else if a1 == val {
+                            (cc.swap_args(), fconst_f64(a0))
+                        } else {
+                            (cc, None)
+                        };
+                        if let Some(c) = c
+                            && c.is_finite()
+                        {
+                            // Only strictly ordered comparisons (never UnorderedOr*)
+                            // are accepted, so NaN is guaranteed excluded.
+                            match cc {
+                                FloatCC::GreaterThan if c >= -1.0 => lo_ok = true,
+                                FloatCC::GreaterThanOrEqual if c > -1.0 => lo_ok = true,
+                                FloatCC::LessThan if c <= lim => hi_ok = true,
+                                FloatCC::LessThanOrEqual if c < lim => hi_ok = true,
+                                _ => {}
+                            }
+                            if lo_ok && hi_ok {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(idom_blk) = self.postindex_dt.as_ref().unwrap().idom(blk) else {
+                break;
+            };
+            if idom_blk == blk {
+                break;
+            }
+            blk = idom_blk;
+        }
+        false
+    }
+
     /// PLIRON: the lazily-built set of narrow-clean blockparams for this
     /// function (aarch64 `narrow_uext_clean`). `build` computes it once.
     pub fn clean_blockparams(

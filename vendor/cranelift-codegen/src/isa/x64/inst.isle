@@ -1486,6 +1486,14 @@
 (decl pure pliron_x64_fcvt_uwiden () bool)
 (extern constructor pliron_x64_fcvt_uwiden pliron_x64_fcvt_uwiden)
 
+;; pliron: gate for lowering guarded in-range `fcvt_to_uint_sat` directly to
+;; `cvttss2si`/`cvttsd2si` (opt-in: `PLIRON_X64_FCVT_INRANGE=1`).
+(decl pure pliron_x64_fcvt_inrange () bool)
+(extern constructor pliron_x64_fcvt_inrange pliron_x64_fcvt_inrange)
+
+(decl pure pliron_fcvt_in_u_range (Value u64) bool)
+(extern constructor pliron_fcvt_in_u_range pliron_fcvt_in_u_range)
+
 ;; pliron: gate for byte-aligned 32-bit lane vector rotates (8/16/24) ->
 ;; `pshufb`/`vpshufb` (opt-in: `PLIRON_X64_VROTR_PSHUFB=1`).
 (decl pure pliron_x64_vrotr_pshufb () bool)
