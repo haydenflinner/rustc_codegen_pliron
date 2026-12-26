@@ -2176,6 +2176,7 @@ fn plan(
             let c2 = count(func, dt, &info, &kinds, e2, body_mem, false);
             if c2.as_ref().is_some_and(|c2| {
                 c2.iv == c.iv
+                    && c2.base == c.base
                     && c2.bound == c.bound
                     && c2.step == c.step
                     && c2.stay == c.stay
@@ -2979,6 +2980,13 @@ fn plan(
             why!(fname; "trips_ptr {:?} {} {:?} {}", info.h, cnt.stay, cnt.post_tested, cnt.on_next);
         };
         (Ins::Div(Box::new(len), Box::new(Ins::K(deb))), ps)
+    } else if cnt.base.is_some() && cnt.step > 0 && (cnt.step & (cnt.step - 1)) == 0 {
+        // `cparm`-dropped pointer IV: exit compares `base + iv` against
+        // `bound`, where `iv` steps by `cnt.step` bytes per iteration.
+        let Some((len, ps)) = trips_ptr(&cnt, cnt.step) else {
+            why!(fname; "trips_ptr {:?} {} {:?} {}", info.h, cnt.stay, cnt.post_tested, cnt.on_next);
+        };
+        (Ins::Div(Box::new(len), Box::new(Ins::K(cnt.step))), ps)
     } else {
         let Some(t) = trips_idx(&cnt) else {
             why!(fname; "trips_idx {:?} {} {:?} {}", info.h, cnt.stay, cnt.post_tested, cnt.on_next);
@@ -7889,6 +7897,178 @@ mod tests {
         assert_eq!(bands, 4, "{func}");
         consts.sort_unstable();
         assert_eq!(consts, [1, 7, 0x20, 0xf7]);
+    }
+
+    fn tcfg32() -> TargetFrontendConfig {
+        TargetFrontendConfig {
+            default_call_conv: CallConv::SystemV,
+            pointer_width: PointerWidth::U32,
+            page_size_align_log2: 12,
+        }
+    }
+
+    /// Post-`cparm` loop shapes on wasm32: a 0-based byte-offset IV (`step=4`)
+    /// whose exit test compares `base + iv` against an invariant end pointer
+    /// (`k_sum_u32` post-tested `eq`, `k_dot_i32` pre-tested `ult`).
+    #[test]
+    fn base_inv_count_vectorizes() {
+        let build_sum = || {
+            use cranelift_codegen::ir::AbiParam;
+            let mut func = Function::new();
+            func.signature.params.push(AbiParam::new(types::I32));
+            func.signature.params.push(AbiParam::new(types::I32));
+            func.signature.returns.push(AbiParam::new(types::I32));
+            let mut bctx = FunctionBuilderContext::new();
+            {
+                let mut b = FunctionBuilder::new(&mut func, &mut bctx);
+                let entry = b.create_block();
+                let head = b.create_block();
+                let exit = b.create_block();
+                b.append_block_params_for_function_params(entry);
+                let base = b.block_params(entry)[0];
+                let end = b.block_params(entry)[1];
+                b.append_block_param(head, types::I32); // acc
+                b.append_block_param(head, types::I32); // off (step 4)
+                b.append_block_param(exit, types::I32);
+
+                b.switch_to_block(entry);
+                let z = b.ins().iconst(types::I32, 0);
+                b.ins().jump(head, &[z.into(), z.into()]);
+
+                b.switch_to_block(head);
+                let acc = b.block_params(head)[0];
+                let off = b.block_params(head)[1];
+                let addr = b.ins().iadd(base, off);
+                let x = b
+                    .ins()
+                    .load(types::I32, MemFlagsData::new().with_notrap(), addr, 0);
+                let acc1 = b.ins().iadd(acc, x);
+                let done = b.ins().icmp(IntCC::Equal, addr, end);
+                let c4 = b.ins().iconst(types::I32, 4);
+                let off1 = b.ins().iadd(off, c4);
+                b.ins().brif(done, exit, &[acc1.into()], head, &[acc1.into(), off1.into()]);
+
+                b.switch_to_block(exit);
+                let r = b.block_params(exit)[0];
+                b.ins().return_(&[r]);
+                b.seal_all_blocks();
+            }
+            func
+        };
+
+        let build_dot = || {
+            use cranelift_codegen::ir::AbiParam;
+            let mut func = Function::new();
+            func.signature.params.push(AbiParam::new(types::I32));
+            func.signature.params.push(AbiParam::new(types::I32));
+            func.signature.params.push(AbiParam::new(types::I32));
+            func.signature.returns.push(AbiParam::new(types::I32));
+            let mut bctx = FunctionBuilderContext::new();
+            {
+                let mut b = FunctionBuilder::new(&mut func, &mut bctx);
+                let entry = b.create_block();
+                let head = b.create_block();
+                let body = b.create_block();
+                let exit = b.create_block();
+                b.append_block_params_for_function_params(entry);
+                let a = b.block_params(entry)[0];
+                let bp = b.block_params(entry)[1];
+                let end = b.block_params(entry)[2];
+                b.append_block_param(head, types::I32); // acc
+                b.append_block_param(head, types::I32); // off (step 4)
+                b.append_block_param(exit, types::I32);
+
+                b.switch_to_block(entry);
+                let z = b.ins().iconst(types::I32, 0);
+                b.ins().jump(head, &[z.into(), z.into()]);
+
+                b.switch_to_block(head);
+                let acc = b.block_params(head)[0];
+                let off = b.block_params(head)[1];
+                let pa = b.ins().iadd(a, off);
+                let pb = b.ins().iadd(bp, off);
+                let go = b.ins().icmp(IntCC::UnsignedLessThan, pa, end);
+                b.ins().brif(go, body, &[], exit, &[acc.into()]);
+
+                b.switch_to_block(body);
+                let xa = b
+                    .ins()
+                    .load(types::I32, MemFlagsData::new().with_notrap(), pa, 0);
+                let xb = b
+                    .ins()
+                    .load(types::I32, MemFlagsData::new().with_notrap(), pb, 0);
+                let prod = b.ins().imul(xa, xb);
+                let acc1 = b.ins().iadd(acc, prod);
+                let c4 = b.ins().iconst(types::I32, 4);
+                let off1 = b.ins().iadd(off, c4);
+                b.ins().jump(head, &[acc1.into(), off1.into()]);
+
+                b.switch_to_block(exit);
+                let r = b.block_params(exit)[0];
+                b.ins().return_(&[r]);
+                b.seal_all_blocks();
+            }
+            func
+        };
+
+        // Bidirectional check on `loopidiom::count_with`: fails when disabled,
+        // matches with `base = Some(base)` when enabled.
+        for mut f in [build_sum(), build_dot()] {
+            let mut an = crate::pipeline::Analysis::default();
+            let crate::pipeline::CfgDtLa { cfg, dt, la } = an.cfg_dt_la(&f);
+            let lp = la.loops().next().expect("one loop");
+            let info = gather(&f, &cfg, &dt, &la, lp).expect("gather");
+            let kinds = param_kinds(&f, &info);
+            let mem = info
+                .body
+                .iter()
+                .flat_map(|&b| f.layout.block_insts(b))
+                .find(|&i| f.dfg.insts[i].opcode().can_load())
+                .unwrap();
+            assert!(
+                crate::loopidiom::count_with(&f, &dt, &info, &kinds, info.exits[0], mem, false, false)
+                    .is_none(),
+                "must fail without baseinv"
+            );
+            let cnt = crate::loopidiom::count_with(
+                &f,
+                &dt,
+                &info,
+                &kinds,
+                info.exits[0],
+                mem,
+                false,
+                true,
+            )
+            .expect("must match with baseinv");
+            assert!(cnt.base.is_some());
+
+            // End-to-end `loopvec::run` check when `PLIRON_COUNT_BASEINV=1`.
+            let on = pliron_cfg::env_is("PLIRON_COUNT_BASEINV", "1");
+            let mut an2 = crate::pipeline::Analysis::default();
+            let n = run(
+                &mut f,
+                &mut an2,
+                "base_inv",
+                &FxHashSet::default(),
+                tcfg32(),
+                true,
+                false,
+                true,
+                &FxHashMap::default(),
+                WideCaps::BASE,
+            );
+            if on {
+                assert_eq!(n, 1, "must vectorize when PLIRON_COUNT_BASEINV=1:\n{f}");
+                assert!(has_typed_inst(&f, types::I32X4), "expected i32x4:\n{f}");
+                let flags = cranelift_codegen::settings::Flags::new(
+                    cranelift_codegen::settings::builder(),
+                );
+                cranelift_codegen::verify_function(&f, &flags).unwrap();
+            } else {
+                assert_eq!(n, 0, "must stay scalar when PLIRON_COUNT_BASEINV=0:\n{f}");
+            }
+        }
     }
 }
 

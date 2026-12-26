@@ -868,6 +868,9 @@ pub fn count_trip_max(
     h: Block,
     cnt: &Count,
 ) -> Option<u64> {
+    if cnt.base.is_some() {
+        return None;
+    }
     let le = matches!(
         cnt.stay,
         IntCC::UnsignedLessThanOrEqual | IntCC::SignedLessThanOrEqual
@@ -1197,6 +1200,11 @@ pub struct Count {
     /// Header param index of the induction variable.
     pub(crate) iv: Value,
     pub(crate) iv0: Value,
+    /// Optional loop-invariant base added to `iv` in the exit test
+    /// (`icmp cc (base + iv), bound`, `PLIRON_COUNT_BASEINV=1`), as produced
+    /// when `cparm` drops a stepped pointer param in favor of a 0-based
+    /// byte-offset IV.
+    pub(crate) base: Option<Value>,
     pub(crate) step: i64,
     /// Bound the exit test compares against (invariant value).
     pub(crate) bound: Value,
@@ -1423,6 +1431,52 @@ pub fn outv(func: &Function, info: &Info, kinds: &[Param], v: Value) -> Option<V
     Some(v)
 }
 
+fn count_baseinv_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_COUNT_BASEINV", "1"));
+    *ON
+}
+
+/// Like [`iv_side`], and when `baseinv` is true also matches `iadd(base, iv)`
+/// (or `iadd(base, iv + step)`) where `base` is loop-invariant (`outv`).
+fn iv_side_base(
+    func: &Function,
+    info: &Info,
+    kinds: &[Param],
+    v: Value,
+    baseinv: bool,
+) -> Option<(usize, bool, Option<Value>)> {
+    if let Some((idx, on_next)) = iv_side(func, info, kinds, v) {
+        return Some((idx, on_next, None));
+    }
+    if !baseinv {
+        return None;
+    }
+    let v = func.dfg.resolve_aliases(v);
+    let ValueDef::Result(inst, _) = func.dfg.value_def(v) else {
+        return None;
+    };
+    let InstructionData::Binary {
+        opcode: Opcode::Iadd,
+        args: [a, b],
+    } = func.dfg.insts[inst]
+    else {
+        return None;
+    };
+    let (a, b) = (func.dfg.resolve_aliases(a), func.dfg.resolve_aliases(b));
+    if let Some(base) = outv(func, info, kinds, a)
+        && let Some((idx, on_next)) = iv_side(func, info, kinds, b)
+    {
+        return Some((idx, on_next, Some(base)));
+    }
+    if let Some(base) = outv(func, info, kinds, b)
+        && let Some((idx, on_next)) = iv_side(func, info, kinds, a)
+    {
+        return Some((idx, on_next, Some(base)));
+    }
+    None
+}
+
 /// Match the exit test: a `brif` on `icmp cc x y` where one side tracks an
 /// iv param and the other is loop-invariant. Returns the count model.
 pub fn count(
@@ -1433,6 +1487,19 @@ pub fn count(
     exit: Edge,
     store: Inst,
     relax: bool,
+) -> Option<Count> {
+    count_with(func, dt, info, kinds, exit, store, relax, count_baseinv_on())
+}
+
+pub fn count_with(
+    func: &Function,
+    dt: &DominatorTree,
+    info: &Info,
+    kinds: &[Param],
+    exit: Edge,
+    store: Inst,
+    relax: bool,
+    baseinv: bool,
 ) -> Option<Count> {
     let InstructionData::Brif { arg, .. } = func.dfg.insts[exit.inst] else {
         return None;
@@ -1473,31 +1540,32 @@ pub fn count(
             (relax && iconst(func, v).is_some()).then_some(v)
         })
     };
-    let ((idx, on_next), bound, stay) = if let Some(t) = iv_side(func, info, kinds, x) {
-        (t, bound_of(y)?, stay)
-    } else {
-        // `stay` reads `x cc y`; with the iv on the right it holds for
-        // `iv swap(cc) bound` (`n > i` is `i < n`). Without
-        // `PLIRON_COUNT_SWAP=1` it stays unswapped, which every consumer
-        // then reads as a test it does not model (`slice::reverse`'s
-        // `while i < n` is `icmp ugt n, i`: loopvec bailed on `ugt`).
-        // `PLIRON_COUNT_SWAP_ONEEXIT=1`: only for a loop with no other
-        // live exit (the edges left lead to dead ends or are never
-        // taken). The swap was for `slice::reverse`; what else it opened
-        // in regex-syntax was `loopvec`'s early-exit conversion of
-        // `[ClassUnicodeRange]` equality (two `i32` compares per element,
-        // about 270 instructions per loop, LLVM keeps it scalar): SIZ
-        // regex-syntax +2.3% (docs/history/2026-12-21-memstride.md).
-        let swap = pliron_cfg::env_is("PLIRON_COUNT_SWAP", "1")
-            && (!pliron_cfg::env_is("PLIRON_COUNT_SWAP_ONEEXIT", "1")
-                || info.exits.iter().all(|&e| {
-                    (e.inst == exit.inst && e.slot == exit.slot)
-                        || never_taken(func, e)
-                        || deadend(func, edge_dest(func, e))
-                }));
-        let stay = if swap { stay.swap_args() } else { stay };
-        (iv_side(func, info, kinds, y)?, bound_of(x)?, stay)
-    };
+    let ((idx, on_next, base), bound, stay) =
+        if let Some(t) = iv_side_base(func, info, kinds, x, baseinv) {
+            (t, bound_of(y)?, stay)
+        } else {
+            // `stay` reads `x cc y`; with the iv on the right it holds for
+            // `iv swap(cc) bound` (`n > i` is `i < n`). Without
+            // `PLIRON_COUNT_SWAP=1` it stays unswapped, which every consumer
+            // then reads as a test it does not model (`slice::reverse`'s
+            // `while i < n` is `icmp ugt n, i`: loopvec bailed on `ugt`).
+            // `PLIRON_COUNT_SWAP_ONEEXIT=1`: only for a loop with no other
+            // live exit (the edges left lead to dead ends or are never
+            // taken). The swap was for `slice::reverse`; what else it opened
+            // in regex-syntax was `loopvec`'s early-exit conversion of
+            // `[ClassUnicodeRange]` equality (two `i32` compares per element,
+            // about 270 instructions per loop, LLVM keeps it scalar): SIZ
+            // regex-syntax +2.3% (docs/history/2026-12-21-memstride.md).
+            let swap = pliron_cfg::env_is("PLIRON_COUNT_SWAP", "1")
+                && (!pliron_cfg::env_is("PLIRON_COUNT_SWAP_ONEEXIT", "1")
+                    || info.exits.iter().all(|&e| {
+                        (e.inst == exit.inst && e.slot == exit.slot)
+                            || never_taken(func, e)
+                            || deadend(func, edge_dest(func, e))
+                    }));
+            let stay = if swap { stay.swap_args() } else { stay };
+            (iv_side_base(func, info, kinds, y, baseinv)?, bound_of(x)?, stay)
+        };
     let Param::Step(step) = kinds[idx] else {
         return None;
     };
@@ -1509,6 +1577,7 @@ pub fn count(
     Some(Count {
         iv: func.dfg.block_params(info.h)[idx],
         iv0: info.entry_args[idx],
+        base,
         step,
         bound,
         stay,
@@ -1652,7 +1721,8 @@ pub fn guard_dead(func: &Function, cnt: &Count, e: Edge) -> bool {
     // a unit-step stay condition keeps `iv <= bound-1`, so the index stays
     // in `[0, bound-1]` (no wrap) on every iteration. The index must read
     // the *current* iv — `iv+step` wraps on the last iteration.
-    if let ValueDef::Result(ci, _) = func.dfg.value_def(c)
+    if cnt.base.is_none()
+        && let ValueDef::Result(ci, _) = func.dfg.value_def(c)
         && let InstructionData::IntCompare {
             opcode: Opcode::Icmp,
             cond,
@@ -1696,7 +1766,8 @@ pub fn guard_dead(func: &Function, cnt: &Count, e: Edge) -> bool {
     // when `iv0 >= k` is provable the subtraction can't wrap, so
     // `iv - k` stays in `[0, bound)` and the check never fires. (The
     // `iv + k` mirror is NOT dead — it can exceed `bound`.)
-    if !cnt.post_tested
+    if cnt.base.is_none()
+        && !cnt.post_tested
         && cnt.step > 0
         && matches!(
             cnt.stay,
@@ -1798,7 +1869,7 @@ pub fn guard_pred(
         ));
         return true;
     }
-    if cnt.step <= 0 {
+    if cnt.step <= 0 || cnt.base.is_some() {
         return false;
     }
     // `iv + k` / `iv - k` against an invariant limit.
@@ -1898,8 +1969,22 @@ pub fn start_expr(iv0: Value, base: Value, k: i64) -> Ins {
 /// Element count for an index induction (`iv` counts, address = base+iv*K).
 /// `ne` needs `step == 1`; `ult` divides the saturated difference.
 pub fn trips_idx(cnt: &Count) -> Option<(Ins, Vec<Pred>)> {
-    let iv0 = || Ins::Val(cnt.iv0);
+    let iv0 = || match cnt.base {
+        Some(b) => Ins::Add(Box::new(Ins::Val(b)), Box::new(Ins::Val(cnt.iv0))),
+        None => Ins::Val(cnt.iv0),
+    };
     let n = || Ins::Val(cnt.bound);
+    let base_ult_pred = || {
+        if cnt.base.is_some() && cnt.step > 1 {
+            vec![Pred::Cmp(
+                IntCC::UnsignedLessThanOrEqual,
+                n(),
+                Ins::K(-cnt.step),
+            )]
+        } else {
+            Vec::new()
+        }
+    };
     match (cnt.stay, cnt.post_tested, cnt.on_next) {
         // `while iv < n`: count = ceil(sat(n - iv0) / step).
         (IntCC::UnsignedLessThan, false, false) => {
@@ -1912,7 +1997,7 @@ pub fn trips_idx(cnt: &Count) -> Option<(Ins, Vec<Pred>)> {
                     Box::new(Ins::K(cnt.step)),
                 )
             };
-            Some((count, Vec::new()))
+            Some((count, base_ult_pred()))
         }
         // do-while `iv+step < n`: count = ceil((n - iv0)/step), guarded
         // `iv0 < n` (the body runs at least once even when it isn't).
@@ -1926,45 +2011,38 @@ pub fn trips_idx(cnt: &Count) -> Option<(Ins, Vec<Pred>)> {
                     Box::new(Ins::K(cnt.step)),
                 )
             };
-            Some((
-                count,
-                vec![Pred::Cmp(
-                    IntCC::UnsignedLessThan,
-                    Ins::Val(cnt.iv0),
-                    Ins::Val(cnt.bound),
-                )],
-            ))
+            let mut ps = vec![Pred::Cmp(IntCC::UnsignedLessThan, iv0(), n())];
+            ps.extend(base_ult_pred());
+            Some((count, ps))
         }
         // `while iv != n`: count = n - iv0, guarded `iv0 <= n` (pre).
         (IntCC::NotEqual, false, false) if cnt.step == 1 => Some((
             Ins::Sub(Box::new(n()), Box::new(iv0())),
-            vec![Pred::Cmp(
-                IntCC::UnsignedLessThanOrEqual,
-                Ins::Val(cnt.iv0),
-                Ins::Val(cnt.bound),
-            )],
+            vec![Pred::Cmp(IntCC::UnsignedLessThanOrEqual, iv0(), n())],
         )),
         // do-while `iv+1 != n`: count = n - iv0, guarded `iv0 < n`.
         (IntCC::NotEqual, true, true) if cnt.step == 1 => Some((
             Ins::Sub(Box::new(n()), Box::new(iv0())),
-            vec![Pred::Cmp(
-                IntCC::UnsignedLessThan,
-                Ins::Val(cnt.iv0),
-                Ins::Val(cnt.bound),
-            )],
+            vec![Pred::Cmp(IntCC::UnsignedLessThan, iv0(), n())],
         )),
         // do-while `iv != n` (test on current): count = n - iv0 + 1.
-        (IntCC::NotEqual, true, false) if cnt.step == 1 => Some((
-            Ins::Add(
-                Box::new(Ins::Sub(Box::new(n()), Box::new(iv0()))),
-                Box::new(Ins::K(1)),
-            ),
-            vec![Pred::Cmp(
-                IntCC::UnsignedLessThanOrEqual,
-                Ins::Val(cnt.iv0),
-                Ins::Val(cnt.bound),
-            )],
-        )),
+        (IntCC::NotEqual, true, false) if cnt.step == 1 => {
+            let mut ps = vec![Pred::Cmp(IntCC::UnsignedLessThanOrEqual, iv0(), n())];
+            if cnt.base.is_some() {
+                ps.push(Pred::Cmp(
+                    IntCC::UnsignedLessThan,
+                    Ins::Sub(Box::new(n()), Box::new(iv0())),
+                    Ins::K(-1),
+                ));
+            }
+            Some((
+                Ins::Add(
+                    Box::new(Ins::Sub(Box::new(n()), Box::new(iv0()))),
+                    Box::new(Ins::K(1)),
+                ),
+                ps,
+            ))
+        }
         // do-while `iv < n` on the current iv: the exiting body is the
         // first with `iv >= n`, so count = ceil(sat(n - iv0)/step) + 1
         // (saturating keeps iv0 >= n at exactly one iteration — the
@@ -1979,20 +2057,25 @@ pub fn trips_idx(cnt: &Count) -> Option<(Ins, Vec<Pred>)> {
                     Box::new(Ins::K(cnt.step)),
                 )
             };
-            Some((Ins::Add(Box::new(count), Box::new(Ins::K(1))), Vec::new()))
+            Some((
+                Ins::Add(Box::new(count), Box::new(Ins::K(1))),
+                base_ult_pred(),
+            ))
         }
         // do-while `iv+step >= bound` counting down (`step < 0`): the iv
         // descends to `bound-1` and exits — count = iv0 - bound + 1.
         // Wrap arithmetic is the true count when `iv0 < bound`: the loop
         // itself wraps through u64::MAX to reach `bound-1`, and every
         // consumer of `iters` is affine mod 2^64, matching it.
-        (IntCC::UnsignedGreaterThanOrEqual, true, true) if cnt.step < 0 => Some((
-            Ins::Add(
-                Box::new(Ins::Sub(Box::new(iv0()), Box::new(n()))),
-                Box::new(Ins::K(1)),
-            ),
-            Vec::new(),
-        )),
+        (IntCC::UnsignedGreaterThanOrEqual, true, true) if cnt.step < 0 && cnt.base.is_none() => {
+            Some((
+                Ins::Add(
+                    Box::new(Ins::Sub(Box::new(iv0()), Box::new(n()))),
+                    Box::new(Ins::K(1)),
+                ),
+                Vec::new(),
+            ))
+        }
         _ => None,
     }
 }
@@ -2002,9 +2085,23 @@ pub fn trips_ptr(cnt: &Count, size: i64) -> Option<(Ins, Vec<Pred>)> {
     if size <= 0 || (size & (size - 1)) != 0 {
         return None;
     }
-    let p0 = || Ins::Val(cnt.iv0);
+    let p0 = || match cnt.base {
+        Some(b) => Ins::Add(Box::new(Ins::Val(b)), Box::new(Ins::Val(cnt.iv0))),
+        None => Ins::Val(cnt.iv0),
+    };
     let end = || Ins::Val(cnt.bound);
     let diff = || Ins::Sub(Box::new(end()), Box::new(p0()));
+    let base_ult_pred = || {
+        if cnt.base.is_some() {
+            vec![Pred::Cmp(
+                IntCC::UnsignedLessThanOrEqual,
+                end(),
+                Ins::K(-size),
+            )]
+        } else {
+            Vec::new()
+        }
+    };
     match (cnt.stay, cnt.post_tested, cnt.on_next) {
         // `while p < end`: len = round_up(sat(end - p0), size).
         (IntCC::UnsignedLessThan, false, false) => Some((
@@ -2015,17 +2112,13 @@ pub fn trips_ptr(cnt: &Count, size: i64) -> Option<(Ins, Vec<Pred>)> {
                 )),
                 Box::new(Ins::K(!(size - 1))),
             ),
-            Vec::new(),
+            base_ult_pred(),
         )),
         // `while p != end`: len = end - p0, ordered and divisible.
         (IntCC::NotEqual, false, false) => Some((
             diff(),
             vec![
-                Pred::Cmp(
-                    IntCC::UnsignedGreaterThanOrEqual,
-                    Ins::Val(cnt.bound),
-                    Ins::Val(cnt.iv0),
-                ),
+                Pred::Cmp(IntCC::UnsignedGreaterThanOrEqual, end(), p0()),
                 Pred::Aligned(diff(), size),
             ],
         )),
@@ -2033,26 +2126,25 @@ pub fn trips_ptr(cnt: &Count, size: i64) -> Option<(Ins, Vec<Pred>)> {
         (IntCC::NotEqual, true, true) => Some((
             diff(),
             vec![
-                Pred::Cmp(
-                    IntCC::UnsignedGreaterThan,
-                    Ins::Val(cnt.bound),
-                    Ins::Val(cnt.iv0),
-                ),
+                Pred::Cmp(IntCC::UnsignedGreaterThan, end(), p0()),
                 Pred::Aligned(diff(), size),
             ],
         )),
         // do-while `p != end` (current ptr): one extra store after reaching it.
-        (IntCC::NotEqual, true, false) => Some((
-            Ins::Add(Box::new(diff()), Box::new(Ins::K(size))),
-            vec![
-                Pred::Cmp(
-                    IntCC::UnsignedGreaterThanOrEqual,
-                    Ins::Val(cnt.bound),
-                    Ins::Val(cnt.iv0),
-                ),
+        (IntCC::NotEqual, true, false) => {
+            let mut ps = vec![
+                Pred::Cmp(IntCC::UnsignedGreaterThanOrEqual, end(), p0()),
                 Pred::Aligned(diff(), size),
-            ],
-        )),
+            ];
+            if cnt.base.is_some() {
+                ps.push(Pred::Cmp(
+                    IntCC::UnsignedLessThan,
+                    diff(),
+                    Ins::K(-size),
+                ));
+            }
+            Some((Ins::Add(Box::new(diff()), Box::new(Ins::K(size))), ps))
+        }
         // do-while `p < end` on the current ptr: same as the pre-test form
         // plus one extra step for the body that runs with `p >= end`.
         (IntCC::UnsignedLessThan, true, false) => Some((
@@ -2066,7 +2158,7 @@ pub fn trips_ptr(cnt: &Count, size: i64) -> Option<(Ins, Vec<Pred>)> {
                 )),
                 Box::new(Ins::K(size)),
             ),
-            Vec::new(),
+            base_ult_pred(),
         )),
         _ => None,
     }
@@ -2232,12 +2324,14 @@ pub fn plan_with(
     let iv_is_addr = func.dfg.resolve_aliases(addr) == cnt.iv
         || load.is_some_and(|l| {
             matches!(func.dfg.insts[l], InstructionData::Load { arg, .. } if func.dfg.resolve_aliases(arg) == cnt.iv)
-        });
+        })
+        || (cnt.base.is_some() && cnt.step == size);
     let (len, mut preds) = if iv_is_addr {
         let Some((len, mut preds)) = trips_ptr(&cnt, size) else {
             why!("trips_ptr: {:?}", la.loop_header(lp));
         };
-        if crate::env_is("PLIRON_LOOPIDIOM_NUW", "1")
+        if cnt.base.is_none()
+            && crate::env_is("PLIRON_LOOPIDIOM_NUW", "1")
             && let Some(vf) = vfacts
             && let Some([a, b]) = vf.gep_nuw_iadd_args(func, cnt.bound)
         {
