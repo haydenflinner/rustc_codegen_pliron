@@ -104,6 +104,62 @@ fn set_of(func: &Function, v: Value, x: &mut Option<Value>, out: &mut BTreeSet<u
     }
 }
 
+/// The values of `x` for which `v` is zero, when `v` is a 0/1 negated
+/// membership expression over one `x` (`x != K1 && x != K2 && ...`,
+/// the De Morgan dual of `set_of` produced by `ifconv` on conjunctions
+/// of `!=` tests such as `rposition(|b| *b != b' ' && *b != b'\t' && ...)`).
+/// Every accepted producer returns strictly `0` or `1`, so `band` is exact.
+fn not_set_of(func: &Function, v: Value, x: &mut Option<Value>, out: &mut BTreeSet<u64>, fuel: &mut u32) -> bool {
+    if *fuel == 0 {
+        return false;
+    }
+    *fuel -= 1;
+    let v = func.dfg.resolve_aliases(v);
+    let Some(i) = func.dfg.value_def(v).inst() else { return false };
+    match func.dfg.insts[i] {
+        InstructionData::IntCompare { cond: IntCC::NotEqual, args, .. } => {
+            let (a, b) = (func.dfg.resolve_aliases(args[0]), func.dfg.resolve_aliases(args[1]));
+            let (var, k) = match (iconst(func, a), iconst(func, b)) {
+                (None, Some(k)) => (a, k),
+                (Some(k), None) => (b, k),
+                _ => return false,
+            };
+            let ty = func.dfg.value_type(var);
+            if !ty.is_int() || ty.bits() > 64 {
+                return false;
+            }
+            match *x {
+                Some(x0) if x0 != var => return false,
+                _ => *x = Some(var),
+            }
+            out.insert(zext(func, var, k));
+            true
+        }
+        // `!c && rest` (`select c, 0, rest` where `c` is `set_of`) or
+        // `c && rest` (`select c, rest, 0` where `c` is `not_set_of`).
+        InstructionData::Ternary { opcode: Opcode::Select, args } => {
+            if iconst(func, args[1]) == Some(0) {
+                set_of(func, args[0], x, out, fuel) && not_set_of(func, args[2], x, out, fuel)
+            } else if iconst(func, args[2]) == Some(0) {
+                not_set_of(func, args[0], x, out, fuel) && not_set_of(func, args[1], x, out, fuel)
+            } else {
+                false
+            }
+        }
+        InstructionData::Binary { opcode: Opcode::Band, args } => {
+            if iconst(func, args[1]) == Some(1) {
+                not_set_of(func, args[0], x, out, fuel)
+            } else if iconst(func, args[0]) == Some(1) {
+                not_set_of(func, args[1], x, out, fuel)
+            } else {
+                not_set_of(func, args[0], x, out, fuel) && not_set_of(func, args[1], x, out, fuel)
+            }
+        }
+        InstructionData::Unary { opcode: Opcode::Uextend | Opcode::Ireduce, arg } => not_set_of(func, arg, x, out, fuel),
+        _ => false,
+    }
+}
+
 fn dest(func: &Function, bc: cranelift_codegen::ir::BlockCall) -> (Block, Vec<BlockArg>) {
     (bc.block(&func.dfg.value_lists), bc.args(&func.dfg.value_lists).collect())
 }
@@ -128,6 +184,12 @@ fn pure_block(func: &Function, b: Block, term: Inst) -> bool {
 
 /// Returns the number of predicates rewritten.
 pub fn run(func: &mut Function) -> usize {
+    static NEG: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SELSET_NEG", "1"));
+    run_with(func, *NEG)
+}
+
+pub(crate) fn run_with(func: &mut Function, allow_neg: bool) -> usize {
     let cfg = ControlFlowGraph::with_function(func);
     let entry = func.layout.entry_block();
     let blocks: Vec<Block> = func.layout.blocks().collect();
@@ -136,11 +198,25 @@ pub fn run(func: &mut Function) -> usize {
         let Some(t) = func.layout.last_inst(b) else { continue };
         let InstructionData::Brif { arg, blocks: [bt, bf], .. } = func.dfg.insts[t] else { continue };
         let (mut x, mut set, mut fuel) = (None, BTreeSet::new(), 24u32);
-        if !set_of(func, arg, &mut x, &mut set, &mut fuel) {
+        let negated = if set_of(func, arg, &mut x, &mut set, &mut fuel) {
+            false
+        } else if allow_neg {
+            x = None;
+            set.clear();
+            fuel = 24;
+            if !not_set_of(func, arg, &mut x, &mut set, &mut fuel) {
+                continue;
+            }
+            true
+        } else {
             continue;
-        }
+        };
         let Some(x) = x else { continue };
-        let (hit, miss) = (dest(func, bt), dest(func, bf));
+        let (hit, miss) = if negated {
+            (dest(func, bf), dest(func, bt))
+        } else {
+            (dest(func, bt), dest(func, bf))
+        };
         if hit == miss {
             continue;
         }
