@@ -10036,7 +10036,7 @@ impl Context {
         let Some(entry) = self.func.layout.entry_block() else { return };
         static SW_RETCALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let sw_retcall = *SW_RETCALL.get_or_init(|| {
-            std::env::var("PLIRON_SHRINKWRAP_RETCALL").as_deref() == Ok("1")
+            std::env::var("PLIRON_SHRINKWRAP_RETCALL").as_deref() != Ok("0")
         });
         let is_retcall = |op: Opcode| matches!(op, Opcode::ReturnCall | Opcode::ReturnCallIndirect);
         let frame_op = |op: Opcode| {

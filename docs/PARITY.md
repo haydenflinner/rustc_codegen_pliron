@@ -122,11 +122,15 @@ rebuilt in the same harness for the comparison:
   `1.0038x`), unweighted sum **`0.9996x`** (`401.75M -> 401.60M`); 5/8 strictly
   below LLVM (`rust-protobuf 0.9441x`, `rust-compression 0.9663x`,
   `blind-sig 0.9703x`, `regex 0.9741x`, `rust-json 0.9983x`); caught and fixed
-  a `maskbic` dominance ICE on `brotli v7.0.0`; attributed remaining
-  `rust-html-rewriter` gap (`1.0659x`, `+5.65M`) in mass order (`mov-reg`/frame
-  shuffling on state-machine tail calls, `load.i8 -> uload8.i64` & `noalias`
-  gaps in `loadfwd`, 2-insn `mov; movk` loop sinking / `edgemerge` phi
-  constants, and out-of-line `to_ascii_lowercase` `from_iter` / `Drain`).
+  a `maskbic` dominance ICE on `brotli v7.0.0`; follow-up codegen pass
+  (`PLIRON_SHRINKWRAP_RETCALL`, `PLIRON_X30_NONPREF`, `PLIRON_TAILARGCOPY=2`,
+  `PLIRON_LOADFWD3`, `PLIRON_LOADFWD_TERMCALL`, plus opt-in `PLIRON_TMPARAM_NOLOOP`)
+  cut `rust-html-rewriter` `91.45M -> 91.18M` (`1.0659x -> 1.0627x`, `-273k`,
+  `tag_open_state -94.6k`, `state.rs -199k`, `action.rs -250k+`) while also
+  improving `tokio -1.73M`, `csv -0.75M`, and `ripgrep -0.54M`; remaining
+  `rust-html-rewriter` `+5.38M` is dominated by `TWOPASS` inlining
+  (`to_ascii_lowercase` `from_iter`, `token_produced` / `into_bytes`
+  devirtualization, `Drain`) plus `foldhash` `u128` sponge and `encoding_rs`.
 - **wasm kernels (`70e9a5f1`+`b475b154`)**: 16-kernel geomean **`0.914x`** single-layout
   (`0.937x` `--perturb=4`) — `contains_rng` closed `+13.7% -> +0.6%`
   (`PLIRON_PUNROLL_BASEINV`), `strwork` improved to `+6.5%` (`PLIRON_INLINE_WASM_LEAF`;

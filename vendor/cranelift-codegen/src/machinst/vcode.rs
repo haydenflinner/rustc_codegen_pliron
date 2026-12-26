@@ -789,7 +789,7 @@ impl<I: VCodeInst> VCode<I> {
         static RETCALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let sw_retcall = I::pliron_supports_sw_retcall()
             && *RETCALL.get_or_init(|| {
-                std::env::var("PLIRON_SHRINKWRAP_RETCALL").as_deref() == Ok("1")
+                std::env::var("PLIRON_SHRINKWRAP_RETCALL").as_deref() != Ok("0")
             });
         let nb = self.num_blocks();
         let mut needs = vec![false; nb];

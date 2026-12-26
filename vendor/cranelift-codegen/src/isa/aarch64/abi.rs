@@ -1494,7 +1494,7 @@ impl ABIMachineSpec for AArch64MachineDeps {
         );
         let lr_nonpref = {
             static NP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *NP.get_or_init(|| std::env::var("PLIRON_X30_NONPREF").as_deref() == Ok("1"))
+            *NP.get_or_init(|| std::env::var("PLIRON_X30_NONPREF").as_deref() != Ok("0"))
         };
         if x17 || lr || x18 || x16 {
             // pinned | x16 | x17 | lr | x18 → 32 slots

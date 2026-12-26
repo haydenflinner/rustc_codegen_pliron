@@ -1141,8 +1141,8 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         static TAILARGCOPY: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let mode = *TAILARGCOPY.get_or_init(|| match std::env::var("PLIRON_TAILARGCOPY").as_deref() {
             Ok("0") => 0,
-            Ok("2") => 2,
-            _ => 1,
+            Ok("1") => 1,
+            _ => 2,
         });
         let copied = match mode {
             0 => None,

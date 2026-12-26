@@ -373,6 +373,18 @@ pub const DEFAULT_ON: &[&str] = &[
     // `PLIRON_VERIFY=full --check` (0 failures, 0 diffs) plus adversarial
     // unit tests and full gate. Off switch: `PLIRON_LOADFWD_STOPALT=0`.
     "PLIRON_LOADFWD_STOPALT",
+    // 2026-12-26: `PLIRON_LOADFWD_TERMCALL` treats terminal calls (`return_call`,
+    // `return_call_indirect`, or `call`/`call_indirect` reaching `return`/`trap`
+    // directly or via 1 pure `jump` block) as bounded (`ncc`) in `loadfwd`, and
+    // `PLIRON_LOADFWD3` runs `s_loadfwd2` after `egraph2` to forward duplicate
+    // loads exposed once `egraph2` GVN-merges address expressions. Together with
+    // `PLIRON_SHRINKWRAP_RETCALL`, `PLIRON_X30_NONPREF`, and `PLIRON_TAILARGCOPY=2`:
+    // rust-html-rewriter exact 91.45M -> 91.18M (-273k, 1.0659x -> 1.0627x),
+    // tokio -1.73M (1.0227x -> 1.0164x), csv -0.75M, ripgrep -0.54M (0.9832x),
+    // httparse flat. Smoke corpus 4,790 fns 0 bad under `PLIRON_VERIFY=full`.
+    // Off switches: `PLIRON_LOADFWD_TERMCALL=0`, `PLIRON_LOADFWD3=0`.
+    "PLIRON_LOADFWD_TERMCALL",
+    "PLIRON_LOADFWD3",
     // 2026-12-26 (HD §5-3 / §5-4): recognize guarded `ctz`/`clz` loops
     // (pre-tested, rotated, and pre-shifted rotated `clz`), placed before
     // `indvars`/`licm` so `x << 1` is not pipelined into chained `imul 2`

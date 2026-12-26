@@ -164,3 +164,34 @@ inlining small copies, so the gap inside the Rust code is `+6.90M` (`+18.1%` on
   `+0.22%` (`45.86M -> 45.96M`, `+103k`); the other `+226k` is in the three
   tree wrappers (`compress_subtree_wide` `+91k`, `compress_chunks_parallel`
   `+88k`, `compress_parents_parallel` `+47k`).
+
+## 5. `rust-html-rewriter` follow-up pass (2026-12-26)
+
+Targeting the four documented genera on `rust-html-rewriter` (`85,799,386` LLVM vs
+`91,449,613` pliron, `1.0659x`, `+5,650,227`):
+
+### Landed default-on (5 general transforms; zero popular-crate regression)
+
+1. **`PLIRON_SHRINKWRAP_RETCALL`** (`vendor/cranelift-codegen/src/machinst/{mod,vcode}.rs`, `context.rs`, `isa/{aarch64,x64}/inst/{mod,emit}.rs`, keyed in `stepcache.rs::VENDOR_KNOBS`): extends shrink-wrapping to functions with register-only `MachTerminator::RetCall` (`tail_args_size == 0`), emitting bare or frame-record-only tail calls outside `S` and bailing out whenever a `RetCall` is reachable from `S` without dominance.
+2. **`PLIRON_X30_NONPREF`** (`vendor/cranelift-codegen/src/isa/aarch64/abi.rs`): moves `x30` (`lr`) from `preferred_regs_by_class[0]` to `non_preferred_regs_by_class[0]` so regalloc2 exhausts `x0..x18` before clobbering `lr` and blocking `PLIRON_SHRINKWRAP_FRAME=2` (unblocks frameless `tag_open_state` and sibling state-machine functions).
+3. **`PLIRON_TAILARGCOPY=2`** (`vendor/cranelift-codegen/src/machinst/lower.rs`): skips `arg_detach` for pass-through entry parameters forwarded to a `return_call` at the exact same ABI argument index and prefix signature.
+4. **`PLIRON_LOADFWD3`** (`pliron-clif-opt/src/pipeline.rs`, `pliron-cfg/src/lib.rs`): post-`egraph2` `s_loadfwd2` pass to forward duplicate loads exposed once `egraph2` GVN-merges address expressions (`tag_name_state` / `tag_open_state`).
+5. **`PLIRON_LOADFWD_TERMCALL`** (`pliron-clif-opt/src/loadfwd.rs`, `pliron-cfg/src/lib.rs`): treats non-exception terminal calls (`return_call`, `return_call_indirect`, or `call`/`call_indirect` reaching `return`/`trap` directly or via 1 pure `jump` block) as bounded (`ncc`) in `isolated_escapes_dyn`.
+
+### Exact callgrind results (aarch64-unknown-linux-musl, checksums equal)
+
+| Program / Crate | LLVM | Before (`7802600b`) | After (5-knob flip) | Delta |
+|---|---:|---:|---:|---:|
+| **`rust-html-rewriter`** | `85,799,386` | `91,449,613` (`1.0659x`) | **`91,176,854` (`1.0627x`)** | **`-272,759`** (`tag_open_state -94.6k`, `data_state -47.2k`, `attribute_name_state -27.4k`, `state.rs -199.4k`, `action.rs -250k+`) |
+| `tokio` (popular) | `275.11M` | `281.35M` (`1.0227x`) | **`279.62M` (`1.0164x`)** | **`-1.73M`** |
+| `csv` (popular) | `1090.30M` | `1108.26M` (`1.0165x`) | **`1107.51M` (`1.0158x`)** | **`-0.75M`** (`X30_NONPREF -0.34M`, `LOADFWD3 -0.41M`) |
+| `ripgrep` (popular) | `593.91M` | `584.46M` (`0.9841x`) | **`583.92M` (`0.9832x`)** | **`-0.54M`** (`LOADFWD3 -0.51M`, `X30_NONPREF -0.03M`) |
+| `httparse` (popular) | `100.42M` | `101.92M` (`1.0149x`) | `102.04M` (`1.0161x`) | `+0.12M` (all other 4 knobs `0.00M`) |
+
+### Opt-in / ruled-out probes (documented honestly)
+
+- **`PLIRON_TMPARAM_NOLOOP=1`** (landed opt-in, NOT flipped): saves `-90,220` on `rust-html-rewriter` by skipping `tailmergep` on non-cold in-loop blocks, but regressed `httparse` by `+8.40M` (`parse_headers_iter_uninit`).
+- **`PLIRON_ARGPARAM=2`** (existing knob, kept at default `1`): saves `-75,432` on `rust-html-rewriter` and `-0.02M` on `httparse`, but regressed `csv` `+2.88M` and `ripgrep` `+11.97M`.
+- **`PLIRON_LOADFWD_LOADADD=1`** (existing opt-in): adds another `-52.8k` on `rust-html-rewriter` when stacked with `TERMCALL + LOADFWD3` (eliminates duplicate `ldrb` in `tag_open_state`), but stays opt-in due to documented `ripgrep +1.05M` / `zstd +0.53M`.
+- **`PLIRON_ELABKEEP_C2=1`**: regressed `rust-html-rewriter` `+40,640` (spilled elsewhere).
+- **Remaining `+5.38M` in `rust-html-rewriter`**: dominated by inlining decisions under `PLIRON_INLINE_TWOPASS` (`PLIRON_INLINE_TWOPASS_NOSAVE=0` saves `-720k`; `PLIRON_INLINE_TWOPASS_T=350` saves `-1.36M`, driven by `SpecFromIterNested::from_iter` for `to_ascii_lowercase` where 4 calls to rustc's empty linker stub `___rust_no_alloc_shim_is_unstable_v2` add `+80` phantom call weight; `DispatcherDelegate::token_produced` / `call_once::{shim:vtable#0}` devirtualization; `Drain` / `LimitedVec::push`) plus `foldhash` `u128` sponge folding (`+315k`) and `encoding_rs` `cmp.rs` (`+377k`). Closing the remaining gap cleanly requires targeted inliner cost-model work (e.g., zero-weight alloc-shim markers and single-caller `from_iter` / `into_bytes` devirtualization) validated against `ctime-v3` `SIZ` and `appbench-w11`.
