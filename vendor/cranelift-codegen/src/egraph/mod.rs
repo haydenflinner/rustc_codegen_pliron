@@ -1145,10 +1145,13 @@ impl<'a> EgraphPass<'a> {
                     // materialization's (`symbol_value`/`func_addr`/
                     // `tls_value` — a GOT load per re-materialization,
                     // never a free remat).
+                    // `PLIRON_ELABKEEP_VCONST`: and a 128-bit vector
+                    // constant (`vconst`, across call-free loops).
                     if !kept_ops.is_empty()
                         || elaborate::wide_const(ctx.func, inst)
                         || elaborate::keep_c2(ctx.func, inst)
                         || elaborate::keep_sym_inst(ctx.func, inst)
+                        || elaborate::keep_vconst(ctx.func, inst)
                     {
                         self.orig_block.insert(inst, (block, kept_ops));
                     }

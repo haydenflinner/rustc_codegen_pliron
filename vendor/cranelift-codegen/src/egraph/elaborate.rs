@@ -256,6 +256,25 @@ pub(crate) fn keep_c2(func: &Function, inst: Inst) -> bool {
     (elab_keep_c2_on() && const_cost(func, inst) >= 2) || (elab_keep_fc_on() && fconst_cost(func, inst) >= 2)
 }
 
+/// PLIRON (`PLIRON_ELABKEEP_VCONST`, opt-in): a `vconst` keeps the
+/// pipeline's out-of-loop placement across call-free loops. `ELABKEEP`'s
+/// operand rule never holds for a zero-operand constant, so the egraph
+/// sinks `vconst` back into SIMD scan loops (re-executing `movi` or a
+/// constant-pool `ldr q` every 16-byte chunk). Stopping at calling loops
+/// (`call_loops`) avoids spilling 128-bit vector registers across calls
+/// (no 128-bit vector register is callee-saved on AAPCS64 or SysV x86-64);
+/// inside call-free loops vector registers are plentiful and aarch64 splats
+/// (`VecDupImm`) remain `rematerialize_cheap` under regalloc pressure.
+pub(crate) fn elab_keep_vconst_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_VCONST").as_deref() == Ok("1"))
+}
+
+/// Whether `inst` is a `vconst` that `PLIRON_ELABKEEP_VCONST` keeps hoisted.
+pub(crate) fn keep_vconst(func: &Function, inst: Inst) -> bool {
+    elab_keep_vconst_on() && func.dfg.insts[inst].opcode() == crate::ir::Opcode::Vconst
+}
+
 /// PLIRON (`PLIRON_ELABKEEP_LD`, opt-in): a `readonly can_move notrap`
 /// load of i8/i16 keeps the hoist the pipeline gave it even when its
 /// address operand is used inside the loop. Such a load is pure over
@@ -634,7 +653,7 @@ impl<'a> Elaborator<'a> {
             SecondaryMap::with_default(BestEntry(Cost::infinity(), Value::reserved_value()));
         value_to_best_value.resize(num_values);
         let mut call_loops = FxHashSet::default();
-        if remat_call_on() || elab_loops_pressure() {
+        if remat_call_on() || elab_loops_pressure() || elab_keep_vconst_on() {
             for block in func.layout.blocks() {
                 let Some(mut lp) = loop_analysis.innermost_loop(block) else {
                     continue;
@@ -750,6 +769,7 @@ impl<'a> Elaborator<'a> {
         use_blocks: &SecondaryMap<Value, UseBlocks>,
         loop_insts: &FxHashMap<Loop, u32>,
         loop_entries: &FxHashMap<Loop, LoopStackEntry>,
+        call_loops: &FxHashSet<Loop>,
         inst: Inst,
         insert_block: Block,
         args: &[ElaboratedValue],
@@ -757,6 +777,7 @@ impl<'a> Elaborator<'a> {
         keep_const: bool,
         keep_sym: bool,
         keep_ld: bool,
+        keep_vc: bool,
     ) -> Option<LoopStackEntry> {
         static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let dbg = *DBG.get_or_init(|| std::env::var_os("PLIRON_ELABKEEP_DEBUG").is_some());
@@ -817,6 +838,10 @@ impl<'a> Elaborator<'a> {
                 // re-materialization the sink would pay per iteration;
                 // the register pressure trade is what the knob measures.
                 && !keep_sym)
+                // PLIRON_ELABKEEP_VCONST: never keep a 128-bit vector
+                // constant live across a calling loop (no 128-bit vector
+                // register is callee-saved on AAPCS64 or SysV x86-64).
+                || (keep_vc && call_loops.contains(&l))
                 // PLIRON_ELABKEEP_SYMLIM: nor does the keep escape a
                 // loop whose body is bigger than the cap. The keep
                 // commits a register across every loop it escapes, and
@@ -830,7 +855,7 @@ impl<'a> Elaborator<'a> {
                     && loop_insts.get(&l).copied().unwrap_or(0) > sym_lim)
                 || args.iter().any(|a| loop_analysis.is_in_loop(a.in_block, l))
                 || match wide {
-                    _ if keep_const || keep_sym || keep_ld => {
+                    _ if keep_const || keep_sym || keep_ld || keep_vc => {
                         // PLIRON_ELABKEEP_C2: a constant whose
                         // materialization is two or more instructions is
                         // not a free remat — uses inside the loop do not
@@ -1601,6 +1626,7 @@ impl<'a> Elaborator<'a> {
                         self.use_blocks,
                         self.loop_insts,
                         &self.loop_entries,
+                        &self.call_loops,
                         inst,
                         insert_block,
                         arg_values,
@@ -1608,6 +1634,7 @@ impl<'a> Elaborator<'a> {
                         keep_c2(self.func, inst),
                         keep_sym_inst(self.func, inst),
                         keep_ld_inst(self.func, inst),
+                        keep_vconst(self.func, inst),
                     ) {
                         Some(e) => {
                             self.stats.elaborate_licm_hoist += 1;

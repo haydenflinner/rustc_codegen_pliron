@@ -6005,3 +6005,17 @@ repeating byte, including the `vshrn_n_u16(..., 4)` movemask form used by
 `pliron-clif-opt/tests/aarch64_popcnt_vec.rs`. On `ripgrep` exact callgrind:
 `grep_searcher::lines::count` `9.95M -> 9.29M` (`-0.66M`). Default on since
 2026-12-26 (`PLIRON_A64_POPCNT_VEC=0` off).
+
+### `PLIRON_ELABKEEP_VCONST`: keep hoisted `vconst` out of call-free loops
+
+`egraph/elaborate.rs` (`elab_keep_vconst_on`, `keep_vconst`,
+`keep_out_of_loop`, `Elaborator::new`), `egraph/mod.rs`
+(`remove_pure_and_optimize`). `vconst` has zero operands, so `ELABKEEP`'s
+operand rule never applied to it and the egraph elaborator sank hoisted
+`vconst`s (both splat `movi`s and non-splat constant-pool `ldr q`s) back
+into SIMD scan loops whenever a loop exit block preceded the loop body in
+the domtree preorder. Under `PLIRON_ELABKEEP_VCONST=1` (keyed in
+`stepcache.rs::VENDOR_KNOBS`), `vconst` is recorded in `orig_block` and
+keeps its out-of-loop placement across call-free loops (`!call_loops.contains(&l)`),
+stopping at calling loops so 128-bit vector constants are never held live
+across calls. Test `pliron-clif-opt/tests/elabkeep_vconst.rs`.
