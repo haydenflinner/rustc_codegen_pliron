@@ -1755,10 +1755,38 @@ fn run_loop(
             // when the conversion evicts `base` from the loop: a live-out
             // invariant no longer spans the loop, so the pointer param
             // buys back the register and the liverange-split copies.
+            //
+            // PLIRON (`PLIRON_INDUCT_AMODE_STEP=1`, opt-in): `evicts_base`
+            // only holds if every back-edge steps `np` cleanly (`iv` or
+            // `iv + invariant`). When a back-edge passes a merged/conditional
+            // value (like `nend` in `csv_core::reader::Reader::read_record`),
+            // `edge_value` falls back to `emit_lin` (`base + arg * mul`)
+            // inside the loop, which keeps `base` live anyway and hoists
+            // the address add out of conditional blocks onto every trip.
+            let amode_step_on = {
+                static ON: pliron_cfg::EnvMemo<bool> =
+                    pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_INDUCT_AMODE_STEP", "1"));
+                *ON
+            };
+            let clean_backedges = !amode_step_on
+                || edges.iter().all(|e| {
+                    if !func
+                        .layout
+                        .inst_block(e.inst)
+                        .is_some_and(|b| body.contains(&b))
+                    {
+                        return true;
+                    }
+                    let Some(arg) = edge_arg(func, e, idx) else {
+                        return false;
+                    };
+                    func.dfg.resolve_aliases(arg) == iv || step_form(func, iv, &body, arg).is_some()
+                });
             if amode_scale
                 && matches!(mul, Mul::K(1 | 2 | 4 | 8))
                 && mem_addr_only(func, &body, insts, false)
-                && !base.is_some_and(|b| evicts_base(func, LiveIdx::get(func, lx), &body, insts, b))
+                && !(clean_backedges
+                    && base.is_some_and(|b| evicts_base(func, LiveIdx::get(func, lx), &body, insts, b)))
             {
                 continue;
             }
