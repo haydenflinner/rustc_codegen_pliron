@@ -3447,6 +3447,12 @@ pub fn lower_module(
                             .isa_flags()
                             .iter()
                             .any(|v| v.name == "has_avx2" && v.as_bool() == Some(true)),
+                    fn_has_fma: st.target.is_aarch64()
+                        || f.target_features & crate::iropt::state::tf::FMA != 0
+                        || isa
+                            .isa_flags()
+                            .iter()
+                            .any(|v| v.name == "has_fma" && v.as_bool() == Some(true)),
                     exn: None,
                     vars: std::mem::take(&mut scratch.vars),
                 nonnull: FxHashSet::default(),
@@ -5126,6 +5132,7 @@ pub fn lower_clif_wasm(
                 vec128: simd,
                 fn_has_ssse3: false,
                 fn_has_avx2: false,
+                fn_has_fma: false,
                 exn: None,
                 vars: std::mem::take(&mut scratch.vars),
                 nonnull: FxHashSet::default(),
@@ -5909,6 +5916,11 @@ struct FnLower<'a, 'b> {
     /// libcall.
     fn_has_ssse3: bool,
     fn_has_avx2: bool,
+    /// True when hardware fused multiply-add is available for this function
+    /// (aarch64 NEON, or x86-64 with `fma`). When false, `llvm.fmuladd`
+    /// (`PLIRON_FMULADD_SPLIT`) splits into `fmul + fadd` instead of calling
+    /// `fmaf`/`fma`, matching LLVM's LangRef and x86-64 SSE2 lowering.
+    fn_has_fma: bool,
     exn: Option<cranelift_frontend::Variable>,
     /// Promoted allocas (sroa.rs): one variable per scalar leaf.
     vars: FxHashMap<Value, Vec<(cranelift_frontend::Variable, ClType)>>,
@@ -12553,6 +12565,12 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         }
                         let i = self.b.ins();
                         match name {
+                            "llvm.fmuladd"
+                                if !self.fn_has_fma && crate::env_is("PLIRON_FMULADD_SPLIT", "1") =>
+                            {
+                                let p = i.fmul(x[0], x[1]);
+                                self.b.ins().fadd(p, x[2])
+                            }
                             "llvm.fma" | "llvm.fmuladd" => i.fma(x[0], x[1], x[2]),
                             "llvm.sqrt" => i.sqrt(x[0]),
                             "llvm.fabs" => i.fabs(x[0]),
@@ -13034,6 +13052,12 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         "llvm.roundeven" => self.b.ins().nearest(a[0]),
                         "llvm.minimum" => self.b.ins().fmin(a[0], a[1]),
                         "llvm.maximum" => self.b.ins().fmax(a[0], a[1]),
+                        "llvm.fmuladd"
+                            if !self.fn_has_fma && crate::env_is("PLIRON_FMULADD_SPLIT", "1") =>
+                        {
+                            let p = self.b.ins().fmul(a[0], a[1]);
+                            self.b.ins().fadd(p, a[2])
+                        }
                         _ => self.b.ins().fma(a[0], a[1], a[2]),
                     }
                 };

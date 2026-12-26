@@ -396,7 +396,10 @@ fn wide_avx2_parts(ctx: &Context, e: TypeHandle, n: u64) -> Option<(ClType, u64)
 /// Whether `<n x e>` could use wide leaves (before eligibility is known).
 pub fn wide_f32_candidate(ctx: &Context, e: TypeHandle, n: u64) -> bool {
     let bits = WIDE_F32_BITS.load(std::sync::atomic::Ordering::Relaxed) as u64;
-    bits >= 256 && matches!(classify(ctx, e), TyK::F32) && (n * 32) % 256 == 0
+    let elem_ok = matches!(classify(ctx, e), TyK::F32)
+        || (pliron_cfg::env_is("PLIRON_VSELECT_WIDE", "1")
+            && matches!(classify(ctx, e), TyK::Int(32)));
+    bits >= 256 && elem_ok && (n * 32) % 256 == 0
 }
 
 fn wide_f32_parts(ctx: &Context, e: TypeHandle, n: u64) -> Option<(ClType, u64)> {
@@ -419,7 +422,13 @@ fn wide_f32_parts(ctx: &Context, e: TypeHandle, n: u64) -> Option<(ClType, u64)>
             // Packed f16 twin of a wide f32 vector: half-width leaves, same count.
             let half = e.deref(ctx).is::<FP16Type>()
                 || e.deref(ctx).is::<pliron::builtin::types::BF16Type>();
-            let lane = if half { clt::F16 } else { clt::F32 };
+            let lane = if half {
+                clt::F16
+            } else if matches!(classify(ctx, e), TyK::Int(32)) {
+                clt::I32
+            } else {
+                clt::F32
+            };
             Some((lane.by((w / 32) as u32)?, n * 32 / w))
         })
 }

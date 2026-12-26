@@ -424,6 +424,52 @@ fn exact_in(ctx: &Context, v: pliron::value::Value, narrow: TypeHandle, depth: u
     false
 }
 
+/// Memoized exactness check (`PLIRON_F16_EXACT_DEEP=1`): linear O(N) traversal
+/// with a node budget so 16/32/64-lane `insertelement` chains do not hit the
+/// legacy depth-8 cutoff and emit redundant `vcvtps2ph`+`vcvtph2ps` pairs.
+fn exact_in_memo(
+    ctx: &Context,
+    v: pliron::value::Value,
+    narrow: TypeHandle,
+    memo: &mut rustc_hash::FxHashMap<pliron::value::Value, bool>,
+    budget: &mut usize,
+) -> bool {
+    if let Some(&r) = memo.get(&v) {
+        return r;
+    }
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    let Some(d) = v.defining_op() else {
+        memo.insert(v, false);
+        return false;
+    };
+    let operand = |i: usize| d.deref(ctx).get_operand(ctx, i);
+    let r = if Operation::get_op::<FPExtOp>(d, ctx).is_some() {
+        let t = operand(0).get_type(ctx);
+        let e = vec_of(ctx, t).map_or(t, |x| x.0);
+        e == narrow
+    } else if Operation::get_op::<ZeroOp>(d, ctx).is_some()
+        || Operation::get_op::<UndefOp>(d, ctx).is_some()
+        || Operation::get_op::<PoisonOp>(d, ctx).is_some()
+    {
+        true
+    } else if Operation::get_op::<InsertElementOp>(d, ctx).is_some() {
+        exact_in_memo(ctx, operand(0), narrow, memo, budget)
+            && exact_in_memo(ctx, operand(1), narrow, memo, budget)
+    } else if Operation::get_op::<ExtractElementOp>(d, ctx).is_some() {
+        exact_in_memo(ctx, operand(0), narrow, memo, budget)
+    } else if Operation::get_op::<ShuffleVectorOp>(d, ctx).is_some() {
+        exact_in_memo(ctx, operand(0), narrow, memo, budget)
+            && exact_in_memo(ctx, operand(1), narrow, memo, budget)
+    } else {
+        false
+    };
+    memo.insert(v, r);
+    r
+}
+
 /// The `w` of `v = fptrunc(w)` when `fpext(v)` back to `w`'s type is exact.
 pub fn fold_ext_of_trunc(ctx: &Context, v: pliron::value::Value) -> Option<pliron::value::Value> {
     if !crate::env_is("PLIRON_F16SPLAT", "1") {
@@ -434,7 +480,14 @@ pub fn fold_ext_of_trunc(ctx: &Context, v: pliron::value::Value) -> Option<pliro
     let w = d.deref(ctx).get_operand(ctx, 0);
     let nt = v.get_type(ctx);
     let narrow = vec_of(ctx, nt).map_or(nt, |x| x.0);
-    exact_in(ctx, w, narrow, 8).then_some(w)
+    let ok = if crate::env_is("PLIRON_F16_EXACT_DEEP", "1") {
+        let mut memo = rustc_hash::FxHashMap::default();
+        let mut budget = 256usize;
+        exact_in_memo(ctx, w, narrow, &mut memo, &mut budget)
+    } else {
+        exact_in(ctx, w, narrow, 8)
+    };
+    ok.then_some(w)
 }
 
 fn promote_with(
@@ -507,6 +560,18 @@ pub fn promote(ctx: &mut Context, func: Ptr<Operation>) {
 fn leaves128(ctx: &Context, t: TypeHandle) -> bool {
     let l = crate::types::leaves(ctx, t);
     !l.is_empty() && l.iter().all(|x| x.1.is_vector() && x.1.bits() == 128)
+}
+
+/// Uniform native SIMD leaf width (`128`, or `256`/`512` when `wide_ok`).
+fn uniform_simd_width(ctx: &Context, t: TypeHandle, wide_ok: bool) -> Option<u32> {
+    let l = crate::types::leaves(ctx, t);
+    let first = l.first()?.1;
+    if !first.is_vector() {
+        return None;
+    }
+    let w = first.bits();
+    let ok_w = w == 128 || (wide_ok && matches!(w, 256 | 512));
+    (ok_w && l.iter().all(|x| x.1.is_vector() && x.1.bits() == w)).then_some(w)
 }
 
 fn is32(ctx: &Context, e: TypeHandle) -> bool {
@@ -591,7 +656,13 @@ pub fn vselect_fuse(ctx: &mut Context, func: Ptr<Operation>) {
             None => IntegerType::get(ctx, 32, Signedness::Signless).into(),
         };
         let mask_ty: TypeHandle = VectorType::get(ctx, mask_elem, n, VectorTypeKind::Fixed).into();
-        if ![ta, tx, mask_ty].iter().all(|&t| leaves128(ctx, t)) {
+        let wide_ok = crate::env_is("PLIRON_VSELECT_WIDE", "1");
+        let Some(wa) = uniform_simd_width(ctx, ta, wide_ok) else {
+            continue;
+        };
+        if uniform_simd_width(ctx, tx, wide_ok) != Some(wa)
+            || uniform_simd_width(ctx, mask_ty, wide_ok) != Some(wa)
+        {
             continue;
         }
         let fty = FuncType::get(ctx, mask_ty, vec![ta, ta], false);
@@ -630,7 +701,9 @@ fn splattable_elem(ctx: &Context, e: TypeHandle) -> bool {
 }
 
 fn splattable_vec(ctx: &Context, vty: TypeHandle) -> bool {
-    vec_of(ctx, vty).is_some_and(|(e, _)| splattable_elem(ctx, e)) && leaves128(ctx, vty)
+    let wide_ok = crate::env_is("PLIRON_VSELECT_WIDE", "1");
+    vec_of(ctx, vty).is_some_and(|(e, _)| splattable_elem(ctx, e))
+        && uniform_simd_width(ctx, vty, wide_ok).is_some()
 }
 
 fn const_index(ctx: &Context, v: pliron::value::Value) -> Option<i32> {
@@ -934,9 +1007,11 @@ pub fn run(ctx: &mut Context, func: Ptr<Operation>) {
     }
 }
 
-/// Whether `op` has a ymm/zmm lowering for every wide `<n x f32>` it touches.
+/// Whether `op` has a ymm/zmm lowering for every wide `<n x f32>` (or
+/// `<n x i32>` when `PLIRON_VSELECT_WIDE=1`) it touches.
 fn wide_op(ctx: &Context, op: Ptr<Operation>) -> bool {
     let id = Operation::get_opid(op, ctx);
+    let wide_sel = crate::env_is("PLIRON_VSELECT_WIDE", "1");
     macro_rules! any {
         ($($t:ty),*) => { false $(|| id == <$t>::get_opid_static())* };
     }
@@ -958,13 +1033,31 @@ fn wide_op(ctx: &Context, op: Ptr<Operation>) -> bool {
         CondBrOp,
         FPExtOp,
         FPTruncOp
-    ) || Operation::get_op::<CallIntrinsicOp>(op, ctx).is_some_and(|c| {
-        let n = String::from(c.get_attr_llvm_intrinsic_name(ctx).unwrap().clone());
-        ["llvm.fma", "llvm.fmuladd"].iter().any(|k| {
-            n.strip_prefix(k)
-                .is_some_and(|r| r.is_empty() || r.starts_with('.'))
+    ) || (wide_sel && any!(AddOp, SubOp, MulOp, AndOp, OrOp, XorOp))
+        || Operation::get_op::<CallIntrinsicOp>(op, ctx).is_some_and(|c| {
+            let n = String::from(c.get_attr_llvm_intrinsic_name(ctx).unwrap().clone());
+            if wide_sel
+                && (n == "pliron.vsplat"
+                    || n == "pliron.vbitselect"
+                    || n.starts_with("pliron.vcmp."))
+            {
+                return true;
+            }
+            if ["llvm.fma", "llvm.fmuladd"].iter().any(|k| {
+                n.strip_prefix(k)
+                    .is_some_and(|r| r.is_empty() || r.starts_with('.'))
+            }) {
+                return true;
+            }
+            wide_sel
+                && crate::lower::fminmax_on()
+                && ["llvm.minnum", "llvm.maxnum", "llvm.minimumnum", "llvm.maximumnum"]
+                    .iter()
+                    .any(|k| {
+                        n.strip_prefix(k)
+                            .is_some_and(|r| r.is_empty() || r.starts_with('.'))
+                    })
         })
-    })
 }
 
 /// CubeCL: give `<n x f32>` types ymm/zmm leaves when every op on them (in
