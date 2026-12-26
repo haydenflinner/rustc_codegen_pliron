@@ -2039,18 +2039,24 @@ t_xdedup() {
   rustc --edition 2021 -O -C codegen-units=8 tests/xdedup/main.rs --extern dep="$d/libdep-stock.rlib" -o "$d/stock$exe" || return 1
   "$d/stock$exe" >"$d/expected" || return 1
 
-  # Default repart + PLIRON_XDEDUP=1 (cold, then warm CHECK, and inspect stats).
+  # Default repart + PLIRON_XDEDUP=1 must match stock and pass verifier.
   PLIRON_XDEDUP=1 PLIRON_TRACE=pliron::stats PLIRON_CACHE_DIR="$d/cache" \
     rustc $BE --edition 2021 -O -C codegen-units=4 --crate-type rlib --crate-name dep tests/xdedup/dep.rs -o "$d/libdep.rlib" 2>"$d/dep.log" || return 1
   PLIRON_XDEDUP=1 PLIRON_TRACE=pliron::stats PLIRON_CACHE_DIR="$d/cache" \
     rustc $BE --edition 2021 -O -C codegen-units=8 tests/xdedup/main.rs --extern dep="$d/libdep.rlib" -o "$d/main$exe" 2>"$d/main.log" || return 1
   "$d/main$exe" | diff --strip-trailing-cr - "$d/expected" || return 1
-  grep -Eq 'xdedup verified: cands=[1-9][0-9]* deduped=[1-9][0-9]*' "$d/main.log" || {
+  # Legacy repart=0 keeps m_a..m_d in separate CGUs on both aarch64 and x86-64,
+  # guaranteeing at least one deduped surviving copy for the count and
+  # wrong-election assertions below.
+  PLIRON_REPART=0 PLIRON_XDEDUP=1 PLIRON_TRACE=pliron::stats PLIRON_CACHE_DIR="$d/cache" \
+    rustc $BE --edition 2021 -O -C codegen-units=8 tests/xdedup/main.rs --extern dep="$d/libdep.rlib" -o "$d/legacy$exe" 2>"$d/legacy.log" || return 1
+  "$d/legacy$exe" | diff --strip-trailing-cr - "$d/expected" || return 1
+  grep -Eq 'xdedup verified: cands=[1-9][0-9]* deduped=[1-9][0-9]*' "$d/legacy.log" || {
     echo "xdedup: verifier did not report any deduped candidates" >&2
-    cat "$d/main.log" >&2
+    cat "$d/legacy.log" >&2
     return 1
   }
-  echo "xdedup: $(grep 'xdedup verified:' "$d/main.log" | tail -1)"
+  echo "xdedup: $(grep 'xdedup verified:' "$d/legacy.log" | tail -1)"
 
   # Warm + CGU CHECK replay over emitted objects must equal tier-off cold XDEDUP.
   # Use `--crate-type rlib` (multi-CGU) and extract `.rcgu.o` members.
@@ -2080,7 +2086,7 @@ t_xdedup() {
 
   # Must-fail probe: wrong deterministic election MUST make the verifier panic
   # even under a self-consistent cache CHECK run.
-  if PLIRON_XDEDUP=1 PLIRON_UNSAFE_XDEDUP_ELECT=1 PLIRON_CACHE_DIR="$d/cache-bad" \
+  if PLIRON_REPART=0 PLIRON_XDEDUP=1 PLIRON_UNSAFE_XDEDUP_ELECT=1 PLIRON_CACHE_DIR="$d/cache-bad" \
     rustc $BE --edition 2021 -O -C codegen-units=8 tests/xdedup/main.rs --extern dep="$d/libdep.rlib" -o "$d/bad$exe" 2>"$d/bad.log"; then
     echo "xdedup: PLIRON_UNSAFE_XDEDUP_ELECT=1 unexpectedly passed!" >&2
     return 1
@@ -2090,11 +2096,6 @@ t_xdedup() {
     cat "$d/bad.log" >&2
     return 1
   }
-
-  # Legacy repart=0 path must also pass runtime + verifier.
-  PLIRON_REPART=0 PLIRON_XDEDUP=1 PLIRON_CACHE_DIR="$d/cache" \
-    rustc $BE --edition 2021 -O -C codegen-units=8 tests/xdedup/main.rs --extern dep="$d/libdep.rlib" -o "$d/legacy$exe" 2>"$d/legacy.log" || return 1
-  "$d/legacy$exe" | diff --strip-trailing-cr - "$d/expected" || return 1
 
   # Must-fail cache-key probe: dropping the adopt digest from key B
   # (`PLIRON_UNSAFE_CGUCACHE_NODIGEST=1`) lets a non-owner replay a stale Import
