@@ -1019,9 +1019,17 @@ measured on popular + held-out, flipped separately):
 
 image at the same close: exact **0.9626x** (232.97M against 242.02M, the
 same with `PLIRON_ELABKEEP_EXACT=0`). It was 0.942x at ¶ and 0.9511x after
-`PLIRON_INLINE_SLOTFLOW`. Against the ¶ profile, `horizontal_sample` is
-+3.9M an iteration and `vec![0; n]`'s zeroing moved out of `calloc` into
-`picture` and `ImageBuffer::new` (net +0.8M). Not bisected to a commit.
+`PLIRON_INLINE_SLOTFLOW`. **Bisected & fixed (2026-12-26,
+[`docs/history/2026-12-26-image-drift.md`](history/2026-12-26-image-drift.md)):**
+a 14-knob-off sweep attributed 100% of the drift beyond `SLOTFLOW` (`+2.21M`,
+including `raw_vec/mod.rs:635` `+0.696M`) to `PLIRON_INLINE_LEAN_WARM_A64`
+(`628ca727`), which blocked the lean waiver on `drop_glue::<ImageBuffer<...>>`
+unwind edges in `horizontal_sample`, spilling 5 values inside the pixel loop.
+Exempting `drop_glue`/`drop_in_place` from `lean_warm`
+(`PLIRON_INLINE_LEAN_WARM_DROP`, default on, `=0` off) brings image to
+**0.9504x** (`230.03M`, `-2.95M`), tokio `1.0824x -> 1.0766x` (`-1.61M`),
+arrow `1.2667x -> 1.2621x` (`-0.64M`), and leaves `zstd` `compress_block`
+flat (`109.50M -> 109.52M`; `csv` `+0.87M`).
 Its cycles gap (the tap loop, see the paragraph under the table) is still
 open.
 
