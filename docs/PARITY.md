@@ -810,7 +810,7 @@ column; instructions take the minimum over rounds.
 | ripgrep | 1.032x | 0.991x | 1.093x |
 | rayon (1 worker) | 1.102x | 1.043x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
-| ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x (1.130x at `e3c71e43`, **1.125x**♭) |
+| ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x (1.130x at `e3c71e43`, 1.125x♭, **1.121x**♭) |
 | image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶) |
 | arrow (polars slot) | 1.355x | 1.010x | 1.311x (1.308x at `6e3202ec`, **1.300x**♯) |
 | csv | 1.093x | 0.984x | 1.097x |
@@ -951,6 +951,11 @@ protobuf -0.092%, blind-sig -0.066%, none worse. `PLIRON_A64_ISB`
 allocated registers instead of the fixed callee-saved x24-x28, so a leaf
 with one `fetch_sub` builds no frame: tokio **1.1113x** (-17.2M), the
 other seven popular crates equal, held-out html -72.6k, the rest flat.
+`PLIRON_REMAT_SADDR_IDX` (default on for aarch64): a frame address used
+as an indexed base stays hoisted out of a loop that calls (zstd's
+`compress_block` histogram rebuilt `sp + 0x4080` per byte): zstd
+**1.1207x** (-1.12M), held-out compression -63.8k, blake3 +6.1k
+(accepted), the rest flat.
 tokio was 1.242x at the 2026-12-22 attribution. Left: `ResetGuard`'s
 glue (`PLIRON_INLINE_CAPSAVE=1` gets tokio -3.84M for csv +0.40%), the
 task-id and coop budget TLS rows.

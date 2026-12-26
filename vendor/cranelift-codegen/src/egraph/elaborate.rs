@@ -236,7 +236,9 @@ pub(crate) fn fconst_cost(func: &Function, inst: Inst) -> usize {
 
 /// `PLIRON_ELABKEEP_C2` / `PLIRON_ELABKEEP_FC`: a constant whose remat
 /// costs two or more instructions keeps the pipeline's hoist.
-/// PLIRON: `PLIRON_REMAT_SADDR_IDX=1` (opt-in): a frame address
+/// PLIRON: `PLIRON_REMAT_SADDR_IDX` (default on for an AArch64 build,
+/// `=0` off, `=1` on any target; x86-64 folds a rematerialized base into
+/// `[rsp + i*8 + off]`, not measured): a frame address
 /// (`stack_addr`) whose consumer is an `iadd` with a non-constant other
 /// operand (`slot + (i << 3)`, an indexed base) is priced like a
 /// two-instruction constant by the loop rules of `maybe_remat_arg`: it is
@@ -246,8 +248,8 @@ pub(crate) fn fconst_cost(func: &Function, inst: Inst) -> usize {
 /// `add` that forms the address, every trip (zstd's `compress_block`
 /// histogram: `mov; add; add` per byte).
 pub(crate) fn remat_saddr_idx_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_REMAT_SADDR_IDX").as_deref() == Ok("1"))
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    crate::pliron_aarch64_knob(&ON, "PLIRON_REMAT_SADDR_IDX")
 }
 
 pub(crate) fn keep_c2(func: &Function, inst: Inst) -> bool {

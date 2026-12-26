@@ -5900,4 +5900,6 @@ frame `add` (two instructions past 4 KiB) every trip. zstd's
 `compress_block` histogram loop (845k trips, a call in each) ran `mov x16,
 #0x4080; add x2, sp, x16; add x0, x2, x0, lsl #3` per byte. Direct loads
 and stores of a slot are untouched (they fold `[sp, #off]`). Test
-`pliron-clif-opt/tests/aarch64_remat_saddr_idx.rs`.
+`pliron-clif-opt/tests/aarch64_remat_saddr_idx.rs`. Default on for an AArch64
+build since 2026-12-25 (`pliron_aarch64_knob`; `=0` off, `=1` any target):
+zstd exact 1.1245x -> 1.1207x.

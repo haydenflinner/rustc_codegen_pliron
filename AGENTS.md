@@ -1118,7 +1118,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   blind-sig -29k, regex -5.1k, the rest within 20 instructions. macOS
   targets have LSE and do not change. Stanza `a64atomfree`;
   `docs/history/2026-12-25-tokio-undefmemset.md` §15.
-- `PLIRON_REMAT_SADDR_IDX=1` (opt-in, 2026-12-25; vendored elaborator)
+- `PLIRON_REMAT_SADDR_IDX` (default on for an aarch64 build since
+  2026-12-25, `=0` off, `=1` any target; vendored elaborator)
   — a frame address used as an indexed base (`slot + (i << 3)`) is not
   rematerialized into a loop that calls (`PLIRON_REMATCALL`'s exception),
   so the base stays in a register: zstd's `compress_block` histogram

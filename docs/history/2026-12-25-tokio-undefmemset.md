@@ -409,7 +409,9 @@ their stack arrays' bases now hold callee-saved registers across short
 loops, one more `stp`/`ldp` a call; accepted), blind-sig +27k (allocator
 rows: `alloc_slot`, `nontrivial_free`), the rest within 1.4k. Test
 `aarch64_remat_saddr_idx.rs` (fails with the knob off: `add x20, sp, #16`
-in the loop).
+in the loop). Default on for an aarch64 build in the next commit
+(`pliron_aarch64_knob`); x86-64 not measured, where a rematerialized base
+folds into `[rsp + i*8 + off]`.
 
 With it, `LEAN=16` (plus a cold-site exclusion, `PLIRON_INLINE_LEAN_WARM`,
 measured and not committed: tokio -3.41M) still costs zstd +0.54M: a
