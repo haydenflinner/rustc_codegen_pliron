@@ -1136,6 +1136,8 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
             }
             best.map(|(_, t)| t)
         };
+        static OPT_JMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let opt_jmp = *OPT_JMP.get_or_init(|| std::env::var("PLIRON_PLACE_OPT_JMP").as_deref() == Ok("1"));
         let cost = |order: &[usize]| -> f64 {
             let mut next = vec![usize::MAX; n];
             let mut prev: Option<usize> = None;
@@ -1157,6 +1159,9 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
                     if res[t] != next[b] {
                         c += edge_w(b, k);
                     }
+                }
+                if opt_jmp && succs[b].len() == 1 && res[succs[b][0]] != next[b] {
+                    c += freq[b] * COND_INST_COST;
                 }
             }
             c
