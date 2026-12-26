@@ -10,20 +10,24 @@ one binary; the env var picks one per process.** This page is the recipe, the
 test table and the numbers. (A different integration, building Burn/CubeCL's
 *host* code with `-Zcodegen-backend`, is in [`cubecl-burn-host.md`](cubecl-burn-host.md).)
 
-Status, 2026-10-29, Apple M3 Max (aarch64, macOS):
+Status, 2026-12-26, Apple M3 Max (aarch64, macOS; details in
+[`history/2026-12-26-cubecl-throughput.md`](history/2026-12-26-cubecl-throughput.md)):
 
-- Builds against current main, runs, and passes everything the LLVM path
-  passes: **cubecl-cpu 1068/1068, Burn `burn-backend-tests` (cpu, fusion)
-  2366/2366** under both paths (0 failures on either).
-- Kernel JIT is about **2x faster** than LLVM (per-kernel geomean 0.51, first
-  kernel of a process 0.44). Peak RSS is parity.
-- Kernel throughput is **behind**: geomean 1.35x slower over 45 rows
-  (f32 compute and memory parity; max-pool forward ~2.7-3x, f16 GEMM ~2x slower).
-  Two lowering flags (`PLIRON_VSELECT`, `PLIRON_FMINMAX`, below; measured while opt-in, default-on since 08dd5ae, `=0` turns each off) bring it
-  to 1.23x. Objects are 1.7x larger.
+- Builds against current main (`2d958a24`), runs, and passes everything the LLVM
+  path passes: **cubecl-cpu 1068/1068, Burn `burn-backend-tests` (cpu, fusion)
+  2366/2366** under both paths (**3,434/3,434 total, 0 failures on either**).
+- Kernel JIT is **3.7x faster** than LLVM (per-kernel geomean **0.271x**,
+  codegen-only 0.246x, cold first kernel 0.502x, **0 of 348 kernels slower**
+  than LLVM; sum 0.84 s vs 2.81 s). Peak RSS is parity (**0.985x**).
+- Kernel throughput is at **1.102x** geomean over 45 rows (down from 1.35x Oct
+  default / 1.23x Oct with `VSELECT`+`FMINMAX` / 1.121x Dec pre-fix):
+  **f16 GEMM closed from ~2x (1.709x geomean) to 1.052x** (`PLIRON_VSPLAT`),
+  **max-pool forward closed from 2.7–3.0x (1.768x Dec pre-fix) to 1.20x**
+  (`PLIRON_A64_FMINMAXNM` + `PLIRON_VSPLAT`), and **object size dropped from
+  1.68x (Oct) / 1.455x (Dec pre-fix) to 1.352x** (377 vs 278 KB over 348 kernels).
 - CubeCL parity card ([`harness/cubecl_card.py`](../harness/cubecl_card.py)):
-  **103 overall** (SPD 78, CMP 148, COR 100, MEM 101); **107** with the two flags
-  (SPD 85); see [The card](#the-card).
+  **110 overall** (SPD **93**, CMP **150**, COR **100**, MEM **101**); see
+  [The card](#the-card).
 
 ## Checkouts and branches
 
@@ -221,17 +225,26 @@ landed default-off and are default-on since 08dd5ae (`DEFAULT_ON` in
 | flag | what |
 |---|---|
 | `PLIRON_VSELECT` (default on; `=0` off) | fuse `select(fcmp/icmp(a, b), x, y)` on vectors of 32-bit lanes (all 128-bit native leaves) into the existing `pliron.vcmp.*` + `pliron.vbitselect`, per leaf (vector `fcmp` + `bitselect`) |
-| `PLIRON_FMINMAX` (default on; `=0` off) | `llvm.minnum`/`maxnum` inline (`fmin`/`fmax` + NaN selects) instead of `fminf`/`fmaxf` calls; per native leaf on vectors, lane by lane on 64-bit ones |
+| `PLIRON_FMINMAX` (default on; `=0` off) | `llvm.minnum`/`maxnum` and `llvm.minimumnum`/`maximumnum` inline instead of `fminf`/`fmaxf` calls; per native leaf on vectors |
+| `PLIRON_A64_FMINMAXNM` (default on since `2d958a24`; `=0` off) | native aarch64 `a64_fminnm`/`a64_fmaxnm` (`fminnm`/`fmaxnm`): bare single instruction for IEEE 754-2008 `llvm.minnum`/`llvm.maxnum` (CubeCL `FMaxOp`/`FMinOp`, `simd_fmax`), and `fminnm v, v` sNaN quietening + `fminnm`/`fmaxnm` for IEEE 754-2019 `llvm.minimumnum`/`llvm.maximumnum` (Rust `f32::min`/`f32::max`) |
+| `PLIRON_VSPLAT` (default on since `2d958a24`; `=0` off) | rewrite splat `ShuffleVectorOp` directly to `pliron.vsplat` for all native 128-bit vector types (including `f16` when `native_f16`), commute unary casts over `pliron.vsplat`, fold `fptrunc(fpext(s)) -> s`, and fold post-SROA lane extracts (eliminates 20–26 `fcvt`s/kernel in f16 GEMM and 13–20 insn splat chains in pooling) |
+| `PLIRON_ELABKEEP_SIB` (opt-in `=1`, default off) | keep multi-sibling pure subtrees in their dominating ancestor inside the same loop during egraph elaboration so sibling guarded taps share one computation instead of cloning |
 
-With both on (3 reps, load 9-10): max-pool forward 1.46 / 1.16 (from 2.7 / 3.0),
-`avg_pool2d_backward` 1.14, geomean **1.23** (card SPD 85, overall 107); f16 GEMM
-is now the biggest gap (1.7-2.0x). cubecl-cpu passes 1068/1068 under CLIF with
-both flags on. Their semantics are pinned by native tests (`pliron-clif-opt/tests/vecsel_native.rs`: special values, every predicate) and IR tests (`pliron-clif-lower/tests/ir_peeps.rs`), see [`history/2026-10-29-cubecl-speed.md`](history/2026-10-29-cubecl-speed.md). They are aarch64-tested only; `fcmp uno`/`bitselect` on 64-bit
-vectors are not lowered by the vendored aarch64 ISLE (hence the lane-by-lane
-path), x64 was not run. `CUBECL_PLIRON_CLIF=1` gets them by default; set `PLIRON_VSELECT=0` /
-`PLIRON_FMINMAX=0` to reproduce the default-row numbers. `llvm.maxnum` is also
-`f32::max`, so the rustc paths use them too. Opt-in `PLIRON_F16SPLAT=1` (f16
-broadcast fold for GEMM, `pliron-clif-lower/src/scalarize.rs`) is unmeasured.
+With `PLIRON_A64_FMINMAXNM` and `PLIRON_VSPLAT` default-on (`2d958a24`, 3 reps
+at load 38.6–97.7; see [`history/2026-12-26-cubecl-throughput.md`](history/2026-12-26-cubecl-throughput.md)):
+**f16 GEMM dropped from 1.709x to 1.052x** (fast-leaf 1t Rect 512³ `2.038x -> 0.999x`,
+4t Square 1024³ `2.038x -> 0.797x`, 8t Square 1024³ `1.964x -> 0.930x`),
+**max-pool forward dropped from 1.768x to 1.200x** (`max_pool2d_forward_deep`
+643 → 407 insns, `resnet_init` 569 → 371 insns), object size dropped from
+1.68x (Oct) / 1.455x (Dec pre-fix) to **1.352x** (377 vs 278 KB), and JIT
+speed reached **0.271x** (3.7x faster than LLVM, 0/348 kernels slower).
+Semantics are pinned by native M3 Max tests (`pliron-clif-opt/tests/vecsel_native.rs`:
+20 tests covering all 18×18 special values including `sNaN`, plus `fma.f16x8(splat)`
+regression) and IR tests (`pliron-clif-lower/tests/ir_peeps.rs`, including
+`f16 -> f32 -> bf16` non-fold). Popular crates (`image`, `csv`, `httparse`,
+`zstd`, `sha2`, `blake3`) are flat (`image` -0.24% after `clifpeep::vwiden_id`
+accepted direct high-half `extractlane`), and `cubecl-cpu` (1068/1068) +
+`burn-backend-tests` (2366/2366) pass with 0 failures on both paths.
 
 Previous PARITY line ("f16 clif ~4x faster, bf16 inconclusive") predates the
 two aarch64 f16 encoding fixes and was measured on a different host; on this
@@ -254,8 +267,10 @@ kernels; median 1132 vs 712 B). Not rated on the card.
 
 | config | SPD | CMP | COR | MEM | overall |
 |---|---|---|---|---|---|
-| flags off (the default on 2026-10-29) | **78** | **148** | **100** | **101** | **103** |
-| `PLIRON_VSELECT=1 PLIRON_FMINMAX=1` (the default since 08dd5ae) | 85 | 150 | 100 | 101 | 107 |
+| 2026-10-29 default (flags off) | 78 (1.35x) | 148 (0.51x) | 100 | 101 (0.99x) | 103 |
+| 2026-10-29 `PLIRON_VSELECT=1 PLIRON_FMINMAX=1` | 85 (1.23x) | 150 | 100 | 101 | 107 |
+| 2026-12-26 Phase 1 (`bfec0181`, post-vec campaign) | 92 (1.121x) | 150 (0.359x) | 100 | 100 (1.004x) | 109 |
+| **2026-12-26 Final (`2d958a24`, +`A64_FMINMAXNM` +`VSPLAT`)** | **93 (1.102x)** | **150 (0.271x)** | **100** | **101 (0.985x)** | **110** |
 
 weights SPD 40, CMP 25, COR 25, MEM 10. COR = (CLIF-only failures + 1) /
 (LLVM-only failures + 1) over both suites = 1 (3434 tests, no failure on either
@@ -265,13 +280,17 @@ geomean, MEM the nine-run RSS geomean. Reproduce with the commands under
 
 ## What is next
 
-- f16 GEMM (~2x slower: per-leaf widen/narrow where LLVM keeps packed ops) is the
-  largest remaining gap ([`history/2026-10-29-cubecl-kernels.md`](history/2026-10-29-cubecl-kernels.md));
-  `PLIRON_F16SPLAT=1` is the unmeasured first step.
-- Re-measure the card on current defaults (the second card row was measured
-  with the flags set by hand, before the flip).
-- x86_64 has not been run at all (this was an aarch64 Mac): the f16 bugs above
-  were aarch64-only, x64 has separate ISLE rules, so expect a different set.
+- Re-measure the 45-row card on a quiet box (load < 8): the 2026-12-26 run
+  contended with load 38–98, leaving ~1.03x on 43 clean rows and two transient
+  multi-thread barrier spikes.
+- Remaining `pool2d_direct` gap (~1.20x): 22 metadata loads before the bounds
+  check + 43–45 spills (vs LLVM's 0 spills), `ldr`/`ldp`/`ldr` + extra `lsl`
+  where LLVM emits two `ldp`s, and sibling-branch cloning (`PLIRON_ELABKEEP_SIB=1`
+  is opt-in and cuts `d1e6144e` 407 → 385 insns, -16 `mul`/`msub`).
+- Refresh `docs/cubecl-burn/*.patch` against current `pliron` pool accessors
+  and Cranelift 0.138 pins (`attr_get`/`attr_set`/`attr_dict`, `inline::Mode`).
+- x86_64 has not been run at all (this was an aarch64 Mac): the f16 and
+  `fminnm`/`fmaxnm` paths above are aarch64-only, so x64 needs its own pass.
 - Burn's own pinned cubecl (`5e521ef`) is not supported by this port; moving
   Burn forward to cubecl 0.11 upstream would remove the three compat edits.
 - cubek's `cargo test` suites on the CPU runtime.
