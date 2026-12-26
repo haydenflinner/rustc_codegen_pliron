@@ -64,6 +64,18 @@ pub const DEFAULT_ON: &[&str] = &[
     // `=0`. (`PLIRON_X64_TLS_FS` flips default-on in `context.rs`.)
     "PLIRON_STOREMERGE",
     "PLIRON_TLS_IE_BIN",
+    // 2026-12-26 (`docs/history/2026-12-26-rayon.md`): cancel offsetting
+    // constant displacements in indexed memory addresses
+    // (`load ((base - K) + idx) + K` -> `load (base + idx) + 0`) on targets
+    // with `[base, idx]` but no `[base, idx, #disp]` (AArch64), when the
+    // intermediate `iadd` has no non-memory uses and at most one offset-0 use.
+    // rayon exact (2 iters): `sort::recurse` 95.67M -> 92.38M (-3.29M, -136k
+    // below LLVM), total 138.02M (1.0050x) -> 134.73M (0.9811x, -2.60M below
+    // LLVM; macOS 1.0048x -> 0.9807x instr, 1.0289x -> 1.0087x cycles); 10/10
+    // popular crates flat or better (arrow exact 143.70M -> 143.70M),
+    // checksums equal, smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`.
+    // Test `offcancel.rs`. Off switch: `PLIRON_LOAD_OFFCANCEL=0`.
+    "PLIRON_LOAD_OFFCANCEL",
     // 2026-12-26 (`docs/history/2026-12-26-rayon.md`): replace `ivptr`'s
     // back-edge address def in-place with `p + s` (folding `s` into memory
     // offsets and sinking latch-only defs to the latch block), run a late
