@@ -127,6 +127,10 @@ pub struct EgraphPass<'a> {
     /// PLIRON (`PLIRON_ELABKEEP`): where the incoming function used each
     /// value.
     use_blocks: SecondaryMap<Value, elaborate::UseBlocks>,
+    /// PLIRON (`PLIRON_ELABKEEP_SIB`): pure instructions whose results (or
+    /// transitive same-loop pure consumers) are used in incomparable sibling
+    /// blocks in the domtree.
+    keep_sib: FxHashSet<Inst>,
     /// PLIRON (`PLIRON_ELABKEEP_SYM`): the incoming function's
     /// instruction count per loop, charged to every enclosing loop —
     /// the loop-body-size pressure proxy `keep_out_of_loop` caps the
@@ -855,6 +859,7 @@ impl<'a> EgraphPass<'a> {
             remat_values: FxHashSet::default(),
             orig_block: FxHashMap::default(),
             use_blocks: SecondaryMap::new(),
+            keep_sib: FxHashSet::default(),
             loop_insts: FxHashMap::default(),
             keep_on: false,
         }
@@ -958,6 +963,136 @@ impl<'a> EgraphPass<'a> {
             }
             self.keep_on = true;
         }
+        // PLIRON (`PLIRON_ELABKEEP_SIB`): detect pure instructions whose
+        // uses span incomparable sibling blocks in the domtree (so elaboration
+        // would otherwise clone them into each sibling arm), and propagate
+        // backwards through same-loop pure operand subtrees. Strictly O(N).
+        let sib_mode = elaborate::elab_keep_sib_mode();
+        if sib_mode != 0 {
+            use crate::ir::Opcode;
+            let nvals = self.func.dfg.num_values();
+            let mut min_dom: SecondaryMap<Value, Block> =
+                SecondaryMap::with_default(Block::reserved_value());
+            min_dom.resize(nvals);
+            let mut sib_clone: SecondaryMap<Value, bool> = SecondaryMap::with_default(false);
+            sib_clone.resize(nvals);
+            let mut sub_cost: SecondaryMap<Value, u8> = SecondaryMap::with_default(0);
+            sub_cost.resize(nvals);
+
+            let mut order: Vec<Block> = Vec::new();
+            for block in EgraphBlockIter::new(self.domtree) {
+                if !self.domtree.is_reachable(block) {
+                    continue;
+                }
+                order.push(block);
+                let blk_lp = self.loop_analysis.innermost_loop(block);
+                for inst in self.func.layout.block_insts(block) {
+                    if is_pure_for_egraph(self.func, inst) {
+                        let op = self.func.dfg.insts[inst].opcode();
+                        let self_cost: u8 = match op {
+                            Opcode::Iconst
+                            | Opcode::F32const
+                            | Opcode::F64const
+                            | Opcode::Vconst => 0,
+                            Opcode::Imul
+                            | Opcode::Umulhi
+                            | Opcode::Smulhi
+                            | Opcode::Fmul
+                            | Opcode::Fdiv
+                            | Opcode::Fma
+                            | Opcode::Sqrt
+                            | Opcode::Load
+                            | Opcode::Uload8
+                            | Opcode::Sload8
+                            | Opcode::Uload16
+                            | Opcode::Sload16
+                            | Opcode::Uload32
+                            | Opcode::Sload32 => 2,
+                            _ => 1,
+                        };
+                        let mut c = self_cost;
+                        for v in self.func.dfg.inst_values(inst) {
+                            let v = self.func.dfg.resolve_aliases(v);
+                            if let ValueDef::Result(di, _) = self.func.dfg.value_def(v)
+                                && let Some(db) = self.func.layout.inst_block(di)
+                                && self.loop_analysis.innermost_loop(db) == blk_lp
+                            {
+                                c = c.saturating_add(sub_cost[v]).min(4);
+                            }
+                        }
+                        for &r in self.func.dfg.inst_results(inst) {
+                            sub_cost[r] = c;
+                        }
+                    }
+                    for v in self.func.dfg.inst_values(inst) {
+                        let v = self.func.dfg.resolve_aliases(v);
+                        if sib_clone[v] {
+                            continue;
+                        }
+                        let ValueDef::Result(di, _) = self.func.dfg.value_def(v) else {
+                            continue;
+                        };
+                        let Some(db) = self.func.layout.inst_block(di) else {
+                            continue;
+                        };
+                        if db == block || !is_pure_for_egraph(self.func, di) {
+                            continue;
+                        }
+                        let cur = min_dom[v];
+                        if cur.is_reserved_value() {
+                            min_dom[v] = block;
+                        } else if cur == block || self.domtree.block_dominates(cur, block) {
+                            // `cur` already dominates `block`.
+                        } else if self.domtree.block_dominates(block, cur) {
+                            min_dom[v] = block;
+                        } else {
+                            sib_clone[v] = true;
+                        }
+                    }
+                }
+            }
+
+            let mut keep_val: SecondaryMap<Value, bool> = SecondaryMap::with_default(false);
+            keep_val.resize(nvals);
+            for &block in order.iter().rev() {
+                let blk_lp = self.loop_analysis.innermost_loop(block);
+                let mut cur = self.func.layout.last_inst(block);
+                while let Some(inst) = cur {
+                    cur = self.func.layout.prev_inst(inst);
+                    if !is_pure_for_egraph(self.func, inst) {
+                        continue;
+                    }
+                    let op = self.func.dfg.insts[inst].opcode();
+                    let is_const = matches!(
+                        op,
+                        Opcode::Iconst | Opcode::F32const | Opcode::F64const | Opcode::Vconst
+                    );
+                    let mut needed = false;
+                    for &r in self.func.dfg.inst_results(inst) {
+                        if keep_val[r]
+                            || (sib_clone[r] && !is_const && (sib_mode >= 2 || sub_cost[r] >= 2))
+                        {
+                            needed = true;
+                            break;
+                        }
+                    }
+                    if needed {
+                        self.keep_sib.insert(inst);
+                        for v in self.func.dfg.inst_values(inst) {
+                            let v = self.func.dfg.resolve_aliases(v);
+                            if let ValueDef::Result(di, _) = self.func.dfg.value_def(v)
+                                && is_pure_for_egraph(self.func, di)
+                                && let Some(db) = self.func.layout.inst_block(di)
+                                && self.loop_analysis.innermost_loop(db) == blk_lp
+                            {
+                                keep_val[v] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut orig_use_count: SecondaryMap<Value, u8> =
             SecondaryMap::with_capacity(self.func.dfg.num_values());
         for block in self.func.layout.blocks() {
@@ -1152,6 +1287,7 @@ impl<'a> EgraphPass<'a> {
                         || elaborate::keep_c2(ctx.func, inst)
                         || elaborate::keep_sym_inst(ctx.func, inst)
                         || elaborate::keep_vconst(ctx.func, inst)
+                        || self.keep_sib.contains(&inst)
                     {
                         self.orig_block.insert(inst, (block, kept_ops));
                     }
@@ -1408,6 +1544,7 @@ impl<'a> EgraphPass<'a> {
             &self.remat_values,
             &self.orig_block,
             &self.use_blocks,
+            &self.keep_sib,
             &self.loop_insts,
             &mut self.stats,
             self.ctrl_plane,

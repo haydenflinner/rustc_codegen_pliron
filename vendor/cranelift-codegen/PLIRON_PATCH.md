@@ -6180,3 +6180,21 @@ materialized `icmp ne (band x, 2^k), 0` (and its `uextend`) to a single
 `and; cmp #0`. Test `pliron-clif-opt/tests/aarch64_bit_tst.rs`. Default on
 since 2026-12-26 (`PLIRON_A64_BIT_TST=0` off): tokio -0.41M alone (-0.60M
 combined with `PLIRON_A64_BIT_UBFX`).
+
+- `a64_fminnm`/`a64_fmaxnm` (`PLIRON_A64_FMINMAXNM`, opt-in, 2026-12-26):
+  aarch64 `FPUOp2::{MaxNm,MinNm}` and `VecALUOp::{Fmaxnm,Fminnm}` lowering
+  `a64_fmaxnm`/`a64_fminnm` to single `fmaxnm`/`fminnm` instructions on scalar
+  `f16`/`f32`/`f64` and 64/128-bit float vectors (`inst.isle`, `inst/mod.rs`,
+  `inst/emit.rs`, `lower.isle`). Tested exhaustively in
+  `pliron-clif-opt/tests/vecsel_native.rs`.
+- `lower_fmla` splat rules (`isa/aarch64/lower.isle`, unconditional correctness
+  fix, 2026-12-26): restrict `(lower_fmla op (splat _ x) y z size)` to
+  `Size32x2`/`Size32x4`/`Size64x2` (matching `lower_fmul` and `emit.rs`'s
+  `VecFmlaElem`), preventing an `unreachable!()` panic when lowering
+  `fma.f16x8(splat.f16x8(x), y, z)`.
+- `PLIRON_ELABKEEP_SIB` (`egraph/mod.rs`, `egraph/elaborate.rs`, opt-in,
+  2026-12-26): keep multi-sibling pure subtrees (whose uses span incomparable
+  domtree branches) in the highest valid open ancestor block between
+  `orig_block` and `insert_block` inside the same loop so elaboration shares
+  one computation instead of cloning the tree into every sibling arm.
+  Tested in `pliron-clif-opt/tests/elabkeep_sib.rs`.

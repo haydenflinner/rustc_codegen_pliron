@@ -184,6 +184,25 @@ pub(crate) fn keep_sym_inst(func: &Function, inst: Inst) -> bool {
         )
 }
 
+/// PLIRON (`PLIRON_ELABKEEP_SIB`, opt-in): keep multi-block pure expressions
+/// in their original block (`orig_block`) inside the same loop when their
+/// uses span incomparable sibling blocks in the domtree (so elaboration would
+/// otherwise clone the entire expression tree into each sibling arm).
+/// `=1` keeps non-trivial subtrees (cost >= 2 or expensive ops like `imul`);
+/// `=all` keeps all non-remat multi-sibling pure ops.
+pub(crate) fn elab_keep_sib_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("PLIRON_ELABKEEP_SIB").as_deref() {
+        Ok("1") => 1,
+        Ok("all") => 2,
+        _ => 0,
+    })
+}
+
+pub(crate) fn elab_keep_sib_on() -> bool {
+    elab_keep_sib_mode() != 0
+}
+
 /// PLIRON (`PLIRON_ELABKEEP_C2`, opt-in): an `iconst` that needs two or
 /// more instructions to materialize keeps the hoist the pipeline gave it
 /// even when its uses sit inside the loop. `ELABKEEP`'s operand rule
@@ -558,6 +577,16 @@ pub(crate) struct Elaborator<'a> {
     /// before the egraph pass removed it from the layout.
     orig_block: &'a FxHashMap<Inst, (Block, SmallVec<[Value; 3]>)>,
     use_blocks: &'a SecondaryMap<Value, UseBlocks>,
+    /// PLIRON (`PLIRON_ELABKEEP_SIB`): pure instructions to keep in
+    /// `orig_block` inside the same loop to avoid sibling-branch cloning.
+    keep_sib: &'a FxHashSet<Inst>,
+    /// PLIRON (`PLIRON_ELABKEEP_SIB`): current `value_to_elaborated_value`
+    /// scope depth for each open ancestor block on the domtree DFS path
+    /// (`u32::MAX` if not currently open).
+    open_scope_depth: SecondaryMap<Block, u32>,
+    /// PLIRON (`PLIRON_ELABKEEP_SIB`): stack of currently open domtree
+    /// ancestor blocks (`open_blocks[depth - 1]` is the block at `depth`).
+    open_blocks: Vec<Block>,
     /// PLIRON (`PLIRON_ELABKEEP_SYM`): the incoming function's
     /// instruction count per loop — the loop-body-size pressure proxy
     /// the symbol keep is capped with.
@@ -664,6 +693,7 @@ enum BlockStackEntry {
 
     /// Leave the subtree we just finished elaborating.
     Pop {
+        block: Block,
         /// Truncate `loop_stack` back to `loop_depth`, the depth it had when we
         /// entered this subtree.
         loop_depth: usize,
@@ -678,6 +708,7 @@ impl<'a> Elaborator<'a> {
         remat_values: &'a FxHashSet<Value>,
         orig_block: &'a FxHashMap<Inst, (Block, SmallVec<[Value; 3]>)>,
         use_blocks: &'a SecondaryMap<Value, UseBlocks>,
+        keep_sib: &'a FxHashSet<Inst>,
         loop_insts: &'a FxHashMap<crate::loop_analysis::Loop, u32>,
         stats: &'a mut Stats,
         ctrl_plane: &'a mut ControlPlane,
@@ -748,6 +779,9 @@ impl<'a> Elaborator<'a> {
             loop_entries: FxHashMap::default(),
             orig_block,
             use_blocks,
+            keep_sib,
+            open_scope_depth: SecondaryMap::with_default(u32::MAX),
+            open_blocks: Vec::new(),
             loop_insts,
             cur_block: Block::reserved_value(),
             remat_values,
@@ -1706,6 +1740,50 @@ impl<'a> Elaborator<'a> {
                         None => (scope_depth, before, insert_block),
                     };
 
+                    // PLIRON_ELABKEEP_SIB: keep multi-sibling pure subtrees in
+                    // the highest valid ancestor block between `orig` and
+                    // `insert_block` (clamped by `max_arg_depth`) inside the
+                    // same loop so sibling branches share one computation
+                    // instead of cloning.
+                    let (scope_depth, before, insert_block) = if elab_keep_sib_on()
+                        && self.keep_sib.contains(&inst)
+                        && let Some(&(orig, _)) = self.orig_block.get(&inst)
+                        && orig != insert_block
+                        && self.open_scope_depth[orig] != u32::MAX
+                        && !self
+                            .func
+                            .dfg
+                            .inst_results(inst)
+                            .iter()
+                            .any(|r| self.remat_values.contains(r))
+                    {
+                        let orig_depth = self.open_scope_depth[orig] as usize;
+                        let max_arg_depth = arg_values
+                            .iter()
+                            .map(|a| self.open_scope_depth[a.in_block] as usize)
+                            .max()
+                            .unwrap_or(0);
+                        let target_depth = orig_depth.max(max_arg_depth);
+                        if target_depth > 0
+                            && target_depth < scope_depth
+                            && target_depth <= self.open_blocks.len()
+                        {
+                            let target_block = self.open_blocks[target_depth - 1];
+                            if self.loop_analysis.innermost_loop(target_block)
+                                == self.loop_analysis.innermost_loop(insert_block)
+                            {
+                                let before = self.func.layout.last_inst(target_block).unwrap();
+                                (target_depth, before, target_block)
+                            } else {
+                                (scope_depth, before, insert_block)
+                            }
+                        } else {
+                            (scope_depth, before, insert_block)
+                        }
+                    } else {
+                        (scope_depth, before, insert_block)
+                    };
+
                     trace!(
                         " -> decided to place: before {} insert_block {}",
                         before, insert_block
@@ -1933,9 +2011,15 @@ impl<'a> Elaborator<'a> {
             match top {
                 BlockStackEntry::Elaborate { block, idom } => {
                     self.block_stack.push(BlockStackEntry::Pop {
+                        block,
                         loop_depth: self.loop_stack.len(),
                     });
                     self.value_to_elaborated_value.increment_depth();
+                    if elab_keep_sib_on() {
+                        self.open_blocks.push(block);
+                        self.open_scope_depth[block] =
+                            self.value_to_elaborated_value.depth() as u32;
+                    }
 
                     self.elaborate_block(&mut elab_values, idom, block);
 
@@ -1955,7 +2039,11 @@ impl<'a> Elaborator<'a> {
                     // we can't `.rev()` above.)
                     self.block_stack[block_stack_end..].reverse();
                 }
-                BlockStackEntry::Pop { loop_depth } => {
+                BlockStackEntry::Pop { block, loop_depth } => {
+                    if elab_keep_sib_on() {
+                        self.open_scope_depth[block] = u32::MAX;
+                        self.open_blocks.pop();
+                    }
                     self.value_to_elaborated_value.decrement_depth();
                     // PLIRON_ELABLOOPS=1: `start_block` rebuilds the loop
                     // stack from each block's nest rather than maintaining it
