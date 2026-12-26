@@ -904,6 +904,42 @@ where
                 assign(scalar_max(arg(0), arg(1))?)
             }
         }
+        // PLIRON: aarch64 IEEE minNum / maxNum (`fminnm` / `fmaxnm`).
+        Opcode::A64Fminnm | Opcode::A64Fmaxnm => {
+            let max = inst.opcode() == Opcode::A64Fmaxnm;
+            let scalar_nm = |a: DataValue, b: DataValue| -> ValueResult<DataValue> {
+                Ok(match (a, b) {
+                    (a, b) if a.is_nan()? && b.is_nan()? => a,
+                    (a, b) if a.is_nan()? => b,
+                    (a, b) if b.is_nan()? => a,
+                    (a, b) if a.is_zero()? && b.is_zero()? && a.is_negative()? => {
+                        if max { b } else { a }
+                    }
+                    (a, b) if a.is_zero()? && b.is_zero()? && b.is_negative()? => {
+                        if max { a } else { b }
+                    }
+                    (a, b) => {
+                        if max { a.smax(b)? } else { a.smin(b)? }
+                    }
+                })
+            };
+
+            if ctrl_ty.is_vector() {
+                let arg0 = extractlanes(&arg(0), ctrl_ty)?;
+                let arg1 = extractlanes(&arg(1), ctrl_ty)?;
+
+                assign(vectorizelanes(
+                    &(arg0
+                        .into_iter()
+                        .zip(arg1)
+                        .map(|(a, b)| scalar_nm(a, b))
+                        .collect::<ValueResult<SimdVec<DataValue>>>()?),
+                    ctrl_ty,
+                )?)
+            } else {
+                assign(scalar_nm(arg(0), arg(1))?)
+            }
+        }
         Opcode::Ceil => unary(DataValueExt::ceil, arg(0))?,
         Opcode::Floor => unary(DataValueExt::floor, arg(0))?,
         Opcode::Trunc => unary(DataValueExt::trunc, arg(0))?,

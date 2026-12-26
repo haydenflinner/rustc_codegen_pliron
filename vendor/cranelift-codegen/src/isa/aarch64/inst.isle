@@ -1961,6 +1961,9 @@
     (Div)
     (Max)
     (Min)
+    ;; PLIRON: IEEE maxNum / minNum (`fmaxnm` / `fminnm`).
+    (MaxNm)
+    (MinNm)
 ))
 
 ;; A floating-point unit (FPU) operation with three args.
@@ -2102,6 +2105,9 @@
     (Fmax)
     ;; Floating-point minimum
     (Fmin)
+    ;; PLIRON: Floating-point maxNum / minNum (`fmaxnm` / `fminnm`).
+    (Fmaxnm)
+    (Fminnm)
     ;; Floating-point multiply
     (Fmul)
     ;; Add pairwise

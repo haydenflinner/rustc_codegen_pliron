@@ -46,3 +46,6 @@ Drop this copy once those opcodes are upstream or no longer vendored.
   `type_of` (a raw `V128` argument reports `I8X16`).
 - `a64_isb` (2026-12-25, `step.rs`, the `Fence` arm): no effect a single
   thread can see.
+- `a64_fminnm`/`a64_fmaxnm` (2026-12-26, `step.rs`, next to `Fmax`): IEEE
+  `minNum`/`maxNum` (one NaN returns the number, both NaN returns `a`,
+  `-0`/`+0` canonicalized), scalar and lane-by-lane on vectors.

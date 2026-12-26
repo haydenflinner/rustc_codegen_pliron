@@ -36,6 +36,15 @@ pub enum MinmaxSemantics {
     /// for max) and propagate NaN; the wrapper selects the non-NaN operand.
     /// This is the aarch64 stock shape observed through `fminnm`/`fmaxnm`.
     CanonicalZero,
+    /// Native aarch64 `fminnm`/`fmaxnm` with `fminnm v, v` sNaN quietening
+    /// (`PLIRON_A64_FMINMAXNM`): implements IEEE 754-2019 `minimumNumber`/
+    /// `maximumNumber` (`llvm.minimumnum`/`llvm.maximumnum`, Rust `f32::min`/
+    /// `f32::max`), bit-identical to `CanonicalZero` including `sNaN`.
+    Aarch64Nm,
+    /// Native aarch64 bare `fminnm`/`fmaxnm` (`PLIRON_A64_FMINMAXNM`):
+    /// implements IEEE 754-2008 `minNum`/`maxNum` (`llvm.minnum`/`llvm.maxnum`),
+    /// matching stock LLVM's single-instruction lowering on aarch64.
+    Aarch64MaxNum,
     /// x86 stock LLVM uses `minsd`/`maxsd` (or the scalar/packed forms) as
     /// the numeric core: an ordered-equal tie chooses the second operand. A
     /// NaN second operand selects the first; a NaN first operand falls
@@ -58,6 +67,67 @@ pub fn fminmax_num(
     sem: MinmaxSemantics,
 ) -> ir::Value {
     let t = b.func.dfg.value_type(x);
+    if sem == MinmaxSemantics::Aarch64MaxNum {
+        return if max {
+            b.ins().a64_fmaxnm(x, y)
+        } else {
+            b.ins().a64_fminnm(x, y)
+        };
+    }
+    if sem == MinmaxSemantics::Aarch64Nm {
+        // ARMv8 `fminnm`/`fmaxnm` implements IEEE 754-2008 minNum/maxNum: a
+        // quiet NaN loses to a number, but a signaling NaN propagates as qNaN.
+        // Mirror stock LLVM's `maximumnum`/`minimumnum` lowering on aarch64:
+        // `fminnm v, v` quiets any sNaN (leaving numbers, +-0 and qNaNs
+        // bit-identical) unless `v` is already known quiet (an `a64_fminnm`/
+        // `a64_fmaxnm` result or a non-sNaN float constant).
+        let is_quiet = |f: &ir::Function, v: ir::Value| -> bool {
+            let v = f.dfg.resolve_aliases(v);
+            let Some(i) = f.dfg.value_def(v).inst() else {
+                return false;
+            };
+            match f.dfg.insts[i] {
+                InstructionData::Binary {
+                    opcode: Opcode::A64Fminnm | Opcode::A64Fmaxnm,
+                    ..
+                } => true,
+                InstructionData::UnaryIeee32 {
+                    opcode: Opcode::F32const,
+                    imm,
+                } => {
+                    let bits = imm.bits();
+                    let exp = (bits >> 23) & 0xff;
+                    let frac = bits & 0x7f_ffff;
+                    !(exp == 0xff && frac != 0 && (bits & 0x0040_0000) == 0)
+                }
+                InstructionData::UnaryIeee64 {
+                    opcode: Opcode::F64const,
+                    imm,
+                } => {
+                    let bits = imm.bits();
+                    let exp = (bits >> 52) & 0x7ff;
+                    let frac = bits & 0x000f_ffff_ffff_ffff;
+                    !(exp == 0x7ff && frac != 0 && (bits & 0x0008_0000_0000_0000) == 0)
+                }
+                _ => false,
+            }
+        };
+        let qx = if is_quiet(b.func, x) {
+            x
+        } else {
+            b.ins().a64_fminnm(x, x)
+        };
+        let qy = if is_quiet(b.func, y) {
+            y
+        } else {
+            b.ins().a64_fminnm(y, y)
+        };
+        return if max {
+            b.ins().a64_fmaxnm(qx, qy)
+        } else {
+            b.ins().a64_fminnm(qx, qy)
+        };
+    }
     if t.is_vector() && t.bits() < 128 {
         let mut r = None;
         for i in 0..t.lane_count() {
@@ -89,12 +159,22 @@ pub fn fminmax_num(
         }
     };
     let m = match sem {
-        MinmaxSemantics::CanonicalZero if max => b.ins().fmax(x, y),
-        MinmaxSemantics::CanonicalZero => b.ins().fmin(x, y),
+        MinmaxSemantics::CanonicalZero
+        | MinmaxSemantics::Aarch64Nm
+        | MinmaxSemantics::Aarch64MaxNum
+            if max =>
+        {
+            b.ins().fmax(x, y)
+        }
+        MinmaxSemantics::CanonicalZero
+        | MinmaxSemantics::Aarch64Nm
+        | MinmaxSemantics::Aarch64MaxNum => b.ins().fmin(x, y),
         MinmaxSemantics::X86TieSecond | MinmaxSemantics::WasmTieSecond => ordered_select(b),
     };
     match sem {
-        MinmaxSemantics::CanonicalZero => {
+        MinmaxSemantics::CanonicalZero
+        | MinmaxSemantics::Aarch64Nm
+        | MinmaxSemantics::Aarch64MaxNum => {
             // aarch64 `fminnm`/`fmaxnm` returns the first operand when both
             // sides are quiet NaNs, so repair `x` first and `y` second.
             let xn = b.ins().fcmp(FloatCC::Unordered, x, x);

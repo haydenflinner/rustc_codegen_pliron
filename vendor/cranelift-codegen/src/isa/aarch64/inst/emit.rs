@@ -2856,6 +2856,9 @@ impl MachInstEmit for Inst {
                     FPUOp2::Div => 0b000_11110_00_1_00000_000110,
                     FPUOp2::Max => 0b000_11110_00_1_00000_010010,
                     FPUOp2::Min => 0b000_11110_00_1_00000_010110,
+                    // PLIRON: FMAXNM / FMINNM (scalar s/d/h).
+                    FPUOp2::MaxNm => 0b000_11110_00_1_00000_011010,
+                    FPUOp2::MinNm => 0b000_11110_00_1_00000_011110,
                 };
                 let top22 = top22 | size.ftype() << 12;
                 sink.put4(enc_fpurrr(top22, rd, rn, rm));
@@ -3739,6 +3742,8 @@ impl MachInstEmit for Inst {
                     | VecALUOp::Fdiv
                     | VecALUOp::Fmax
                     | VecALUOp::Fmin
+                    | VecALUOp::Fmaxnm
+                    | VecALUOp::Fminnm
                     | VecALUOp::Fmul => true,
                     _ => false,
                 };
@@ -3756,6 +3761,8 @@ impl MachInstEmit for Inst {
                         VecALUOp::Fdiv => (0b001_01110_010, 0b001111),
                         VecALUOp::Fmax => (0b000_01110_010, 0b001101),
                         VecALUOp::Fmin => (0b000_01110_110, 0b001101),
+                        VecALUOp::Fmaxnm => (0b000_01110_010, 0b000001),
+                        VecALUOp::Fminnm => (0b000_01110_110, 0b000001),
                         _ => unreachable!("no fp16 vector encoding for {alu_op:?}"),
                     }
                 } else {
@@ -3839,6 +3846,9 @@ impl MachInstEmit for Inst {
                     VecALUOp::Fdiv => (0b001_01110_00_1, 0b111111),
                     VecALUOp::Fmax => (0b000_01110_00_1, 0b111101),
                     VecALUOp::Fmin => (0b000_01110_10_1, 0b111101),
+                    // PLIRON: FMAXNM / FMINNM (vector f32/f64).
+                    VecALUOp::Fmaxnm => (0b000_01110_00_1, 0b110001),
+                    VecALUOp::Fminnm => (0b000_01110_10_1, 0b110001),
                     VecALUOp::Fmul => (0b001_01110_00_1, 0b110111),
                     VecALUOp::Addp => (0b000_01110_00_1 | enc_size << 1, 0b101111),
                     VecALUOp::Zip1 => (0b01001110_00_0 | enc_size << 1, 0b001110),

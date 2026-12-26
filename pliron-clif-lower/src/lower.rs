@@ -2522,6 +2522,8 @@ fn avx2_wide_intrinsic_ok(n: &str, lane: u32) -> bool {
         "llvm.roundeven",
         "llvm.minnum",
         "llvm.maxnum",
+        "llvm.minimumnum",
+        "llvm.maximumnum",
         "llvm.fma",
         "llvm.fmuladd",
     ]
@@ -9002,6 +9004,26 @@ impl<'a, 'b> FnLower<'a, 'b> {
         } else if is!(FPTruncOp) || is!(FPExtOp) {
             let x = self.get1(opnds[0]);
             let t = self.ty_leaves(self.res_ty(op))[0].1;
+            // `PLIRON_VSPLAT=1`: `fdemote(fpromote(h))` back to `h`'s exact type
+            // is an identity (catches post-SROA f16 -> f32 -> f16 lane round trips).
+            // Guard on pliron's result type not being `bf16`: both `f16` and
+            // `bf16` lower to `clt::F16`, so `f16 -> f32 -> bf16` must not fold.
+            if is!(FPTruncOp)
+                && crate::env_is("PLIRON_VSPLAT", "1")
+                && !self.res_ty(op).deref(ctx).is::<pliron::builtin::types::BF16Type>()
+            {
+                let xr = self.b.func.dfg.resolve_aliases(x);
+                if let Some(inst) = self.b.func.dfg.value_def(xr).inst()
+                    && let ir::InstructionData::Unary {
+                        opcode: ir::Opcode::Fpromote,
+                        arg,
+                    } = self.b.func.dfg.insts[inst]
+                    && self.b.func.dfg.value_type(arg) == t
+                {
+                    self.set1(op, arg);
+                    return;
+                }
+            }
             let from = self.b.func.dfg.value_type(x);
             let bf = |ty: TypeHandle| ty.deref(self.ctx).is::<pliron::builtin::types::BF16Type>();
             let r = if is!(FPExtOp) && bf(opnds[0].get_type(self.ctx)) {
@@ -9384,7 +9406,83 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 match self.const_int(opnds[1]) {
                     Some(i) => {
                         let n = vt.lane_count() as i128;
-                        let x = self.b.ins().extractlane(a[(i / n) as usize], (i % n) as u8);
+                        let lane = (i % n) as u8;
+                        let mut cur = a[(i / n) as usize];
+                        let mut folded = None;
+                        if crate::env_is("PLIRON_VSPLAT", "1") {
+                            for _ in 0..8 {
+                                let c = self.b.func.dfg.resolve_aliases(cur);
+                                let Some(inst) = self.b.func.dfg.value_def(c).inst() else {
+                                    break;
+                                };
+                                match self.b.func.dfg.insts[inst] {
+                                    ir::InstructionData::TernaryImm8 {
+                                        opcode: ir::Opcode::Insertlane,
+                                        args: [base, elem],
+                                        imm,
+                                    } => {
+                                        if imm == lane {
+                                            folded = Some(elem);
+                                            break;
+                                        }
+                                        cur = base;
+                                    }
+                                    ir::InstructionData::Unary {
+                                        opcode: ir::Opcode::Splat,
+                                        arg,
+                                    } => {
+                                        folded = Some(arg);
+                                        break;
+                                    }
+                                    ir::InstructionData::Unary {
+                                        opcode: ir::Opcode::FvpromoteF16Lo | ir::Opcode::FvpromoteF16Hi,
+                                        arg,
+                                    } => {
+                                        let base_lane = if matches!(
+                                            self.b.func.dfg.insts[inst].opcode(),
+                                            ir::Opcode::FvpromoteF16Hi
+                                        ) {
+                                            lane + 4
+                                        } else {
+                                            lane
+                                        };
+                                        let mut hcur = arg;
+                                        for _ in 0..8 {
+                                            let hc = self.b.func.dfg.resolve_aliases(hcur);
+                                            let Some(hi) = self.b.func.dfg.value_def(hc).inst() else {
+                                                break;
+                                            };
+                                            match self.b.func.dfg.insts[hi] {
+                                                ir::InstructionData::TernaryImm8 {
+                                                    opcode: ir::Opcode::Insertlane,
+                                                    args: [hb, he],
+                                                    imm: hl,
+                                                } => {
+                                                    if hl == base_lane {
+                                                        folded = Some(self.b.ins().fpromote(vt.lane_type(), he));
+                                                        break;
+                                                    }
+                                                    hcur = hb;
+                                                }
+                                                ir::InstructionData::Unary {
+                                                    opcode: ir::Opcode::Splat,
+                                                    arg: hs,
+                                                } => {
+                                                    folded = Some(self.b.ins().fpromote(vt.lane_type(), hs));
+                                                    break;
+                                                }
+                                                _ => break,
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                        let x = folded.unwrap_or_else(|| {
+                            self.b.ins().extractlane(a[(i / n) as usize], lane)
+                        });
                         self.as_lane(x, et)
                     }
                     None => {
@@ -10116,7 +10214,14 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 let t = rt;
                 // 1-lane vectors flatten to their scalar lane type.
                 if t.is_vector() {
-                    self.b.ins().splat(t, a[0])
+                    if t.lane_type() == clt::F16 && self.st.target.is_x64() {
+                        let i = self.bitcast_to(clt::I16, a[0]);
+                        let iv = clt::I16.by(t.lane_count()).unwrap();
+                        let v = self.b.ins().splat(iv, i);
+                        self.bitcast_to(t, v)
+                    } else {
+                        self.b.ins().splat(t, a[0])
+                    }
                 } else {
                     self.resize(a[0], t, false)
                 }
@@ -10405,14 +10510,23 @@ impl<'a, 'b> FnLower<'a, 'b> {
         }
     }
 
-    /// IEEE `minNum`/`maxNum` on a scalar or a native vector leaf, using the
-    /// zero-tie and NaN-payload shape stock LLVM emits for this target.
-    fn fminmax_num(&mut self, max: bool, a: ir::Value, b: ir::Value) -> ir::Value {
+    /// IEEE `minNum`/`maxNum` (`quiet_snan = false`: `llvm.minnum`/`llvm.maxnum`)
+    /// or `minimumNumber`/`maximumNumber` (`quiet_snan = true`: `llvm.minimumnum`/
+    /// `llvm.maximumnum`, Rust `f32::min`/`max`) on a scalar or a native vector
+    /// leaf, using the zero-tie and NaN-payload shape stock LLVM emits for this
+    /// target.
+    fn fminmax_num(&mut self, max: bool, quiet_snan: bool, a: ir::Value, b: ir::Value) -> ir::Value {
         use pliron_clif_opt::vecsel::MinmaxSemantics;
         let sem = if self.st.target.is_wasm() {
             MinmaxSemantics::WasmTieSecond
         } else if self.st.target.is_x64() {
             MinmaxSemantics::X86TieSecond
+        } else if self.st.target.is_aarch64() && crate::env_is("PLIRON_A64_FMINMAXNM", "1") {
+            if quiet_snan {
+                MinmaxSemantics::Aarch64Nm
+            } else {
+                MinmaxSemantics::Aarch64MaxNum
+            }
         } else {
             MinmaxSemantics::CanonicalZero
         };
@@ -12394,7 +12508,10 @@ impl<'a, 'b> FnLower<'a, 'b> {
             return;
         }
         if crate::scalarize::LEAFWISE_INTRINSICS.contains(&name)
-            && (!matches!(name, "llvm.minnum" | "llvm.maxnum") || fminmax_on())
+            && (!matches!(
+                name,
+                "llvm.minnum" | "llvm.maxnum" | "llvm.minimumnum" | "llvm.maximumnum"
+            ) || fminmax_on())
         {
             let ls: Vec<Vals> = opnds.iter().map(|v| self.get(*v)).collect();
             // Per piece: 128-bit (and wider) SIMD leaves, or a vector whose
@@ -12412,8 +12529,13 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 let r: Vals = (0..ls[0].len())
                     .map(|j| {
                         let x: Vec<_> = ls.iter().map(|l| l[j]).collect();
-                        if matches!(name, "llvm.minnum" | "llvm.maxnum") {
-                            return self.fminmax_num(name == "llvm.maxnum", x[0], x[1]);
+                        if matches!(
+                            name,
+                            "llvm.minnum" | "llvm.maxnum" | "llvm.minimumnum" | "llvm.maximumnum"
+                        ) {
+                            let is_max = matches!(name, "llvm.maxnum" | "llvm.maximumnum");
+                            let quiet = matches!(name, "llvm.minimumnum" | "llvm.maximumnum");
+                            return self.fminmax_num(is_max, quiet, x[0], x[1]);
                         }
                         let i = self.b.ins();
                         match name {
@@ -12924,25 +13046,34 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     | "llvm.atan2"
                     | "llvm.minnum"
                     | "llvm.maxnum"
+                    | "llvm.minimumnum"
+                    | "llvm.maximumnum"
             ) =>
             {
                 // No Cranelift instruction: call libm, like cg_llvm does on x86.
                 let t = self.b.func.dfg.value_type(a[0]);
-                if fminmax_on() && matches!(n, "llvm.minnum" | "llvm.maxnum") {
+                if fminmax_on()
+                    && matches!(
+                        n,
+                        "llvm.minnum" | "llvm.maxnum" | "llvm.minimumnum" | "llvm.maximumnum"
+                    )
+                {
+                    let is_max = matches!(n, "llvm.maxnum" | "llvm.maximumnum");
+                    let quiet = matches!(n, "llvm.minimumnum" | "llvm.maximumnum");
                     if t == clt::F16 {
                         let (x, y) = (self.h2f(a[0]), self.h2f(a[1]));
-                        let m = self.fminmax_num(n == "llvm.maxnum", x, y);
+                        let m = self.fminmax_num(is_max, quiet, x, y);
                         let r = self.f2h(m);
                         return self.set1(op, r);
                     }
                     if matches!(t.lane_type(), clt::F32 | clt::F64) {
-                        let r = self.fminmax_num(n == "llvm.maxnum", a[0], a[1]);
+                        let r = self.fminmax_num(is_max, quiet, a[0], a[1]);
                         return self.set1(op, r);
                     }
                 }
                 let base = match &n["llvm.".len()..] {
-                    "minnum" => "fmin",
-                    "maxnum" => "fmax",
+                    "minnum" | "minimumnum" => "fmin",
+                    "maxnum" | "maximumnum" => "fmax",
                     b => b,
                 };
                 if t == clt::F16 && n != "llvm.round" {

@@ -4303,4 +4303,30 @@ pub(crate) fn define(
         )
         .other_side_effects(),
     );
+    // PLIRON: aarch64 IEEE `minNum`/`maxNum` (`fminnm`/`fmaxnm`), produced
+    // only on aarch64 (`PLIRON_A64_FMINMAXNM`). One instruction on scalar and
+    // 64/128-bit float vectors instead of `fmin`/`fmax` + two NaN bitselects.
+    let A64FNM = &TypeVar::new(
+        "A64FNM",
+        "A 16-, 32-, or 64-bit float, scalar or a 64/128-bit vector of them",
+        TypeSetBuilder::new().floats(16..64).simd_lanes(1..8).build(),
+    );
+    ig.push(
+        Inst::new(
+            "a64_fminnm",
+            "FMINNM: IEEE minNum on aarch64 (one NaN returns the number, both NaN returns x, -0 wins over +0).",
+            &formats.binary,
+        )
+        .operands_in(&[Operand::new("x", A64FNM), Operand::new("y", A64FNM)])
+        .operands_out(&[Operand::new("a", A64FNM)]),
+    );
+    ig.push(
+        Inst::new(
+            "a64_fmaxnm",
+            "FMAXNM: IEEE maxNum on aarch64 (one NaN returns the number, both NaN returns x, +0 wins over -0).",
+            &formats.binary,
+        )
+        .operands_in(&[Operand::new("x", A64FNM), Operand::new("y", A64FNM)])
+        .operands_out(&[Operand::new("a", A64FNM)]),
+    );
 }

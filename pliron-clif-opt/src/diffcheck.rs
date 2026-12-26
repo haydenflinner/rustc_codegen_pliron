@@ -2299,6 +2299,8 @@ fn exec_body(s: &mut Sandbox, entry: ir::Block, left: &mut u64) -> Result<Vec<Da
                         | Opcode::Sqrt
                         | Opcode::Fmin
                         | Opcode::Fmax
+                        | Opcode::A64Fminnm
+                        | Opcode::A64Fmaxnm
                         | Opcode::Ceil
                         | Opcode::Floor
                         | Opcode::Trunc

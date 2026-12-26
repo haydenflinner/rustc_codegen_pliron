@@ -5,7 +5,7 @@
 //! extract/insertelement with constant indices, which lower to lane moves.
 
 use pliron::builtin::attributes::{IntegerAttr, StringAttr};
-use pliron::builtin::types::{BF16Type, FP16Type, FP32Type, IntegerType, Signedness};
+use pliron::builtin::types::{BF16Type, FP16Type, FP32Type, FP64Type, IntegerType, Signedness};
 use pliron::context::{Context, Ptr};
 use pliron::irbuild::cloning::{IrMapping, clone_operation};
 use pliron::irbuild::listener::DummyListener;
@@ -121,7 +121,10 @@ fn leafwise_kind(ctx: &Context, op: Ptr<Operation>) -> bool {
         LEAFWISE_INTRINSICS.iter().any(|k| {
             n.strip_prefix(k)
                 .is_some_and(|r| r.is_empty() || r.starts_with('.'))
-                && (!matches!(*k, "llvm.minnum" | "llvm.maxnum") || crate::lower::fminmax_on())
+                && (!matches!(
+                    *k,
+                    "llvm.minnum" | "llvm.maxnum" | "llvm.minimumnum" | "llvm.maximumnum"
+                ) || crate::lower::fminmax_on())
         })
     })
 }
@@ -154,7 +157,7 @@ fn bf16_vec_promotable(ctx: &mut Context, op: Ptr<Operation>) -> bool {
 }
 
 /// Float intrinsics `lower_intrinsic` maps over SIMD leaves.
-pub const LEAFWISE_INTRINSICS: [&str; 12] = [
+pub const LEAFWISE_INTRINSICS: [&str; 14] = [
     "llvm.fma",
     "llvm.fmuladd",
     "llvm.sqrt",
@@ -169,6 +172,8 @@ pub const LEAFWISE_INTRINSICS: [&str; 12] = [
     // `maxnum` is split per lane into scalar `fmaxf` calls.
     "llvm.minnum",
     "llvm.maxnum",
+    "llvm.minimumnum",
+    "llvm.maximumnum",
 ];
 
 fn idx(ctx: &mut Context, i: u32, before: Ptr<Operation>) -> pliron::value::Value {
@@ -355,6 +360,16 @@ fn f16_vec_promotable(ctx: &mut Context, op: Ptr<Operation>) -> bool {
         return false;
     }
     let t = op.deref(ctx).get_result(ctx, 0).get_type(ctx);
+    // `PLIRON_VSPLAT=1`: keep native 128-bit `f16x8` `insertelement` in f16 so
+    // `sroa` + `lower` can fold `extractlane(insertlane(v, h, 0), 0)` directly
+    // into `splat.f16x8(h)` without f32 promote/demote round trips.
+    if crate::env_is("PLIRON_VSPLAT", "1")
+        && native_f16()
+        && Operation::get_op::<InsertElementOp>(op, ctx).is_some()
+        && leaves128(ctx, t)
+    {
+        return false;
+    }
     match vec_of(ctx, t) {
         Some((e, n)) if e.deref(ctx).is::<FP16Type>() => {
             // Promote when the <n x f32> twin is itself natively lowered —
@@ -602,7 +617,270 @@ pub fn vselect_fuse(ctx: &mut Context, func: Ptr<Operation>) {
     }
 }
 
+/// Element types that lower to native 128-bit SIMD splats (`pliron.vsplat`).
+/// `bf16` is excluded (no native vector ops on aarch64; widened via `promote_bf16`).
+/// `f16` requires `native_f16()` (aarch64 fp16 or x64 AVX512-FP16).
+fn splattable_elem(ctx: &Context, e: TypeHandle) -> bool {
+    let t = e.deref(ctx);
+    t.is::<FP32Type>()
+        || t.is::<FP64Type>()
+        || (t.is::<FP16Type>() && native_f16())
+        || t.downcast_ref::<IntegerType>()
+            .is_some_and(|i| matches!(i.width(), 8 | 16 | 32 | 64))
+}
+
+fn splattable_vec(ctx: &Context, vty: TypeHandle) -> bool {
+    vec_of(ctx, vty).is_some_and(|(e, _)| splattable_elem(ctx, e)) && leaves128(ctx, vty)
+}
+
+fn const_index(ctx: &Context, v: pliron::value::Value) -> Option<i32> {
+    let d = v.defining_op()?;
+    if Operation::get_op::<ZeroOp>(d, ctx).is_some() {
+        return Some(0);
+    }
+    let c = Operation::get_op::<ConstantOp>(d, ctx)?;
+    let val = c.get_value(ctx);
+    let i = val.as_any().downcast_ref::<IntegerAttr>()?;
+    i32::try_from(i.value().to_u128()).ok()
+}
+
+/// Trace lane `j` of `v` back through `insertelement` / `pliron.vsplat` to a
+/// scalar value, avoiding a redundant `extractelement(insertelement(.., s, j), j)`.
+fn extract_scalar_at(
+    ctx: &Context,
+    mut v: pliron::value::Value,
+    j: i32,
+) -> Option<pliron::value::Value> {
+    for _ in 0..8 {
+        let d = v.defining_op()?;
+        if let Some(c) = Operation::get_op::<CallIntrinsicOp>(d, ctx) {
+            if c.get_attr_llvm_intrinsic_name(ctx)
+                .is_some_and(|n| String::from(n.clone()) == "pliron.vsplat")
+            {
+                return Some(d.deref(ctx).get_operand(ctx, 0));
+            }
+            return None;
+        }
+        if Operation::get_op::<InsertElementOp>(d, ctx).is_some() {
+            let idx_v = d.deref(ctx).get_operand(ctx, 2);
+            let k = const_index(ctx, idx_v)?;
+            if k == j {
+                return Some(d.deref(ctx).get_operand(ctx, 1));
+            }
+            v = d.deref(ctx).get_operand(ctx, 0);
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// Trace lane `j` of `FPExtOp(inner)` back to a narrow scalar `s` inside `inner`
+/// (e.g. CubeCL's `fpext(<8 x half> insertelement(zero, h, 0))` fed into an f32 splat).
+fn extract_scalar_through_fpext(
+    ctx: &Context,
+    v: pliron::value::Value,
+    j: i32,
+) -> Option<(pliron::value::Value, Ptr<Operation>, Option<Ptr<Operation>>)> {
+    let ext_op = v.defining_op()?;
+    Operation::get_op::<FPExtOp>(ext_op, ctx)?;
+    let inner = ext_op.deref(ctx).get_operand(ctx, 0);
+    let s = extract_scalar_at(ctx, inner, j)?;
+    Some((s, ext_op, inner.defining_op()))
+}
+
+fn is_scalar_cast_op(ctx: &Context, op: Ptr<Operation>) -> bool {
+    let id = Operation::get_opid(op, ctx);
+    macro_rules! any {
+        ($($t:ty),*) => { false $(|| id == <$t>::get_opid_static())* };
+    }
+    any!(
+        TruncOp, ZExtOp, SExtOp, UIToFPOp, SIToFPOp, FPToUIOp, FPToSIOp, FPExtOp, FPTruncOp
+    )
+}
+
+fn vsplat_arg(ctx: &Context, v: pliron::value::Value) -> Option<(Ptr<Operation>, pliron::value::Value)> {
+    let d = v.defining_op()?;
+    let c = Operation::get_op::<CallIntrinsicOp>(d, ctx)?;
+    if c.get_attr_llvm_intrinsic_name(ctx)
+        .is_some_and(|n| String::from(n.clone()) == "pliron.vsplat")
+    {
+        Some((d, d.deref(ctx).get_operand(ctx, 0)))
+    } else {
+        None
+    }
+}
+
+/// `PLIRON_VSPLAT=1`: lower splat `shufflevector`s for all native 128-bit
+/// vector types (including `f16` when `native_f16()`, `i64`, `i32`, `f32`, ...)
+/// directly to `pliron.vsplat` before `promote`/`split`, tracing through
+/// `insertelement(poison, s, 0)`, and commute unary casts over `pliron.vsplat`
+/// (`cast(vsplat(s))` -> `vsplat(cast(s))`).
+///
+/// CubeCL builds scalar broadcasts via `insertelement` + splat `shufflevector`
+/// and often casts them (`trunc <16 x i64> -> <16 x i32>` in max-pool,
+/// `uitofp <32 x i32> -> <32 x f32>` in avg-pool bwd, `<8 x half>` in f16 GEMM).
+/// Doing this before `promote`/`split` turns 13-20 instruction lane/convert
+/// chains into one `dup` / `ld1r`.
+pub fn vsplat_rewrite(ctx: &mut Context, func: Ptr<Operation>) {
+    if !crate::env_is("PLIRON_VSPLAT", "1") {
+        return;
+    }
+    // Phase 1: splat shufflevector -> pliron.vsplat (tracing through insertelement).
+    let mut shufs = Vec::new();
+    let regions: Vec<_> = func.deref(ctx).regions(ctx).collect();
+    for &r in &regions {
+        for b in r.deref(ctx).iter(ctx) {
+            for op in b.deref(ctx).iter(ctx) {
+                if Operation::get_op::<ShuffleVectorOp>(op, ctx).is_some() {
+                    shufs.push(op);
+                }
+            }
+        }
+    }
+    let mut maybe_dead = Vec::new();
+    for op in shufs {
+        let sv = Operation::get_op::<ShuffleVectorOp>(op, ctx).unwrap();
+        let mask = sv.get_attr_llvm_shuffle_vector_mask(ctx).unwrap().0.clone();
+        if mask.is_empty() || mask[0] < 0 || !mask.iter().all(|&m| m == mask[0]) {
+            continue;
+        }
+        let vty = op.deref(ctx).get_result(ctx, 0).get_type(ctx);
+        if !splattable_vec(ctx, vty) {
+            continue;
+        }
+        let (a, b) = {
+            let o = op.deref(ctx);
+            (o.get_operand(ctx, 0), o.get_operand(ctx, 1))
+        };
+        let Some((_, na)) = vec_of(ctx, a.get_type(ctx)) else {
+            continue;
+        };
+        let m = mask[0];
+        let (src, j) = if m < na as i32 { (a, m) } else { (b, m - na as i32) };
+        let lane = if let Some(s) = extract_scalar_at(ctx, src, j) {
+            if let Some(d) = src.defining_op() {
+                maybe_dead.push(d);
+            }
+            s
+        } else if let Some((inner_s, ext_op, ins_op)) = extract_scalar_through_fpext(ctx, src, j) {
+            let (_, out_e) = vec_of(ctx, vty).map(|(e, n)| (n, e)).unwrap();
+            let ext = FPExtOp::new(ctx, inner_s, out_e).get_operation();
+            ext.insert_before(ctx, op);
+            maybe_dead.push(ext_op);
+            if let Some(d) = ins_op {
+                maybe_dead.push(d);
+            }
+            ext.deref(ctx).get_result(ctx, 0)
+        } else {
+            let jx = idx(ctx, j as u32, op);
+            let e = ExtractElementOp::new(ctx, src, jx).get_operation();
+            e.insert_before(ctx, op);
+            e.deref(ctx).get_result(ctx, 0)
+        };
+        let fty = FuncType::get(ctx, vty, vec![lane.get_type(ctx)], false);
+        let sp = CallIntrinsicOp::new(
+            ctx,
+            StringAttr::new("pliron.vsplat".to_string()),
+            fty,
+            vec![lane],
+        )
+        .get_operation();
+        sp.insert_before(ctx, op);
+        let old = op.deref(ctx).get_result(ctx, 0);
+        let new = sp.deref(ctx).get_result(ctx, 0);
+        old.replace_all_uses_with(ctx, &new);
+        Operation::erase(op, ctx);
+    }
+    // Erase dead ops left behind so `promote()` does not touch them.
+    for d in maybe_dead {
+        if (Operation::get_op::<InsertElementOp>(d, ctx).is_some()
+            || Operation::get_op::<FPExtOp>(d, ctx).is_some())
+            && d.deref(ctx).get_result(ctx, 0).num_uses(ctx) == 0
+        {
+            Operation::erase(d, ctx);
+        }
+    }
+
+    // Phase 2: commute unary cast over pliron.vsplat (`cast(vsplat(s))` -> `vsplat(cast(s))`).
+    for _ in 0..4 {
+        let mut casts = Vec::new();
+        let regions: Vec<_> = func.deref(ctx).regions(ctx).collect();
+        for &r in &regions {
+            for b in r.deref(ctx).iter(ctx) {
+                for op in b.deref(ctx).iter(ctx) {
+                    if !is_scalar_cast_op(ctx, op) {
+                        continue;
+                    }
+                    let o = op.deref(ctx);
+                    if o.get_num_operands() != 1 || o.get_num_results() != 1 {
+                        continue;
+                    }
+                    let vty = o.get_result(ctx, 0).get_type(ctx);
+                    let Some((out_e, _)) = vec_of(ctx, vty) else {
+                        continue;
+                    };
+                    if !splattable_vec(ctx, vty) {
+                        continue;
+                    }
+                    let inp = o.get_operand(ctx, 0);
+                    if let Some((sp_op, s)) = vsplat_arg(ctx, inp) {
+                        if vec_of(ctx, inp.get_type(ctx)).is_some_and(|(in_e, _)| in_e == s.get_type(ctx)) {
+                            casts.push((op, sp_op, inp, s, out_e, vty));
+                        }
+                    }
+                }
+            }
+        }
+        if casts.is_empty() {
+            break;
+        }
+        let mut rw = IRRewriter::<DummyListener>::default();
+        for (op, sp_op, inp, s, out_e, vty) in casts {
+            // `fptrunc(fpext(s0))` back to `s0`'s exact float type is an identity
+            // (widening e.g. f16 -> f32 is exact, narrowing back recovers `s0`).
+            let (sc_res, dead_ext) = if Operation::get_op::<FPTruncOp>(op, ctx).is_some()
+                && let Some(ext_op) = s.defining_op()
+                && Operation::get_op::<FPExtOp>(ext_op, ctx).is_some()
+                && ext_op.deref(ctx).get_operand(ctx, 0).get_type(ctx) == out_e
+            {
+                (ext_op.deref(ctx).get_operand(ctx, 0), Some(ext_op))
+            } else {
+                let mut map = IrMapping::new();
+                map.map_value(inp, s);
+                let sc = clone_operation(op, ctx, &mut rw, &mut map);
+                let r = sc.deref(ctx).get_result(ctx, 0);
+                r.set_type(ctx, out_e);
+                sc.insert_before(ctx, op);
+                (r, None)
+            };
+            let fty = FuncType::get(ctx, vty, vec![out_e], false);
+            let new_sp = CallIntrinsicOp::new(
+                ctx,
+                StringAttr::new("pliron.vsplat".to_string()),
+                fty,
+                vec![sc_res],
+            )
+            .get_operation();
+            new_sp.insert_before(ctx, op);
+            let old = op.deref(ctx).get_result(ctx, 0);
+            let new = new_sp.deref(ctx).get_result(ctx, 0);
+            old.replace_all_uses_with(ctx, &new);
+            Operation::erase(op, ctx);
+            if sp_op.deref(ctx).get_result(ctx, 0).num_uses(ctx) == 0 {
+                Operation::erase(sp_op, ctx);
+            }
+            if let Some(ext_op) = dead_ext
+                && ext_op.deref(ctx).get_result(ctx, 0).num_uses(ctx) == 0
+            {
+                Operation::erase(ext_op, ctx);
+            }
+        }
+    }
+}
+
 pub fn run(ctx: &mut Context, func: Ptr<Operation>) {
+    vsplat_rewrite(ctx, func);
     promote(ctx, func);
     vselect_fuse(ctx, func);
     let mut todo = Vec::new();

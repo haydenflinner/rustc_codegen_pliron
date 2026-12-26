@@ -155,13 +155,13 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
                 // x86 min/max instructions' second-input tie on x64. f16/f128
                 // stay on the `fminimum_num*`/`fmaximum_num*` libcalls below:
                 // the inline chain has no f128 lowering.
-                "minimum_number_nsz_f32" | "minimum_number_nsz_f64" => "llvm.minnum",
-                "maximum_number_nsz_f32" | "maximum_number_nsz_f64" => "llvm.maxnum",
+                "minimum_number_nsz_f32" | "minimum_number_nsz_f64" => "llvm.minimumnum",
+                "maximum_number_nsz_f32" | "maximum_number_nsz_f64" => "llvm.maximumnum",
                 "minimum_number_nsz" if matches!(fty, Some(Float::F32 | Float::F64)) => {
-                    "llvm.minnum"
+                    "llvm.minimumnum"
                 }
                 "maximum_number_nsz" if matches!(fty, Some(Float::F32 | Float::F64)) => {
-                    "llvm.maxnum"
+                    "llvm.maximumnum"
                 }
                 _ => return None,
             })

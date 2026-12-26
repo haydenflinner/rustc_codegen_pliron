@@ -1162,6 +1162,28 @@
 (rule (lower (fmax $F64 rn rm))
       (fpu_rrr (FPUOp2.Max) rn rm (ScalarSize.Size64)))
 
+;;;; PLIRON: Rules for `a64_fminnm` / `a64_fmaxnm` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule -1 (lower (a64_fminnm ty @ (multi_lane _ _) rn rm))
+      (vec_rrr (VecALUOp.Fminnm) rn rm (vector_size ty)))
+(rule 1 (lower (a64_fminnm $F16 rn rm))
+      (if-let true (use_fp16))
+      (fpu_rrr (FPUOp2.MinNm) rn rm (ScalarSize.Size16)))
+(rule (lower (a64_fminnm $F32 rn rm))
+      (fpu_rrr (FPUOp2.MinNm) rn rm (ScalarSize.Size32)))
+(rule (lower (a64_fminnm $F64 rn rm))
+      (fpu_rrr (FPUOp2.MinNm) rn rm (ScalarSize.Size64)))
+
+(rule -1 (lower (a64_fmaxnm ty @ (multi_lane _ _) rn rm))
+      (vec_rrr (VecALUOp.Fmaxnm) rn rm (vector_size ty)))
+(rule 1 (lower (a64_fmaxnm $F16 rn rm))
+      (if-let true (use_fp16))
+      (fpu_rrr (FPUOp2.MaxNm) rn rm (ScalarSize.Size16)))
+(rule (lower (a64_fmaxnm $F32 rn rm))
+      (fpu_rrr (FPUOp2.MaxNm) rn rm (ScalarSize.Size32)))
+(rule (lower (a64_fmaxnm $F64 rn rm))
+      (fpu_rrr (FPUOp2.MaxNm) rn rm (ScalarSize.Size64)))
+
 ;;;; Rules for `sqrt` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule -1 (lower (sqrt ty @ (multi_lane _ _) x))
@@ -1324,9 +1346,20 @@
 
 ;; Special case: if one of the multiplicands are a splat then the element-based
 ;; fma can be used instead with 0 as the element index.
-(rule 1 (lower_fmla op (splat _ x) y z size)
+;; PLIRON: restrict to 32/64-bit lanes (matching `lower_fmul` and `emit.rs`'s
+;; `VecFmlaElem`; 16-bit indexed FMLA requires `rm` in v0..v15, so f16x8 uses
+;; `splat`/`ld1r` + `fmla.8h`).
+(rule 1 (lower_fmla op (splat _ x) y z size @ (VectorSize.Size32x2))
         (vec_fmla_elem op z y x size 0))
-(rule 2 (lower_fmla op x (splat _ y) z size)
+(rule 2 (lower_fmla op x (splat _ y) z size @ (VectorSize.Size32x2))
+        (vec_fmla_elem op z x y size 0))
+(rule 1 (lower_fmla op (splat _ x) y z size @ (VectorSize.Size32x4))
+        (vec_fmla_elem op z y x size 0))
+(rule 2 (lower_fmla op x (splat _ y) z size @ (VectorSize.Size32x4))
+        (vec_fmla_elem op z x y size 0))
+(rule 1 (lower_fmla op (splat _ x) y z size @ (VectorSize.Size64x2))
+        (vec_fmla_elem op z y x size 0))
+(rule 2 (lower_fmla op x (splat _ y) z size @ (VectorSize.Size64x2))
         (vec_fmla_elem op z x y size 0))
 
 ;; Special case: if one of the multiplicands is a shuffle to broadcast a

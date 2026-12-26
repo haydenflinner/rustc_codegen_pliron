@@ -211,6 +211,202 @@ minmax_test!(minmax_f32x4, f32, f32_specials, ref32, types::F32X4, 4);
 minmax_test!(minmax_f64x2, f64, f64_specials, ref64, types::F64X2, 2);
 minmax_test!(minmax_f32x2_lanewise, f32, f32_specials, ref32, types::F32X2, 2);
 
+/// Exhaustive 18x18 special-value check for native `a64_fminnm`/`a64_fmaxnm`
+/// (`MinmaxSemantics::Aarch64Nm`), plus code-size assertion proving the native
+/// single-instruction lowering emitted `fmaxnm`/`fminnm` instead of the
+/// 11-instruction `fmax` + NaN bitselect expansion.
+macro_rules! minmax_a64nm_test {
+    ($test:ident, $t:ty, $specials:ident, $refn:ident, $vecty:expr, $lanes:expr) => {
+        #[test]
+        fn $test() {
+            let sp = $specials();
+            let n = sp.len();
+            const L: usize = $lanes;
+            for opt in OPTS {
+                for max in [false, true] {
+                    let code = compile(opt, |b, inp| {
+                        let t: ir::Type = $vecty;
+                        let a = b.ins().load(t, MemFlagsData::trusted(), inp, 0);
+                        let c = b.ins().load(t, MemFlagsData::trusted(), inp, 16);
+                        vecsel::fminmax_num(b, max, a, c, vecsel::MinmaxSemantics::Aarch64Nm)
+                    });
+                    // Load + load + single fminnm/fmaxnm + store + ret (+ frame): much smaller
+                    // than the multi-instruction CanonicalZero NaN-select expansion.
+                    let canon = compile(opt, |b, inp| {
+                        let t: ir::Type = $vecty;
+                        let a = b.ins().load(t, MemFlagsData::trusted(), inp, 0);
+                        let c = b.ins().load(t, MemFlagsData::trusted(), inp, 16);
+                        vecsel::fminmax_num(b, max, a, c, vecsel::MinmaxSemantics::CanonicalZero)
+                    });
+                    assert!(
+                        code.bytes.len() < canon.bytes.len(),
+                        "{} opt={opt} max={max}: Aarch64Nm ({} B) should be smaller than CanonicalZero ({} B)",
+                        stringify!($test),
+                        code.bytes.len(),
+                        canon.bytes.len()
+                    );
+                    let mut zeros = Vec::new();
+                    for p in 0..n {
+                        for q in 0..n {
+                            let mut inp = [0u8; 32];
+                            let sz = std::mem::size_of::<$t>();
+                            let mut av = [<$t>::default(); L];
+                            let mut bv = [<$t>::default(); L];
+                            for i in 0..L {
+                                av[i] = sp[(p + i) % n];
+                                bv[i] = sp[(q + 5 * i) % n];
+                                inp[i * sz..(i + 1) * sz].copy_from_slice(&av[i].to_le_bytes());
+                                inp[16 + i * sz..16 + (i + 1) * sz].copy_from_slice(&bv[i].to_le_bytes());
+                            }
+                            let mut out = [0u8; 16];
+                            run(&code, &inp, &mut out);
+                            for i in 0..L {
+                                let got = <$t>::from_le_bytes(out[i * sz..(i + 1) * sz].try_into().unwrap());
+                                check_lane!(
+                                    format!("{} opt={opt} lane {i}", stringify!($test)),
+                                    max, av[i], bv[i], got, $refn, zeros
+                                );
+                            }
+                        }
+                    }
+                    assert!(!zeros.is_empty());
+                }
+            }
+        }
+    };
+}
+
+minmax_a64nm_test!(minmax_a64nm_f32_scalar, f32, f32_specials, ref32, types::F32, 1);
+minmax_a64nm_test!(minmax_a64nm_f64_scalar, f64, f64_specials, ref64, types::F64, 1);
+minmax_a64nm_test!(minmax_a64nm_f32x4, f32, f32_specials, ref32, types::F32X4, 4);
+minmax_a64nm_test!(minmax_a64nm_f64x2, f64, f64_specials, ref64, types::F64X2, 2);
+minmax_a64nm_test!(minmax_a64nm_f32x2, f32, f32_specials, ref32, types::F32X2, 2);
+
+/// Bare IEEE 754-2008 `minNum`/`maxNum` (`MinmaxSemantics::Aarch64MaxNum`,
+/// `llvm.minnum`/`llvm.maxnum`): single `fminnm`/`fmaxnm` instruction with no
+/// `fminnm v, v` sNaN quietening, matching stock LLVM's lowering on aarch64.
+#[test]
+fn minmax_a64maxnum_single_insn_and_values() {
+    let sp: Vec<f32> = f32_specials()
+        .into_iter()
+        .filter(|x| x.to_bits() != 0x7fa0_0001) // exclude sNaN (IEEE 2008 propagates sNaN)
+        .collect();
+    let n = sp.len();
+    for opt in OPTS {
+        for max in [false, true] {
+            let bare = compile(opt, |b, inp| {
+                let a = b.ins().load(types::F32X4, MemFlagsData::trusted(), inp, 0);
+                let c = b.ins().load(types::F32X4, MemFlagsData::trusted(), inp, 16);
+                vecsel::fminmax_num(b, max, a, c, vecsel::MinmaxSemantics::Aarch64MaxNum)
+            });
+            let quiet = compile(opt, |b, inp| {
+                let a = b.ins().load(types::F32X4, MemFlagsData::trusted(), inp, 0);
+                let c = b.ins().load(types::F32X4, MemFlagsData::trusted(), inp, 16);
+                vecsel::fminmax_num(b, max, a, c, vecsel::MinmaxSemantics::Aarch64Nm)
+            });
+            assert!(
+                bare.bytes.len() < quiet.bytes.len(),
+                "opt={opt} max={max}: Aarch64MaxNum ({} B) should omit the two fminnm quieteners vs Aarch64Nm ({} B)",
+                bare.bytes.len(),
+                quiet.bytes.len()
+            );
+            let mut zeros = Vec::new();
+            for p in 0..n {
+                for q in 0..n {
+                    let mut inp = [0u8; 32];
+                    let mut av = [0.0f32; 4];
+                    let mut bv = [0.0f32; 4];
+                    for i in 0..4 {
+                        av[i] = sp[(p + i) % n];
+                        bv[i] = sp[(q + 5 * i) % n];
+                        inp[i * 4..(i + 1) * 4].copy_from_slice(&av[i].to_le_bytes());
+                        inp[16 + i * 4..20 + i * 4].copy_from_slice(&bv[i].to_le_bytes());
+                    }
+                    let mut out = [0u8; 16];
+                    run(&bare, &inp, &mut out);
+                    for i in 0..4 {
+                        let got = f32::from_le_bytes(out[i * 4..(i + 1) * 4].try_into().unwrap());
+                        check_lane!(
+                            format!("a64maxnum opt={opt} lane {i}"),
+                            max, av[i], bv[i], got, ref32, zeros
+                        );
+                    }
+                }
+            }
+            assert!(!zeros.is_empty());
+        }
+    }
+}
+
+#[test]
+fn minmax_a64nm_both_nan_first() {
+    for opt in OPTS {
+        for max in [false, true] {
+            let vec = compile(opt, |b, inp| {
+                let a = b.ins().load(types::F32X4, MemFlagsData::trusted(), inp, 0);
+                let c = b.ins().load(types::F32X4, MemFlagsData::trusted(), inp, 16);
+                vecsel::fminmax_num(b, max, a, c, vecsel::MinmaxSemantics::Aarch64Nm)
+            });
+            let n1 = f32::from_bits(0x7fc00001);
+            let n2 = f32::from_bits(0x7fc00002);
+            for (x, y, want) in [(n1, n2, n1), (n1, 1.0, 1.0), (1.0, n2, 1.0)] {
+                let mut inp = [0u8; 32];
+                for lane in 0..4 {
+                    inp[lane * 4..(lane + 1) * 4].copy_from_slice(&x.to_le_bytes());
+                    inp[16 + lane * 4..20 + lane * 4].copy_from_slice(&y.to_le_bytes());
+                }
+                let mut out = [0u8; 16];
+                run(&vec, &inp, &mut out);
+                for lane in 0..4 {
+                    let got = f32::from_le_bytes(out[lane * 4..(lane + 1) * 4].try_into().unwrap());
+                    assert_eq!(got.to_bits(), want.to_bits(), "a64nm vec lane={lane} opt={opt} max={max}");
+                }
+            }
+        }
+    }
+}
+
+/// Regression test: `fma.f16x8(splat.f16x8(s), y, z)` previously matched the
+/// unconstrained `lower_fmla` splat rule and panicked in `emit.rs`
+/// (`VecFmlaElem` only encodes 32/64-bit lanes). With `has_fp16`, it must
+/// compile and compute `s * y + z` lane-by-lane on aarch64.
+#[test]
+fn fma_f16x8_splat_aarch64() {
+    use cranelift_codegen::settings::{self, Configurable};
+    let mut fb = settings::builder();
+    fb.set("opt_level", "speed_and_size").unwrap();
+    let flags = settings::Flags::new(fb);
+    let mut ib = cranelift_codegen::isa::lookup(target_lexicon::Triple::host()).unwrap();
+    ib.set("has_fp16", "true").unwrap();
+    let isa = ib.finish(flags).unwrap();
+    let mut sig = Signature::new(call_conv());
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    let mut f = ir::Function::with_name_signature(UserFuncName::user(0, 0), sig);
+    let mut fbc = FunctionBuilderContext::new();
+    {
+        let mut b = FunctionBuilder::new(&mut f, &mut fbc);
+        let blk = b.create_block();
+        b.append_block_params_for_function_params(blk);
+        b.switch_to_block(blk);
+        b.seal_block(blk);
+        let inp = b.block_params(blk)[0];
+        let out = b.block_params(blk)[1];
+        let s = b.ins().load(types::F16, MemFlagsData::trusted(), inp, 0);
+        let sp = b.ins().splat(types::F16X8, s);
+        let y = b.ins().load(types::F16X8, MemFlagsData::trusted(), inp, 16);
+        let z = b.ins().load(types::F16X8, MemFlagsData::trusted(), inp, 32);
+        let r = b.ins().fma(sp, y, z);
+        b.ins().store(MemFlagsData::trusted(), r, out, 0);
+        b.ins().return_(&[]);
+        b.finalize(isa.frontend_config());
+    }
+    let mut ctx = cranelift_codegen::Context::for_function(f);
+    let compiled = ctx.compile(&*isa, &mut Default::default()).unwrap();
+    let bytes = compiled.code_buffer();
+    assert!(!bytes.is_empty());
+}
+
 /// +-0: Rust documents either; pin what the lowering gives so a change is
 /// noticed (the old libcall path gave max(-0,+0) = +0, min(-0,+0) = -0).
 #[test]

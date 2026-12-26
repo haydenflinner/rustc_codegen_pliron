@@ -2789,6 +2789,8 @@ impl Inst {
                     FPUOp2::Div => "fdiv",
                     FPUOp2::Max => "fmax",
                     FPUOp2::Min => "fmin",
+                    FPUOp2::MaxNm => "fmaxnm",
+                    FPUOp2::MinNm => "fminnm",
                 };
                 let rd = pretty_print_vreg_scalar(rd.to_reg(), size);
                 let rn = pretty_print_vreg_scalar(rn, size);
@@ -3292,6 +3294,8 @@ impl Inst {
                     VecALUOp::Fdiv => ("fdiv", size),
                     VecALUOp::Fmax => ("fmax", size),
                     VecALUOp::Fmin => ("fmin", size),
+                    VecALUOp::Fmaxnm => ("fmaxnm", size),
+                    VecALUOp::Fminnm => ("fminnm", size),
                     VecALUOp::Fmul => ("fmul", size),
                     VecALUOp::Addp => ("addp", size),
                     VecALUOp::Zip1 => ("zip1", size),
