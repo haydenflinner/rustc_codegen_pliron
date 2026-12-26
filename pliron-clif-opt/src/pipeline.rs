@@ -3019,6 +3019,18 @@ fn s_bunroll(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_bunroll_rel(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = bunroll::run_rel(&mut p.clctx.func, an);
+    if k > 0 {
+        an.invalidate(&mut p.clctx.func);
+        jumpthread::fold_const_branches(&mut p.clctx.func);
+        jumpthread::remove_unreachable_blocks(&mut p.clctx.func);
+        an.invalidate(&mut p.clctx.func);
+    }
+    p.dump("bunroll_rel");
+    k
+}
+
 fn s_unreach(p: &mut Pipe, _an: &mut Analysis) -> usize {
     let (fold, phi) = unreach::modes(p.target.is_wasm(), p.target.is_x64(), |k| {
         pliron_cfg::env_is(k, "1")
@@ -7643,6 +7655,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // becomes one bottom `brif`.
         step("ivrefold2", "ivrefold", Gate::Env("PLIRON_IVREFOLD2"), s_ivrefold).needs(shape::LOOPS),
         step("looprot2", "looprot", Gate::Env("PLIRON_LOOPROT2"), s_looprot).needs(shape::LOOPS),
+        step("bunroll_rel", "bunroll", Gate::OptIn("PLIRON_BUNROLL_REL"), s_bunroll_rel).needs(shape::LOOPS),
         // Two `base[..n].rev()` cursors with the same `n` hit their bases
         // together, so the second end test and its freeze-select are dead
         // (`Big::cmp` inside `format_exact`). After looprot2: that is the

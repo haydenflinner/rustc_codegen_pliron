@@ -713,6 +713,43 @@
       (if-let true (u64_lt_eq (ty_bits_u64 ty) 128))
       (x64_pandn x y))
 
+;; PLIRON (`PLIRON_X64_VPANDN=1`, opt-in): AVX2 256-bit `vpandn` for
+;; `band(bnot(y), x)` and `band(bxor(y, all_ones), x)` (both `splat(-1)` and
+;; all-`0xff` `vconst`).
+(decl pure pliron_x64_vpandn_on () bool)
+(extern constructor pliron_x64_vpandn_on pliron_x64_vpandn_on)
+(decl pure partial pliron_vec_xor_all_ones (Value) Value)
+(extern extractor pliron_vec_xor_all_ones pliron_vec_xor_all_ones)
+
+(rule 27 (lower (band ty @ (multi_lane _bits _lanes) x (bnot _ y)))
+      (if-let true (u64_eq (ty_bits_u64 ty) 256))
+      (if-let true (use_avx2))
+      (if-let true (pliron_x64_vpandn_on))
+      (x64_vpandn_y y (xmm_to_xmm_mem_256 x)))
+(rule 28 (lower (band ty @ (multi_lane _bits _lanes) (bnot _ y) x))
+      (if-let true (u64_eq (ty_bits_u64 ty) 256))
+      (if-let true (use_avx2))
+      (if-let true (pliron_x64_vpandn_on))
+      (x64_vpandn_y y (xmm_to_xmm_mem_256 x)))
+(rule 29 (lower (band ty @ (multi_lane _bits _lanes) x (pliron_vec_xor_all_ones y)))
+      (if-let true (pliron_x64_vpandn_on))
+      (if-let true (u64_eq (ty_bits_u64 ty) 256))
+      (if-let true (use_avx2))
+      (x64_vpandn_y y (xmm_to_xmm_mem_256 x)))
+(rule 30 (lower (band ty @ (multi_lane _bits _lanes) (pliron_vec_xor_all_ones y) x))
+      (if-let true (pliron_x64_vpandn_on))
+      (if-let true (u64_eq (ty_bits_u64 ty) 256))
+      (if-let true (use_avx2))
+      (x64_vpandn_y y (xmm_to_xmm_mem_256 x)))
+(rule 31 (lower (band ty @ (multi_lane _bits _lanes) x (pliron_vec_xor_all_ones y)))
+      (if-let true (pliron_x64_vpandn_on))
+      (if-let true (u64_lt_eq (ty_bits_u64 ty) 128))
+      (sse_and_not ty y x))
+(rule 32 (lower (band ty @ (multi_lane _bits _lanes) (pliron_vec_xor_all_ones y) x))
+      (if-let true (pliron_x64_vpandn_on))
+      (if-let true (u64_lt_eq (ty_bits_u64 ty) 128))
+      (sse_and_not ty y x))
+
 ;; Note the flipping of operands below as we're match
 ;;
 ;;   (band x (bnot y))
@@ -6007,6 +6044,10 @@
 (rule 4 (lower (splat $I8X16 (sinkable_load_8 addr)))
         (if-let true (use_avx2))
         (x64_vpbroadcastb addr))
+(rule 7 (lower (splat $I8X16 (iconst _ (u64_from_imm64 k))))
+        (if-let true (use_avx2))
+        (if-let true (pliron_x64_vpbroadcast_const_on))
+        (x64_vpbroadcastb (synthetic_amode_to_xmm_mem_8 (pliron_x64_const_byte_amode k))))
 
 ;; i16x8 splats: use `vpbroadcastw` on AVX2 and otherwise a 16-bit value is
 ;; loaded into an xmm register, `pshuflw` broadcasts the low 16-bit lane
@@ -7089,6 +7130,19 @@
             (t Xmm (x64_vpandd_z x (xmm_to_xmm_mem_512 c)))
             (f Xmm (x64_vpandnd_z c (xmm_to_xmm_mem_512 y))))
         (x64_vpord_z f (xmm_to_xmm_mem_512 t))))
+
+;; PLIRON (`PLIRON_X64_VPBROADCAST_CONST=1`, opt-in): broadcast a constant
+;; byte directly from the constant pool (`vpbroadcastb ymm, byte ptr [rip+..]`)
+;; instead of `mov r, imm; vmovq xmm, r; vpbroadcastb ymm, xmm`.
+(decl pure pliron_x64_vpbroadcast_const_on () bool)
+(extern constructor pliron_x64_vpbroadcast_const_on pliron_x64_vpbroadcast_const_on)
+(decl pliron_x64_const_byte_amode (u64) SyntheticAmode)
+(extern constructor pliron_x64_const_byte_amode pliron_x64_const_byte_amode)
+
+(rule 9 (lower (splat $I8X32 (iconst _ (u64_from_imm64 k))))
+      (if-let true (use_avx2))
+      (if-let true (pliron_x64_vpbroadcast_const_on))
+      (x64_vpbroadcastb_y (synthetic_amode_to_xmm_mem_8 (pliron_x64_const_byte_amode k))))
 
 (rule 8 (lower (splat $I8X32 x))
       (if-let true (use_avx2))

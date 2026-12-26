@@ -525,6 +525,44 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         ty.is_int() && b <= 64 && (k & (b - 1)) == 0
     }
 
+    /// PLIRON (`PLIRON_I128_CONST_SHIFT=1`, opt-in): constant-fold
+    /// `ishl.i128` / `ushr.i128` of a constant value by a constant amount into
+    /// `iconcat (iconst.i64 lo), (iconst.i64 hi)` so backends do not emit a
+    /// 22-instruction runtime variable shift (`httparse` `1u128 << 11` / `15`).
+    fn pliron_i128_const_shift_on(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_I128_CONST_SHIFT").as_deref() == Ok("1"))
+    }
+
+    /// PLIRON (`PLIRON_I128_BAND_UEXT=1`, opt-in): narrow `band.i128` with a
+    /// zero-upper-64 operand (`uextend.i128` or `iconcat lo, 0`) to a 64-bit
+    /// `band.i64`, and cancel matching zero-upper-64 `eq`/`ne` comparisons.
+    fn pliron_i128_band_uext_on(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_I128_BAND_UEXT").as_deref() == Ok("1"))
+    }
+
+    fn pliron_i128_shl_half(&mut self, lo: u64, hi: u64, amt: u64, want_hi: bool) -> u64 {
+        let v = (u128::from(hi) << 64) | u128::from(lo);
+        let r = v << (amt & 127);
+        if want_hi { (r >> 64) as u64 } else { r as u64 }
+    }
+
+    fn pliron_i128_ushr_half(&mut self, lo: u64, hi: u64, amt: u64, want_hi: bool) -> u64 {
+        let v = (u128::from(hi) << 64) | u128::from(lo);
+        let r = v >> (amt & 127);
+        if want_hi { (r >> 64) as u64 } else { r as u64 }
+    }
+
+    fn pliron_mask_ty_u64(&mut self, ty: Type, v: u64) -> u64 {
+        let b = ty.bits();
+        if b >= 64 {
+            v
+        } else {
+            v & ((1u64 << b) - 1)
+        }
+    }
+
     /// PLIRON (`PLIRON_BAND_EQ_BIT=1`, opt-in): canonicalize
     /// `(x & m) == m` / `(x & m) != m` to `(x & m) != 0` / `(x & m) == 0`
     /// whenever `m` is guaranteed to be a single bit (`2^k` or `1 << b`).

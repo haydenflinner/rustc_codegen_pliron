@@ -1935,6 +1935,28 @@
 (rule (value32_zeros_upper32 (vhigh_bits _ _))
       (if-let true (pliron_x64_maskzx))
       true)
+;; PLIRON (`PLIRON_X64_ZEXT_BITOPS=1`, opt-in): 32-bit bit-counting and
+;; byte-swap lowerings (`tzcntl`/`bsfl`+`cmovel`, `lzcntl`/`bsrl`+`cmovel`+`subl`,
+;; `popcntl`/32-bit SWAR, `bswapl`) write a 32-bit destination, zeroing the
+;; upper 32 bits of the 64-bit register. A following `uextend.i64` needs no
+;; `movl %r, %r`.
+(decl pure pliron_x64_zext_bitops () bool)
+(extern constructor pliron_x64_zext_bitops pliron_x64_zext_bitops)
+(rule (value32_zeros_upper32 (ctz $I32 _))
+      (if-let true (pliron_x64_zext_bitops))
+      true)
+(rule (value32_zeros_upper32 (ctz_nonzero $I32 _))
+      (if-let true (pliron_x64_zext_bitops))
+      true)
+(rule (value32_zeros_upper32 (clz $I32 _))
+      (if-let true (pliron_x64_zext_bitops))
+      true)
+(rule (value32_zeros_upper32 (popcnt $I32 _))
+      (if-let true (pliron_x64_zext_bitops))
+      true)
+(rule (value32_zeros_upper32 (bswap $I32 _))
+      (if-let true (pliron_x64_zext_bitops))
+      true)
 (rule -1 (value32_zeros_upper32 _) false)
 
 ;;;; Helpers for Working SSE tidbits ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;

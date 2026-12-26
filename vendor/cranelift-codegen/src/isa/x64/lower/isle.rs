@@ -560,6 +560,14 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         crate::pliron_x64_knob(&ON, "PLIRON_MASKZX")
     }
 
+    /// PLIRON (`PLIRON_X64_ZEXT_BITOPS=1`, opt-in): `uextend.i64` of 32-bit
+    /// `ctz`/`ctz_nonzero`/`clz`/`popcnt`/`bswap` needs no `movl`.
+    #[inline]
+    fn pliron_x64_zext_bitops(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_ZEXT_BITOPS").is_some_and(|v| v == "1"))
+    }
+
     /// PLIRON (`PLIRON_X64_PACKUSDW`, default on, `=0` disables): use the
     /// one-instruction SSE4.1 `packusdw` narrowing for clamped f32x4 pairs.
     #[inline]
@@ -2057,6 +2065,68 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         SyntheticAmode::ConstantOffset(mask_table)
     }
 
+    fn pliron_x64_vpbroadcast_const_on(&mut self) -> bool {
+        pliron_x64_vpbroadcast_const_on()
+    }
+
+    fn pliron_x64_vpandn_on(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_VPANDN").is_some_and(|v| v == "1"))
+    }
+
+    fn pliron_vec_xor_all_ones(&mut self, val: Value) -> Option<Value> {
+        let dfg = self.lower_ctx.dfg();
+        let val = dfg.resolve_aliases(val);
+        let inst = dfg.value_def(val).inst()?;
+        let crate::ir::InstructionData::Binary { opcode: Opcode::Bxor, args } = dfg.insts[inst] else {
+            return None;
+        };
+        let is_all_ones = |mut v: Value| -> bool {
+            for _ in 0..4 {
+                v = dfg.resolve_aliases(v);
+                let Some(i) = dfg.value_def(v).inst() else {
+                    return false;
+                };
+                match dfg.insts[i] {
+                    crate::ir::InstructionData::Unary { opcode: Opcode::Splat, arg } => {
+                        let arg = dfg.resolve_aliases(arg);
+                        let Some(ci) = dfg.value_def(arg).inst() else {
+                            return false;
+                        };
+                        let crate::ir::InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = dfg.insts[ci] else {
+                            return false;
+                        };
+                        let bits = dfg.value_type(arg).bits();
+                        let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                        return (imm.bits() as u64 & mask) == mask;
+                    }
+                    crate::ir::InstructionData::LoadNoOffset { opcode: Opcode::Bitcast, arg, .. } => {
+                        v = arg;
+                    }
+                    crate::ir::InstructionData::UnaryConst { opcode: Opcode::Vconst, constant_handle } => {
+                        return dfg.constants.get(constant_handle).as_slice().iter().all(|&b| b == 0xff);
+                    }
+                    _ => return false,
+                }
+            }
+            false
+        };
+        if is_all_ones(args[1]) {
+            Some(args[0])
+        } else if is_all_ones(args[0]) {
+            Some(args[1])
+        } else {
+            None
+        }
+    }
+
+    fn pliron_x64_const_byte_amode(&mut self, k: u64) -> SyntheticAmode {
+        let c = self
+            .lower_ctx
+            .use_constant(VCodeConstantData::Generated(ConstantData::from(&[k as u8][..])));
+        SyntheticAmode::ConstantOffset(c)
+    }
+
     fn ushr_i8x16_mask_for_const(&mut self, amt: u32) -> SyntheticAmode {
         // When the shift amount is known, we can statically (i.e. at compile
         // time) determine the mask to use and only emit that.
@@ -3453,6 +3523,14 @@ fn pliron_x64_sink_amode() -> bool {
 fn pliron_x64_test_narrow() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("PLIRON_X64_TEST_NARROW").is_none_or(|v| v != "0"))
+}
+
+/// PLIRON (`PLIRON_X64_VPBROADCAST_CONST=1`, opt-in): constant-pool byte
+/// amode for `vpbroadcastb ymm/xmm, byte ptr [rip+disp]` instead of
+/// `mov r, imm; vmovq xmm, r; vpbroadcastb`.
+fn pliron_x64_vpbroadcast_const_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PLIRON_X64_VPBROADCAST_CONST").is_some_and(|v| v == "1"))
 }
 
 fn pliron_test_eff_mask(ty: Type, src: &GprMemImm) -> Option<u64> {

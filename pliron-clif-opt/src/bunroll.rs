@@ -364,6 +364,197 @@ struct Plan {
     /// so the last copy's test always leaves: it becomes a jump to the
     /// exit, and the original loop (the tail) is unreachable.
     last_exit: Option<(Block, usize)>,
+    /// `PLIRON_BUNROLL_REL`: relative pointer/value IVs `(param_idx, base,
+    /// off0, step)`. In copy `i`, `h[param_idx]` becomes `base + (off0 + i*step)`.
+    rel_ivs: Vec<(usize, Value, i64, i64)>,
+    /// `PLIRON_BUNROLL_REL`: `(test_block, cont_idx)` — copies `0..iters-1`
+    /// fold their latch `brif` directly to `jump cont`.
+    mid_cont: Option<(Block, usize)>,
+}
+
+/// Peel `iadd`/`isub` with constant offsets and single-pred `Jump` block
+/// params to `(base, off)` so `base + off`.
+fn base_plus_off(func: &Function, cfg: &ControlFlowGraph, v: Value, depth: usize) -> (Value, i64) {
+    let v = func.dfg.resolve_aliases(v);
+    if depth == 0 {
+        return (v, 0);
+    }
+    match func.dfg.value_def(v) {
+        cranelift_codegen::ir::ValueDef::Param(pb, pi) => {
+            let mut preds = cfg.pred_iter(pb);
+            if let Some(p) = preds.next()
+                && preds.next().is_none()
+                && let InstructionData::Jump { destination, .. } = func.dfg.insts[p.inst]
+                && destination.block(&func.dfg.value_lists) == pb
+                && let Some(BlockArg::Value(a)) = destination.args(&func.dfg.value_lists).nth(pi)
+            {
+                return base_plus_off(func, cfg, a, depth - 1);
+            }
+        }
+        cranelift_codegen::ir::ValueDef::Result(i, _) => match func.dfg.insts[i] {
+            InstructionData::Binary { opcode: Opcode::Iadd, args } => {
+                if let Some(c) = iconst(func, args[1]) {
+                    let (b, o) = base_plus_off(func, cfg, args[0], depth - 1);
+                    if let Some(sum) = o.checked_add(c) {
+                        return (b, sum);
+                    }
+                }
+                if let Some(c) = iconst(func, args[0]) {
+                    let (b, o) = base_plus_off(func, cfg, args[1], depth - 1);
+                    if let Some(sum) = o.checked_add(c) {
+                        return (b, sum);
+                    }
+                }
+            }
+            InstructionData::Binary { opcode: Opcode::Isub, args } => {
+                if let Some(c) = iconst(func, args[1]) {
+                    let (b, o) = base_plus_off(func, cfg, args[0], depth - 1);
+                    if let Some(diff) = o.checked_sub(c) {
+                        return (b, diff);
+                    }
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    (v, 0)
+}
+
+/// Detect a loop whose IV starts at a non-constant `base` value, steps by
+/// constant `s > 0`, and exits on `eq`/`ne` against `base + off`. Exact in
+/// modular arithmetic (`Z/2^w Z`) whenever `0 <= rem < 2^w` and `rem % s == 0`.
+#[allow(clippy::too_many_arguments)]
+fn rel_plan(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    h: Block,
+    blocks: &[Block],
+    inset: &FxHashSet<Block>,
+    entries: &[Inst],
+    backs: &[Inst],
+) -> Option<(usize, Vec<(usize, Value, i64, i64)>, Block, usize)> {
+    let pool = &func.dfg.value_lists;
+    let params = func.dfg.block_params(h);
+    let latches: Vec<Block> = backs.iter().filter_map(|&bi| func.layout.inst_block(bi)).collect();
+    let mut rel_ivs: Vec<(usize, Value, i64, i64)> = Vec::new();
+    'p: for (pi, _) in params.iter().enumerate() {
+        let mut entry_val: Option<Value> = None;
+        for &ei in entries {
+            let mut got = false;
+            for bc in func.dfg.insts[ei].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables) {
+                if bc.block(pool) != h {
+                    continue;
+                }
+                let Some(BlockArg::Value(v)) = bc.args(pool).nth(pi) else {
+                    continue 'p;
+                };
+                let v = func.dfg.resolve_aliases(v);
+                if entry_val.is_some_and(|x| x != v) {
+                    continue 'p;
+                }
+                entry_val = Some(v);
+                got = true;
+            }
+            if !got {
+                continue 'p;
+            }
+        }
+        let Some(v0) = entry_val else { continue 'p };
+        let (base, off0) = base_plus_off(func, cfg, v0, 4);
+        // `base` must be defined outside the loop and dominate `h`.
+        let def_b = match func.dfg.value_def(base) {
+            cranelift_codegen::ir::ValueDef::Param(pb, _) => pb,
+            cranelift_codegen::ir::ValueDef::Result(ii, _) => match func.layout.inst_block(ii) {
+                Some(pb) => pb,
+                None => continue 'p,
+            },
+            _ => continue 'p,
+        };
+        if inset.contains(&def_b) || !dt.block_dominates(def_b, h) {
+            continue 'p;
+        }
+        let mut step: Option<i64> = None;
+        let mut ok = true;
+        for &bi in backs {
+            let mut got = false;
+            for bc in func.dfg.insts[bi].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables) {
+                if bc.block(pool) != h {
+                    continue;
+                }
+                let Some(BlockArg::Value(a)) = bc.args(pool).nth(pi) else {
+                    ok = false;
+                    break;
+                };
+                match rec_expr(func, cfg, h, inset, a, 6) {
+                    Some((k, s)) if k == pi && s > 0 && step.is_none_or(|x| x == s) => {
+                        step = Some(s);
+                        got = true;
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            ok &= got;
+        }
+        if ok && let Some(s) = step {
+            rel_ivs.push((pi, base, off0, s));
+        }
+    }
+    if rel_ivs.is_empty() {
+        return None;
+    }
+    for &b in blocks {
+        if !latches.iter().all(|&l| dt.block_dominates(b, l)) {
+            continue;
+        }
+        let Some(t) = func.layout.last_inst(b) else { continue };
+        let InstructionData::Brif { arg, blocks: dests, .. } = func.dfg.insts[t] else { continue };
+        let in0 = inset.contains(&dests[0].block(pool));
+        let in1 = inset.contains(&dests[1].block(pool));
+        if in0 == in1 {
+            continue;
+        }
+        let Some(ci) = crate::jumpthread::cond_icmp(func, arg) else { continue };
+        let InstructionData::IntCompare { args, cond, .. } = func.dfg.insts[ci] else { continue };
+        if !matches!(cond, IntCC::Equal | IntCC::NotEqual) {
+            continue;
+        }
+        let w = func.dfg.value_type(args[0]).bits();
+        let max_u = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+        // `cont` is the index (0 or 1) that stays in the loop.
+        let cont = if in0 { 0 } else { 1 };
+        // On `eq`: true exits (so `in0` must be false).
+        // On `ne`: true continues (so `in0` must be true).
+        let ok_dir = (cond == IntCC::Equal && !in0) || (cond == IntCC::NotEqual && in0);
+        if !ok_dir {
+            continue;
+        }
+        for (a, bound) in [(args[0], args[1]), (args[1], args[0])] {
+            let Some((k, d)) = rec_expr(func, cfg, h, inset, a, 6) else { continue };
+            let Some(&(_, base, off0, s)) = rel_ivs.iter().find(|&&(pi, _, _, _)| pi == k) else {
+                continue;
+            };
+            let (bb, off1) = base_plus_off(func, cfg, bound, 4);
+            if bb != base {
+                continue;
+            }
+            let Some(rem) = off1.checked_sub(off0).and_then(|x| x.checked_sub(d)) else {
+                continue;
+            };
+            if rem < 0 || (rem as u64) >= max_u || rem % s != 0 {
+                continue;
+            }
+            let visits = (rem / s) + 1;
+            if (2..=MAX_ITERS as i64).contains(&visits) {
+                return Some((visits as usize, rel_ivs, b, cont));
+            }
+        }
+    }
+    None
 }
 
 /// [`rec_expr`], also through `isub x, k` (a down-counting length).
@@ -685,7 +876,8 @@ fn detect(
         }
     }
     let ub_on = late.is_none() && pliron_cfg::env_is("PLIRON_BUNROLL_UB", "1");
-    if ivs.is_empty() && !ub_on {
+    let rel_on = late.is_none() && pliron_cfg::env_is("PLIRON_BUNROLL_REL", "1");
+    if ivs.is_empty() && !ub_on && !rel_on {
         dbg("iv");
         return None;
     }
@@ -773,8 +965,35 @@ fn detect(
         }
     }
     let mut last_exit = None;
+    let mut rel_ivs: Vec<(usize, Value, i64, i64)> = Vec::new();
+    let mut mid_cont = None;
     let iters = match iters {
         Some(n) if !ivs.is_empty() => n,
+        _ if rel_on => {
+            if let Some((n, rivs, tb, cont)) = rel_plan(func, cfg, dt, h, &blocks, &inset, &entries, &backs) {
+                dbg(&format!("rel bound iters={n}"));
+                rel_ivs = rivs;
+                last_exit = Some((tb, cont));
+                mid_cont = Some((tb, cont));
+                n
+            } else if ub_on {
+                let ef = ef.get_or_insert_with(|| crate::jumpthread::edge_facts(func, cfg));
+                match fact_iters(func, cfg, dt, ef, h, &blocks, &inset, &entries, &backs) {
+                    Some((n, tb, cont)) => {
+                        dbg(&format!("fact bound iters={n}"));
+                        last_exit = Some((tb, cont));
+                        n
+                    }
+                    None => {
+                        dbg("bound");
+                        return None;
+                    }
+                }
+            } else {
+                dbg("bound");
+                return None;
+            }
+        }
         _ if ub_on => {
             let ef = ef.get_or_insert_with(|| crate::jumpthread::edge_facts(func, cfg));
             match fact_iters(func, cfg, dt, ef, h, &blocks, &inset, &entries, &backs) {
@@ -970,6 +1189,8 @@ fn detect(
         repair,
         repair_edges,
         last_exit,
+        rel_ivs,
+        mid_cont,
     })
 }
 
@@ -1017,7 +1238,10 @@ fn apply(func: &mut Function, plan: &Plan) {
             for (pi, &pv) in func.dfg.block_params(b).to_vec().iter().enumerate() {
                 let ty = func.dfg.value_type(pv);
                 let nv = func.dfg.append_block_param(nb, ty);
-                if !(b == plan.h && plan.ivs.iter().any(|&(j, _, _)| j == pi)) {
+                if !(b == plan.h
+                    && (plan.ivs.iter().any(|&(j, _, _)| j == pi)
+                        || plan.rel_ivs.iter().any(|&(j, _, _, _)| j == pi)))
+                {
                     vmap.insert(pv, nv);
                 }
             }
@@ -1035,6 +1259,29 @@ fn apply(func: &mut Function, plan: &Plan) {
                     func.layout.append_inst(ci, nb);
                     let cv = func.dfg.first_result(ci);
                     vmap.insert(func.dfg.block_params(b)[pi], cv);
+                }
+                for &(pi, base, off0, s) in &plan.rel_ivs {
+                    let ty = func.dfg.value_type(func.dfg.block_params(b)[pi]);
+                    let off = off0 + i as i64 * s;
+                    let val = if off == 0 {
+                        base
+                    } else {
+                        let ci = func.dfg.make_inst(InstructionData::UnaryImm {
+                            opcode: Opcode::Iconst,
+                            imm: cranelift_codegen::ir::immediates::Imm64::new(off),
+                        });
+                        func.dfg.make_inst_results(ci, ty);
+                        func.layout.append_inst(ci, nb);
+                        let cv = func.dfg.first_result(ci);
+                        let ai = func.dfg.make_inst(InstructionData::Binary {
+                            opcode: Opcode::Iadd,
+                            args: [base, cv],
+                        });
+                        func.dfg.make_inst_results(ai, ty);
+                        func.layout.append_inst(ai, nb);
+                        func.dfg.first_result(ai)
+                    };
+                    vmap.insert(func.dfg.block_params(b)[pi], val);
                 }
             }
             for ii in func.layout.block_insts(b).collect::<Vec<_>>() {
@@ -1095,6 +1342,18 @@ fn apply(func: &mut Function, plan: &Plan) {
             }
         }
     }
+    // Relative-IV copies `0..iters-1` cannot hit the exit test: fold to
+    // jump to the continuing copy.
+    if let Some((tb, cont)) = plan.mid_cont {
+        for i in 0..iters.saturating_sub(1) {
+            let nb = cmap[i][&tb];
+            if let Some(t) = func.layout.last_inst(nb)
+                && let InstructionData::Brif { blocks, .. } = func.dfg.insts[t]
+            {
+                func.dfg.insts[t] = InstructionData::Jump { opcode: Opcode::Jump, destination: blocks[cont] };
+            }
+        }
+    }
     // The last copy's counted test cannot continue: it leaves.
     if let Some((tb, cont)) = plan.last_exit {
         let nb = cmap[iters - 1][&tb];
@@ -1115,6 +1374,36 @@ pub fn run(func: &mut Function, an: &mut crate::pipeline::Analysis) -> usize {
         return 0;
     }
     run_inner(func, an)
+}
+
+/// Late round for `PLIRON_BUNROLL_REL=1`: runs after `looprot`/bounds-check
+/// elimination so rotated byte-scan loops (`block231`/`block530`) unroll
+/// with zero calls and feed directly into `loadfwd2`.
+pub fn run_rel(func: &mut Function, an: &mut crate::pipeline::Analysis) -> usize {
+    if !pliron_cfg::env_is("PLIRON_BUNROLL_REL", "1") {
+        return 0;
+    }
+    let mut plans = Vec::new();
+    {
+        let crate::pipeline::CfgDtLa { cfg, dt, la } = an.cfg_dt_la(func);
+        let mut taken: FxHashSet<Block> = FxHashSet::default();
+        let mut ef = None;
+        for lp in la.loops() {
+            if let Some(p) = detect(func, cfg, dt, la, lp, &mut ef)
+                && !p.rel_ivs.is_empty()
+                && !p.blocks.iter().any(|b| taken.contains(b))
+            {
+                taken.extend(p.blocks.iter().copied());
+                plans.push(p);
+            }
+        }
+    }
+    let n = plans.len();
+    for p in plans {
+        repair(func, &p);
+        apply(func, &p);
+    }
+    n
 }
 
 fn run_inner(func: &mut Function, an: &mut crate::pipeline::Analysis) -> usize {

@@ -548,6 +548,81 @@
 (rule (simplify (bor (and (fits_in_64 ty) (ty_int _)) (ushr ty x (ineg _ s)) (ishl ty x s)))
       (if-let true (pliron_rotvar_on))
       (rotl ty x s))
+
+;;;; PLIRON (`PLIRON_I128_CONST_SHIFT=1`, opt-in):
+;; Constant-fold `ishl.i128` / `ushr.i128` of a constant value (`uextend` or
+;; `iconcat` of `iconst`s) by a constant amount (`iconst` or `uextend` of
+;; `iconst`) into `iconcat (iconst.i64 lo), (iconst.i64 hi)`. Avoids emitting
+;; a full runtime variable 128-bit shift (~22 x64 instructions).
+(decl pure pliron_i128_const_shift_on () bool)
+(extern constructor pliron_i128_const_shift_on pliron_i128_const_shift_on)
+(decl pure pliron_i128_shl_half (u64 u64 u64 bool) u64)
+(extern constructor pliron_i128_shl_half pliron_i128_shl_half)
+(decl pure pliron_i128_ushr_half (u64 u64 u64 bool) u64)
+(extern constructor pliron_i128_ushr_half pliron_i128_ushr_half)
+(decl pure pliron_mask_ty_u64 (Type u64) u64)
+(extern constructor pliron_mask_ty_u64 pliron_mask_ty_u64)
+
+(rule (simplify (ishl $I128 (uextend $I128 (iconst xty (u64_from_imm64 x))) (iconst _ (u64_from_imm64 a))))
+      (if-let true (pliron_i128_const_shift_on))
+      (let ((lo u64 (pliron_mask_ty_u64 xty x)))
+        (subsume (iconcat $I64
+                          (iconst_u $I64 (pliron_i128_shl_half lo 0 a false))
+                          (iconst_u $I64 (pliron_i128_shl_half lo 0 a true))))))
+(rule (simplify (ishl $I128 (iconcat $I64 (iconst $I64 (u64_from_imm64 lo)) (iconst $I64 (u64_from_imm64 hi))) (iconst _ (u64_from_imm64 a))))
+      (if-let true (pliron_i128_const_shift_on))
+      (subsume (iconcat $I64
+                        (iconst_u $I64 (pliron_i128_shl_half lo hi a false))
+                        (iconst_u $I64 (pliron_i128_shl_half lo hi a true)))))
+(rule (simplify (ushr $I128 (uextend $I128 (iconst xty (u64_from_imm64 x))) (iconst _ (u64_from_imm64 a))))
+      (if-let true (pliron_i128_const_shift_on))
+      (let ((lo u64 (pliron_mask_ty_u64 xty x)))
+        (subsume (iconcat $I64
+                          (iconst_u $I64 (pliron_i128_ushr_half lo 0 a false))
+                          (iconst_u $I64 (pliron_i128_ushr_half lo 0 a true))))))
+(rule (simplify (ushr $I128 (iconcat $I64 (iconst $I64 (u64_from_imm64 lo)) (iconst $I64 (u64_from_imm64 hi))) (iconst _ (u64_from_imm64 a))))
+      (if-let true (pliron_i128_const_shift_on))
+      (subsume (iconcat $I64
+                        (iconst_u $I64 (pliron_i128_ushr_half lo hi a false))
+                        (iconst_u $I64 (pliron_i128_ushr_half lo hi a true)))))
+
+;; PLIRON (`PLIRON_I128_BAND_UEXT=1`, opt-in): narrow `band.i128` with a
+;; zero-upper-64 mask (`uextend.i128` from `i64` or `iconcat lo, 0`) to a
+;; 64-bit `band.i64`, and drop `uextend.i128`/`iconcat _, 0` across `eq`/`ne`.
+(decl pure pliron_i128_band_uext_on () bool)
+(extern constructor pliron_i128_band_uext_on pliron_i128_band_uext_on)
+
+(rule (simplify (band $I128 x (uextend $I128 (and (value_type $I64) k))))
+      (if-let true (pliron_i128_band_uext_on))
+      (subsume (uextend $I128 (band $I64 (ireduce $I64 x) k))))
+(rule (simplify (band $I128 (uextend $I128 (and (value_type $I64) k)) x))
+      (if-let true (pliron_i128_band_uext_on))
+      (subsume (uextend $I128 (band $I64 (ireduce $I64 x) k))))
+(rule (simplify (band $I128 x (iconcat $I64 lo (iconst_u $I64 0))))
+      (if-let true (pliron_i128_band_uext_on))
+      (subsume (uextend $I128 (band $I64 (ireduce $I64 x) lo))))
+(rule (simplify (band $I128 (iconcat $I64 lo (iconst_u $I64 0)) x))
+      (if-let true (pliron_i128_band_uext_on))
+      (subsume (uextend $I128 (band $I64 (ireduce $I64 x) lo))))
+
+(rule (simplify (eq ty (uextend $I128 (and (value_type $I64) a)) (uextend $I128 (and (value_type $I64) b))))
+      (if-let true (pliron_i128_band_uext_on))
+      (subsume (eq ty a b)))
+(rule (simplify (ne ty (uextend $I128 (and (value_type $I64) a)) (uextend $I128 (and (value_type $I64) b))))
+      (if-let true (pliron_i128_band_uext_on))
+      (subsume (ne ty a b)))
+(rule (simplify (eq ty (uextend $I128 (and (value_type $I64) a)) (iconcat $I64 b (iconst_u $I64 0))))
+      (if-let true (pliron_i128_band_uext_on))
+      (subsume (eq ty a b)))
+(rule (simplify (ne ty (uextend $I128 (and (value_type $I64) a)) (iconcat $I64 b (iconst_u $I64 0))))
+      (if-let true (pliron_i128_band_uext_on))
+      (subsume (ne ty a b)))
+(rule (simplify (eq ty (iconcat $I64 a (iconst_u $I64 0)) (uextend $I128 (and (value_type $I64) b))))
+      (if-let true (pliron_i128_band_uext_on))
+      (subsume (eq ty a b)))
+(rule (simplify (ne ty (iconcat $I64 a (iconst_u $I64 0)) (uextend $I128 (and (value_type $I64) b))))
+      (if-let true (pliron_i128_band_uext_on))
+      (subsume (ne ty a b)))
 (rule (simplify (bor (and (fits_in_64 ty) (ty_int _)) (ushr ty x s) (ishl ty x (isub _ (iconst_u _ k) s))))
       (if-let true (pliron_rotvar_on))
       (if-let true (pliron_rotvar_k_ok ty k))
