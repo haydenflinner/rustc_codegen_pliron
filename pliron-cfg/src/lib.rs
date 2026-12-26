@@ -42,6 +42,19 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-26 (x86-64 image wave 2): `PLIRON_X64_FCVT_INRANGE` lowers
+    // dominating-guarded in-range `fcvt_to_uint_sat.{i8,i16,i32}` (and the
+    // widened `umax 0` / `umin 255|65535` / `ireduce` form) directly to
+    // `cvttss2si`/`cvttsd2si`, dropping the dead `maxss`/`minss` clamp or
+    // branchy overflow repair when strictly ordered `brif` bounds prove
+    // `val` in `(-1.0, min(max_k + 1, 2^31))` (NaN/+-inf excluded). x86-64
+    // exact callgrind: `image` 460.17M -> 454.73M (1.3260x -> 1.3103x,
+    // -5.43M: `horizontal_sample` -3.90M, `gaussian_blur_indirect_impl`
+    // -1.54M; 100% of post-`roundf` `maxss`/`minss` removed); `arrow`
+    // -0.26M, `zstd` 0.00M, `blake3` -4.25M (incl. VROTR_PSHUFB), `csv`
+    // 0.00M; all checksums OK. Test `x64_fcvt_inrange.rs`.
+    // Off switch: `PLIRON_X64_FCVT_INRANGE=0`.
+    "PLIRON_X64_FCVT_INRANGE",
     // 2026-12-26 (`docs/history/2026-12-26-x64-image-blake3.md`): lower
     // byte-aligned 32-bit lane vector rotates `(x >>u r) | (x << l)` for
     // `(r,l)` in `(8,24), (16,16), (24,8)` (through up to two `bitcast`s) to

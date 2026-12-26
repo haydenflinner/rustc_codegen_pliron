@@ -4813,7 +4813,7 @@
 (decl pure partial strip_umin_u16max_i32 (Value) Value)
 (rule (strip_umin_u16max_i32 (umin $I32 x (u64_from_iconst 65535))) x)
 
-;; PLIRON (`PLIRON_X64_FCVT_INRANGE=1`, opt-in): when dominating unique-
+;; PLIRON (`PLIRON_X64_FCVT_INRANGE`, default on since 2026-12-26, `=0` off): when dominating unique-
 ;; predecessor `brif` guards already prove `val` is strictly ordered in
 ;; `(-1.0, min(max_k + 1, 2^31))` (excluding NaN and +/-inf), `fcvt_to_uint_sat`
 ;; (and the widened `umax 0` / `umin max_k` / `ireduce` form) matches a bare

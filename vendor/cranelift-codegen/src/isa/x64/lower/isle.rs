@@ -1066,13 +1066,13 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON
     }
 
-    /// pliron: `PLIRON_X64_FCVT_INRANGE=1` enables lowering dominating-guarded
+    /// pliron: `PLIRON_X64_FCVT_INRANGE=0` disables lowering dominating-guarded
     /// in-range `fcvt_to_uint_sat.{i8,i16,i32}` (and widened `ireduce` clamp
-    /// forms) directly to `cvttss2si`/`cvttsd2si` (opt-in).
+    /// forms) directly to `cvttss2si`/`cvttsd2si` (default on since 2026-12-26).
     #[inline]
     fn pliron_x64_fcvt_inrange(&mut self) -> bool {
         static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_FCVT_INRANGE").as_deref() == Ok("1"));
+            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_FCVT_INRANGE").as_deref() != Ok("0"));
         *ON
     }
 

@@ -6458,7 +6458,8 @@ permutation mask, replacing `movdqa + psrld + pslld + por`. Test
 ### `PLIRON_X64_FCVT_INRANGE`: guarded in-range `fcvt_to_uint_sat` -> `cvttss2si`/`cvttsd2si`
 
 `machinst/lower.rs`, `isa/x64/inst.isle`, `isa/x64/lower/isle.rs`,
-`isa/x64/lower.isle` (opt-in `=1`, keyed in `stepcache.rs::VENDOR_KNOBS`).
+`isa/x64/lower.isle` (default on since 2026-12-26, `=0` off; keyed in
+`stepcache.rs::VENDOR_KNOBS`).
 Mirrors `div_guarded_nonzero`: walks up to 8 immediate dominators for unique-
 predecessor `brif` edges proving `val` is strictly ordered in
 `(-1.0, min(max_k + 1, 2^31))` (rejecting all `UnorderedOr*` bounds so NaN is
