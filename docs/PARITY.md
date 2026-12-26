@@ -816,7 +816,7 @@ column; instructions take the minimum over rounds.
 | csv | 1.093x | 0.984x | 1.097x (**1.053x**‡‡) |
 | sha2 | 1.511x | 1.016x | 1.250x |
 | httparse | 1.173x (**1.016x**✦) | 0.943x (**0.768x**✦) | 1.187x (**1.028x**✦) |
-| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, 1.0809x♭, **1.077x**‡‡) |
+| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, 1.0809x♭, 1.077x‡‡, **1.033x**§§) |
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
 (1.082x), exact **1.142x** (1.177x). Only image's code moved (exact
@@ -836,6 +836,14 @@ with `PLIRON_VRP_ULE`, `PLIRON_AMODESHARE_ISHL`, `PLIRON_A64_POPCNT_VEC`,
 `image` `0.9504x -> 0.9454x`, `httparse` `1.1914x -> 1.1781x`, `tokio`
 `1.0767x -> 1.0747x`, `appbench-ext` 5/5 lower insns and cycles
 `1.036x -> 1.028x`).
+
+§§ 2026-12-26 (`docs/history/2026-12-26-tokio-wave1.md`): `tokio` exact
+callgrind `1.0747x -> 1.0334x` (`295.60M -> 284.24M`, `-11.36M`; zero-flag
+on rebased main, all 10 popular crates flat or better: `ripgrep`
+`0.9931x -> 0.9880x`, `csv` `-1.00M`, `zstd` `-0.10M`) with
+`PLIRON_BAND_EQ_BIT`, `PLIRON_A64_STZERO_Q`, `PLIRON_A64_CAS_FLAGS`,
+`PLIRON_DSE_PARTIAL`, and `PLIRON_UNINITCOPY` (all default on, `=0` off;
+`gate.py` 200/200 passed).
 
 \* 2026-12-25 (`docs/history/2026-12-25-image-nfold.md`): that tap loop
 never runs 8 wide on this workload; ours was not counted (the

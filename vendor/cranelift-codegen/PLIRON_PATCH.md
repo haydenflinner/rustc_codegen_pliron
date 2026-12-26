@@ -6038,3 +6038,33 @@ completely whenever no other use reads `p` itself. Test
 (`PLIRON_BUMPHOIST_ADD=0` off): httparse exact 1.0916x -> 1.0725x (-1.92M),
 10/10 popular crates flat or better, smoke+std 8,581 fns 0 bad under
 `PLIRON_VERIFY=full`.
+
+### `PLIRON_BAND_EQ_BIT`: single-bit `(x & m) ==/!= m` to `!= / == 0`
+
+`opts/pliron.isle`, `opts.rs` (`pliron_band_eq_bit_const`,
+`pliron_band_eq_bit_same`, keyed in `stepcache.rs::VENDOR_KNOBS`),
+`isa/aarch64/lower.isle`, `isa/aarch64/lower/isle.rs`
+(`pliron_band_eq_bit_a64`). Rewrites `(x & m) == m` to `(x & m) != 0` and
+`(x & m) != m` to `(x & m) == 0` whenever `m` is a power-of-two constant or
+`1 << b`, unlocking `tbz`/`tbnz`, `PLIRON_TBZ_SHL1`, `PLIRON_TBNZ_IREDUCE`,
+and `tst`/`test`. Adds `tbnz` lowering for `icmp ne (band x, 2^k), 0` on
+aarch64. Test `pliron-clif-opt/tests/band_eq_bit.rs`. Default on since
+2026-12-26 (`PLIRON_BAND_EQ_BIT=0` off): tokio -3.65M alone.
+
+### `PLIRON_A64_STZERO_Q`: all-zero 128-bit vector store as `stp xzr, xzr`
+
+`isa/aarch64/lower.isle`, `isa/aarch64/lower/isle.rs`
+(`pliron_a64_stzero_q`). Lowers `store` of an all-zero 128-bit `vconst` or
+`splat(0)` to `aarch64_storep64 (pair_amode ...) flags xzr xzr`, eliminating
+`movi v, #0`, GPR/SIMD crossings, and dead hoisted `movi`s. Test
+`pliron-clif-opt/tests/aarch64_stzero_q.rs`. Default on since 2026-12-26
+(`PLIRON_A64_STZERO_Q=0` off): tokio -1.89M alone.
+
+### `PLIRON_A64_CAS_FLAGS`: `AtomicCASLoop` NZCV via `FlagKind::SetsCmp`
+
+`machinst/mod.rs` (`FlagKind::SetsCmp`), `machinst/vcode.rs`,
+`isa/aarch64/inst/mod.rs`. Records `AtomicCASLoop` (i32/i64) as leaving
+NZCV equal to `cmp oldval, expected` on both exits without ever allowing
+`FLAGDUP` to elide the CAS itself, dropping redundant post-loop `cmp`s. Test
+`pliron-clif-opt/tests/aarch64_cas_flags.rs`. Default on since 2026-12-26
+(`PLIRON_A64_CAS_FLAGS=0` off): tokio -0.60M alone.

@@ -29,7 +29,7 @@ pub type ConstructorVec<T> = SmallVec<[T; MAX_ISLE_RETURNS]>;
 
 fn pliron_band_eq_bit_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_BAND_EQ_BIT").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("PLIRON_BAND_EQ_BIT").as_deref() != Ok("0"))
 }
 
 type TypeAndInstructionData = (Type, InstructionData);

@@ -1370,14 +1370,14 @@ impl MachInst for Inst {
                 };
                 FlagKind::Cmp { key: k, a: preg(rn), b: preg(rm) }
             }
-            // PLIRON (`PLIRON_A64_CAS_FLAGS=1`, opt-in): `AtomicCASLoop` for
+            // PLIRON (`PLIRON_A64_CAS_FLAGS=0` off, default on): `AtomicCASLoop` for
             // I32/I64 exits with NZCV equal to `cmp oldval, expected` on both
             // paths (`b.ne out` directly; `stlxr` + `cbnz` leave NZCV untouched).
             &Inst::AtomicCASLoop { ty, expected, oldval, .. }
                 if matches!(ty, types::I32 | types::I64) =>
             {
                 static CAS_FLAGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                if *CAS_FLAGS.get_or_init(|| std::env::var("PLIRON_A64_CAS_FLAGS").as_deref() == Ok("1")) {
+                if *CAS_FLAGS.get_or_init(|| std::env::var("PLIRON_A64_CAS_FLAGS").as_deref() != Ok("0")) {
                     let s = if ty == types::I64 { 1 } else { 0 };
                     FlagKind::SetsCmp {
                         key: 0x01 + s,

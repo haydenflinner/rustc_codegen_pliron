@@ -42,6 +42,15 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-26 (`docs/history/2026-12-26-tokio-wave1.md`): tokio exact
+    // callgrind 1.0747x -> 1.0334x (295.60M -> 284.25M, -11.35M), ripgrep
+    // 0.9931x -> 0.9880x (-2.88M), csv 1.0980x -> 1.0960x (-1.00M), zstd
+    // -0.10M, all 10 popular crates flat or better. Off switches: `=0`.
+    "PLIRON_BAND_EQ_BIT",
+    "PLIRON_A64_STZERO_Q",
+    "PLIRON_A64_CAS_FLAGS",
+    "PLIRON_DSE_PARTIAL",
+    "PLIRON_UNINITCOPY",
     // 2026-12-26 (`docs/history/2026-12-26-ripgrep-sub-1x.md`): ripgrep
     // exact callgrind 1.0586x -> 0.9931x (594.16M -> 557.40M, -36.76M;
     // macOS run.py instr 1.0244x -> 0.9625x, cycles 1.0492x -> 0.9851x)
