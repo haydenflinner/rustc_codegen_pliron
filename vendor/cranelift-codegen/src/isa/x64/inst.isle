@@ -1452,6 +1452,16 @@
 (decl pure pliron_bittab () bool)
 (extern constructor pliron_bittab pliron_bittab)
 
+;; pliron: gate for symmetric `(1 << b) & a` -> `bt` in `is_nonzero_band`
+;; (opt-in: `PLIRON_X64_BT_SYM=1`).
+(decl pure pliron_x64_bt_sym () bool)
+(extern constructor pliron_x64_bt_sym pliron_x64_bt_sym)
+
+;; pliron: true when `flags` marks a non-SeqCst `atomic_store` that may omit
+;; `mfence` on x86-TSO (`PLIRON_X64_ATOMIC_ORDER=1` in lowering).
+(decl pure pliron_mem_no_fence (MemFlagsData) bool)
+(extern constructor pliron_mem_no_fence pliron_mem_no_fence)
+
 ;; pliron: compact checked signed multiply through two/three-operand
 ;; `imul` (default on; `PLIRON_X64_SMUL_IMM=0` restores fixed-RAX/RDX
 ;; widening `imul`). Despite the historical knob name this is the master
@@ -4602,6 +4612,10 @@
 ;; manually used. The shift amount `b` may be an `i128`; only its low 64 bits
 ;; matter, since the amount is taken modulo the type's width.
 (rule 1 (is_nonzero_band (ty_32_or_64 ty) a (ishl _ (u64_from_iconst 1) b))
+  (CondResult.CC (x64_bt ty (put_in_gpr a) (lo_gpr b)) (CC.B)))
+;; pliron (`PLIRON_X64_BT_SYM=1`): symmetric operand order `(1 << b) & a`.
+(rule 21 (is_nonzero_band (ty_32_or_64 ty) (ishl _ (u64_from_iconst 1) b) a)
+  (if-let true (pliron_x64_bt_sym))
   (CondResult.CC (x64_bt ty (put_in_gpr a) (lo_gpr b)) (CC.B)))
 
 ;; If a value is and'd one shifted by a variable value that matches `bt` as

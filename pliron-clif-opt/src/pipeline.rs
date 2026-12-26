@@ -5002,8 +5002,13 @@ fn s_scopedfwd(p: &mut Pipe, an: &mut Analysis) -> usize {
 // residue around `icmp`/`uextend`/`select` booleans) — one `and`
 // per element in scalar count_if loops. After sameargs: the merged
 // predicate param is only alias-visible once it has dropped.
-fn s_mask01(p: &mut Pipe, _an: &mut Analysis) -> usize {
-    let k = clifpeep::mask01(&mut p.clctx.func);
+fn s_mask01(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let mut k = clifpeep::mask01(&mut p.clctx.func);
+    if pliron_cfg::env_is("PLIRON_MASK01_NICHE", "1") {
+        let mut cd = an.take_cd(&p.clctx.func);
+        k += clifpeep::mask01_niche(&mut p.clctx.func, &mut cd);
+        an.restore_cd(&p.clctx.func, cd);
+    }
     if k > 0 && p.dump {
         p.dump("mask01");
     }

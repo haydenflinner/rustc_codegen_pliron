@@ -224,6 +224,7 @@ impl MemFlagsData {
             }
             "can_move" => self.with_can_move(true),
             "volatile" => self.with_volatile(true),
+            "no_fence" => self.with_no_fence(true),
 
             other => match TrapCode::from_str(other) {
                 Ok(code) => self.with_trap_code(Some(code)),
@@ -392,6 +393,23 @@ impl MemFlagsData {
     /// Set or clear the `volatile` flag, returning new flags.
     pub const fn with_volatile(mut self, enabled: bool) -> Self {
         self.flags = self.flags.with_volatile(enabled);
+        self
+    }
+
+    /// Test if the `no_fence` flag is set (PLIRON: non-SeqCst `atomic_store`
+    /// on TSO targets).
+    pub const fn no_fence(self) -> bool {
+        self.flags.no_fence()
+    }
+
+    /// Set or clear the `no_fence` flag.
+    pub fn set_no_fence(&mut self, enabled: bool) {
+        *self = self.with_no_fence(enabled);
+    }
+
+    /// Set or clear the `no_fence` flag, returning new flags.
+    pub const fn with_no_fence(mut self, enabled: bool) -> Self {
+        self.flags = self.flags.with_no_fence(enabled);
         self
     }
 

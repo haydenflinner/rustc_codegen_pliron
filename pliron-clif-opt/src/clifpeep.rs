@@ -7130,6 +7130,172 @@ pub fn mask01(func: &mut Function) -> usize {
     n
 }
 
+/// `PLIRON_MASK01_NICHE=1`: simplify `band p, m` dominated by a `p != C`
+/// branch edge when every incoming argument to block parameter `p` is either
+/// the excluded sentinel constant `C` (e.g. Rust's `Option<bool>::None = 2`)
+/// or already fits within `m` (`cover & !m == 0`).
+pub fn mask01_niche(func: &mut Function, cd: &mut crate::jumpthread::Cd) -> usize {
+    let mut bands_by_val: FxHashMap<Value, Vec<(Block, Inst, Value, u64)>> = FxHashMap::default();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            let InstructionData::Binary {
+                opcode: Opcode::Band,
+                args,
+            } = func.dfg.insts[i]
+            else {
+                continue;
+            };
+            let res = func.dfg.first_result(i);
+            let ty = func.dfg.value_type(res);
+            if !ty.is_int() || ty.is_vector() || ty.bits() > 64 {
+                continue;
+            }
+            let all = if ty.bits() >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << ty.bits()) - 1
+            };
+            let (x, m) = if let Some(m) = iconst(func, args[1]) {
+                (args[0], m as u64 & all)
+            } else if let Some(m) = iconst(func, args[0]) {
+                (args[1], m as u64 & all)
+            } else {
+                continue;
+            };
+            let x = func.dfg.resolve_aliases(x);
+            if x != res && matches!(func.dfg.value_def(x), ValueDef::Param(_, _)) {
+                bands_by_val.entry(x).or_default().push((b, i, res, m));
+            }
+        }
+    }
+    if bands_by_val.is_empty() {
+        return 0;
+    }
+
+    let (cfg, dt) = cd.get(func);
+    let mut hits: Vec<(Inst, Value, Value)> = Vec::new();
+    let mut seen: FxHashSet<Inst> = FxHashSet::default();
+
+    for b in func.layout.blocks() {
+        let Some(term) = func.layout.last_inst(b) else {
+            continue;
+        };
+        let InstructionData::Brif {
+            opcode: Opcode::Brif,
+            arg: cond,
+            blocks: targets,
+        } = func.dfg.insts[term]
+        else {
+            continue;
+        };
+        let cond = func.dfg.resolve_aliases(cond);
+        let Some(ci) = func.dfg.value_def(cond).inst() else {
+            continue;
+        };
+        let InstructionData::IntCompare {
+            opcode: Opcode::Icmp,
+            cond: cc,
+            args: cargs,
+        } = func.dfg.insts[ci]
+        else {
+            continue;
+        };
+        let neq_idx = match cc {
+            IntCC::Equal => 1,
+            IntCC::NotEqual => 0,
+            _ => continue,
+        };
+        let pty = func.dfg.value_type(cargs[0]);
+        if !pty.is_int() || pty.is_vector() || pty.bits() > 64 {
+            continue;
+        }
+        let all = if pty.bits() >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << pty.bits()) - 1
+        };
+        let (p, c_val) = if let Some(c) = iconst(func, cargs[1]) {
+            (cargs[0], c as u64 & all)
+        } else if let Some(c) = iconst(func, cargs[0]) {
+            (cargs[1], c as u64 & all)
+        } else {
+            continue;
+        };
+        let p = func.dfg.resolve_aliases(p);
+        let Some(cands) = bands_by_val.get(&p) else {
+            continue;
+        };
+        let ValueDef::Param(def_b, pidx) = func.dfg.value_def(p) else {
+            continue;
+        };
+        let neq_b = targets[neq_idx].block(&func.dfg.value_lists);
+        // Only valid when every path entering `neq_b` came from `b` on the
+        // `p != c_val` edge (and not also from the `p == c_val` edge).
+        if neq_b == targets[1 - neq_idx].block(&func.dfg.value_lists) {
+            continue;
+        }
+        if cfg.pred_iter(neq_b).count() != 1 {
+            continue;
+        }
+        let mut union_mask = 0u64;
+        let mut saw_non_sentinel = false;
+        let mut ok = true;
+        let mut saw_pred = false;
+        for pred in cfg.pred_iter(def_b) {
+            saw_pred = true;
+            let Some(pterm) = func.layout.last_inst(pred.block) else {
+                ok = false;
+                break;
+            };
+            let mut matched_edge = false;
+            for bc in func.dfg.insts[pterm].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables) {
+                if bc.block(&func.dfg.value_lists) != def_b {
+                    continue;
+                }
+                matched_edge = true;
+                let Some(BlockArg::Value(av)) = bc.args(&func.dfg.value_lists).nth(pidx) else {
+                    ok = false;
+                    break;
+                };
+                let av = func.dfg.resolve_aliases(av);
+                if iconst(func, av).is_some_and(|k| (k as u64 & all) == c_val) {
+                    continue;
+                }
+                let cv = cover(func, av, 4);
+                if cv == all {
+                    ok = false;
+                    break;
+                }
+                union_mask |= cv;
+                saw_non_sentinel = true;
+            }
+            if !ok || !matched_edge {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || !saw_pred || !saw_non_sentinel || union_mask == all {
+            continue;
+        }
+        for &(use_b, inst, res, m) in cands {
+            if !seen.contains(&inst)
+                && union_mask & !m == 0
+                && dt.dominates(neq_b, use_b, &func.layout)
+            {
+                seen.insert(inst);
+                hits.push((inst, res, p));
+            }
+        }
+    }
+    let n = hits.len();
+    for (i, res, x) in hits {
+        func.dfg.clear_results(i);
+        func.layout.remove_inst(i);
+        func.dfg.change_to_alias(res, x);
+    }
+    n
+}
+
 /// What an `icmp cc x, K` feeding a `brif` is really asking when the
 /// compare reduces to a single-bit test (`PLIRON_SGNTEST`).
 enum SgnFold {

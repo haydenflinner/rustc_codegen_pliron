@@ -6328,3 +6328,18 @@ skips blocks rescheduled by `burr_schedule` and refuses to relocate genuinely
 destructive AArch64 `A64Sha256*`/`A64Sha512*` ops ahead of another reader of
 their tied `arg0` on behalf of three-address `Iadd`/`Bxor`. Test
 `pliron-clif-opt/tests/burr_sched.rs`.
+
+### `PLIRON_X64_ATOMIC_ORDER` (`no_fence` memflag) and `PLIRON_X64_BT_SYM`
+
+- `machinst/mod.rs`, `ir/memflags.rs`, `isa/x64/lower.isle`, `isa/x64/lower/isle.rs`,
+  `isa/x64/inst.isle`: allocates unused bit 5 of `MachMemFlags` as `no_fence`
+  (serialized/parsed in CLIF text as `no_fence`) so `pliron-clif-lower` can mark
+  `Monotonic`/`Release` `AtomicStoreOp`s on x86-TSO while keeping
+  `Opcode::AtomicStore` intact through every CLIF pass (preventing DSE/LICM/
+  loadfwd reordering). On x86-64, `atomic_store` with `no_fence` lowers to
+  `x64_movrm` without `mfence` (`SeqCst` keeps `mfence`).
+- `isa/x64/inst.isle`, `isa/x64/lower/isle.rs`: adds the symmetric
+  `(is_nonzero_band (ty_32_or_64 ty) (ishl _ (u64_from_iconst 1) b) a)` rule
+  (priority 21) lowering `(1 << b) & a != 0` to `bt`, matching the existing
+  `a & (1 << b)` rule. Keyed in `stepcache.rs::VENDOR_KNOBS` as
+  `PLIRON_X64_BT_SYM`. Test `pliron-clif-opt/tests/x64_tokio_wave1.rs`.

@@ -4194,6 +4194,14 @@
 
 ;; This is a normal store followed by an `mfence` instruction. This lowering is
 ;; only valid for I8, I16, I32, and I64.
+;; PLIRON: when `no_fence` is set (non-SeqCst `atomic_store` lowered under
+;; `PLIRON_X64_ATOMIC_ORDER=1`), x86-TSO already provides Monotonic/Release
+;; store ordering without `mfence`.
+(rule 2 (lower (atomic_store (little_or_native_endian flags)
+                             value @ (value_type (and (fits_in_64 ty) (ty_int _)))
+                             address))
+      (if-let true (pliron_mem_no_fence flags))
+      (side_effect (x64_movrm ty (to_amode flags address (zero_offset)) value)))
 (rule (lower (atomic_store (little_or_native_endian flags)
                            value @ (value_type (and (fits_in_64 ty) (ty_int _)))
                            address))

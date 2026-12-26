@@ -1032,6 +1032,22 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON
     }
 
+    /// pliron: `PLIRON_X64_BT_SYM=1` enables the symmetric `(1 << b) & a`
+    /// -> `bt` fold in `is_nonzero_band`.
+    #[inline]
+    fn pliron_x64_bt_sym(&mut self) -> bool {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_BT_SYM").as_deref() == Ok("1"));
+        *ON
+    }
+
+    /// pliron: true when `flags` marks a non-SeqCst `atomic_store` that may
+    /// omit `mfence` on x86-TSO (`PLIRON_X64_ATOMIC_ORDER=1` in lowering).
+    #[inline]
+    fn pliron_mem_no_fence(&mut self, flags: MemFlagsData) -> bool {
+        flags.no_fence()
+    }
+
     /// PLIRON (`PLIRON_X64_ANDZF`, default on since 2026-12-25, `=0` off;
     /// HD §2-1 / §5-2): true when `band_val` is defined in the current
     /// block and has another use besides the zero-test, so `and`/`blsr` can

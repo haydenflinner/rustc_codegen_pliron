@@ -9318,7 +9318,21 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     } else {
                         v
                     };
-                    self.b.ins().atomic_store(MemFlagsData::trusted(), v, p);
+                    let mut amf = MemFlagsData::trusted();
+                    if self.st.target.is_x64()
+                        && pliron_cfg::env_is("PLIRON_X64_ATOMIC_ORDER", "1")
+                    {
+                        if let Some(ast) = Operation::get_op::<AtomicStoreOp>(op, ctx) {
+                            use pliron_llvm::attributes::AtomicOrderingAttr as AO;
+                            if matches!(
+                                ast.get_attr_llvm_st_ordering(ctx).as_deref(),
+                                Some(AO::Monotonic | AO::Release)
+                            ) {
+                                amf.set_no_fence(true);
+                            }
+                        }
+                    }
+                    self.b.ins().atomic_store(amf, v, p);
                 } else {
                     self.b.ins().store(mf, v, p, o as i32);
                 }
