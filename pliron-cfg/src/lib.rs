@@ -132,6 +132,18 @@ pub const DEFAULT_ON: &[&str] = &[
     // `PLIRON_VERIFY=full`. Test `selset_neg.rs`.
     // Off switch: `PLIRON_SELSET_NEG=0`.
     "PLIRON_SELSET_NEG",
+    // 2026-12-26 (`docs/history/2026-12-26-httparse.md`): `CLIF_CONSTLOAD_VEC`
+    // extends `clif_constload` (`memcmpk::fold_const_loads`) to fold
+    // non-volatile, non-trapping 128-bit vector loads (`load.i8x16`, etc.)
+    // from immutable relocation-free globals in `Pipe::const_tables` into
+    // `vconst`. Eliminates repeated `ldp` reloads of `[EMPTY_HEADER; 32]`
+    // in `popular_httparse::main` (6.62M -> 5.34M, -1.28M) and turns
+    // `BITMAPS`/`BITMASK_LOOKUP_DATA` in `parse_headers_iter_uninit` into
+    // `vconst`s ready for loop hoisting. httparse exact: 116.54M -> 115.26M
+    // (1.1608x -> 1.1480x); 10/10 popular crates flat or better (sha2 -0.9%),
+    // checksums equal, smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`.
+    // Test `clif_constload_vec.rs`. Off switch: `PLIRON_CLIF_CONSTLOAD_VEC=0`.
+    "PLIRON_CLIF_CONSTLOAD_VEC",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`
