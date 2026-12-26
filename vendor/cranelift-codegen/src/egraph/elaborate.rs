@@ -275,6 +275,39 @@ pub(crate) fn keep_vconst(func: &Function, inst: Inst) -> bool {
     elab_keep_vconst_on() && func.dfg.insts[inst].opcode() == crate::ir::Opcode::Vconst
 }
 
+/// PLIRON (`PLIRON_ELABKEEP_ADDR`, opt-in, `=1` on): an `iadd`/`isub` with
+/// one `iconst` operand (a hoisted struct-field/table base pointer) keeps the
+/// pipeline's out-of-loop placement across call-free loops. With
+/// `PLIRON_ELABPOP=1`, a popped loop stack leaves the `iconst` operand in
+/// the body block and sinks `v1 + 280` / `v1 + 354` back into the loop (in
+/// `csv_core::reader::Reader::read_record`, adding `+6.03M` `add`s next to
+/// `[x_base, x_idx]` byte loads). Stopping at `call_loops` avoids pinning
+/// extra values across calls. When hoisted, any in-loop `iconst` operand is
+/// cloned into the hoist block.
+pub(crate) fn elab_keep_addr_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_ADDR").as_deref() == Ok("1"))
+}
+
+fn is_iconst_val(func: &Function, v: Value) -> bool {
+    func.dfg
+        .value_def(v)
+        .inst()
+        .is_some_and(|d| func.dfg.insts[d].opcode() == Opcode::Iconst)
+}
+
+pub(crate) fn keep_addr_inst(func: &Function, inst: Inst, args: &[ElaboratedValue]) -> bool {
+    elab_keep_addr_on()
+        && matches!(func.dfg.insts[inst].opcode(), Opcode::Iadd | Opcode::Isub)
+        && args.len() == 2
+        && args.iter().filter(|a| is_iconst_val(func, a.value)).count() == 1
+        && func
+            .dfg
+            .inst_results(inst)
+            .first()
+            .is_some_and(|&r| func.dfg.value_type(r).is_int() && func.dfg.value_type(r).bits() == 64)
+}
+
 /// PLIRON (`PLIRON_ELABKEEP_LD`, opt-in): a `readonly can_move notrap`
 /// load of i8/i16 keeps the hoist the pipeline gave it even when its
 /// address operand is used inside the loop. Such a load is pure over
@@ -653,7 +686,7 @@ impl<'a> Elaborator<'a> {
             SecondaryMap::with_default(BestEntry(Cost::infinity(), Value::reserved_value()));
         value_to_best_value.resize(num_values);
         let mut call_loops = FxHashSet::default();
-        if remat_call_on() || elab_loops_pressure() || elab_keep_vconst_on() {
+        if remat_call_on() || elab_loops_pressure() || elab_keep_vconst_on() || elab_keep_addr_on() {
             for block in func.layout.blocks() {
                 let Some(mut lp) = loop_analysis.innermost_loop(block) else {
                     continue;
@@ -778,6 +811,7 @@ impl<'a> Elaborator<'a> {
         keep_sym: bool,
         keep_ld: bool,
         keep_vc: bool,
+        keep_addr: bool,
     ) -> Option<LoopStackEntry> {
         static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let dbg = *DBG.get_or_init(|| std::env::var_os("PLIRON_ELABKEEP_DEBUG").is_some());
@@ -841,7 +875,7 @@ impl<'a> Elaborator<'a> {
                 // PLIRON_ELABKEEP_VCONST: never keep a 128-bit vector
                 // constant live across a calling loop (no 128-bit vector
                 // register is callee-saved on AAPCS64 or SysV x86-64).
-                || (keep_vc && call_loops.contains(&l))
+                || ((keep_vc || keep_addr) && call_loops.contains(&l))
                 // PLIRON_ELABKEEP_SYMLIM: nor does the keep escape a
                 // loop whose body is bigger than the cap. The keep
                 // commits a register across every loop it escapes, and
@@ -853,9 +887,12 @@ impl<'a> Elaborator<'a> {
                     && !elab_keep_sym_vacuous()
                     && sym_lim != 0
                     && loop_insts.get(&l).copied().unwrap_or(0) > sym_lim)
-                || args.iter().any(|a| loop_analysis.is_in_loop(a.in_block, l))
+                || args.iter().any(|a| {
+                    !(keep_addr && is_iconst_val(func, a.value))
+                        && loop_analysis.is_in_loop(a.in_block, l)
+                })
                 || match wide {
-                    _ if keep_const || keep_sym || keep_ld || keep_vc => {
+                    _ if keep_const || keep_sym || keep_ld || keep_vc || keep_addr => {
                         // PLIRON_ELABKEEP_C2: a constant whose
                         // materialization is two or more instructions is
                         // not a free remat — uses inside the loop do not
@@ -1619,6 +1656,8 @@ impl<'a> Elaborator<'a> {
                     };
 
                     // PLIRON_ELABKEEP: not deeper than the pipeline had it.
+                    let ka = keep_addr_inst(self.func, inst, arg_values);
+                    let mut ka_remat = false;
                     let (scope_depth, before, insert_block) = match Self::keep_out_of_loop(
                         self.func,
                         self.loop_analysis,
@@ -1635,10 +1674,32 @@ impl<'a> Elaborator<'a> {
                         keep_sym_inst(self.func, inst),
                         keep_ld_inst(self.func, inst),
                         keep_vconst(self.func, inst),
+                        ka,
                     ) {
                         Some(e) => {
                             self.stats.elaborate_licm_hoist += 1;
                             let before = self.func.layout.last_inst(e.hoist_block).unwrap();
+                            if ka {
+                                // An `iconst` operand elaborated inside the
+                                // loop must be cloned into `e.hoist_block`
+                                // so the hoisted `iadd`/`isub` stays valid.
+                                for a in arg_values.iter_mut() {
+                                    if is_iconst_val(self.func, a.value)
+                                        && !self.domtree.block_dominates(a.in_block, e.hoist_block)
+                                    {
+                                        let ci = self.func.dfg.value_def(a.value).inst().unwrap();
+                                        let nci = self.func.dfg.clone_inst(ci);
+                                        self.func.layout.insert_inst(nci, before);
+                                        let nv = self.func.dfg.first_result(nci);
+                                        self.stats.renames.push((nv, a.value, true));
+                                        self.value_to_best_value[nv] =
+                                            self.value_to_best_value[a.value];
+                                        a.value = nv;
+                                        a.in_block = e.hoist_block;
+                                        ka_remat = true;
+                                    }
+                                }
+                            }
                             (e.scope_depth as usize, before, e.hoist_block)
                         }
                         None => (scope_depth, before, insert_block),
@@ -1654,7 +1715,7 @@ impl<'a> Elaborator<'a> {
                     // values. If so, and if we don't have a copy of
                     // the rematerializing instruction for this block
                     // yet, create one.
-                    let mut remat_arg = false;
+                    let mut remat_arg = ka_remat;
                     // `PLIRON_REMAT_SADDR_IDX`: `inst` adds two computed
                     // values (an indexed address).
                     let idx_add = remat_saddr_idx_on()

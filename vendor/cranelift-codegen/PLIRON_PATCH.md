@@ -6068,3 +6068,23 @@ NZCV equal to `cmp oldval, expected` on both exits without ever allowing
 `FLAGDUP` to elide the CAS itself, dropping redundant post-loop `cmp`s. Test
 `pliron-clif-opt/tests/aarch64_cas_flags.rs`. Default on since 2026-12-26
 (`PLIRON_A64_CAS_FLAGS=0` off): tokio -0.60M alone.
+
+### `PLIRON_ELABKEEP_ADDR`: keep hoisted `iadd`/`isub(base, iconst)` out of call-free loops
+
+`egraph/elaborate.rs` (`elab_keep_addr_on`, `is_iconst_val`, `keep_addr_inst`,
+`keep_out_of_loop`, `Elaborator::new`). Under `PLIRON_ELABPOP=1`, a loop whose
+exit block precedes a body block in domtree preorder pops its loop stack entry
+early. When the `iconst` operand of a pipeline-hoisted 64-bit `iadd`/`isub`
+(such as struct-field table bases `v1 + 280` / `v1 + 354` in
+`csv_core::reader::Reader::read_record`) is elaborated inside the body block,
+`ELABKEEP`'s operand-in-loop rule sinks the `iadd`/`isub` back into the loop,
+emitting per-iteration `add x20, x0, #0x118/0x162` before `[x20, x_idx]` loads.
+Under `PLIRON_ELABKEEP_ADDR=1` (keyed in `stepcache.rs::VENDOR_KNOBS`), such
+`iadd`/`isub` nodes exclude `iconst` operands from the operand-in-loop check in
+call-free loops (`!call_loops.contains(&l)`), cloning any non-dominating
+`iconst` into `e.hoist_block` (copying `value_to_best_value[nv]` and forcing
+`remat_arg = true` so the egraph's original node is never overwritten in place).
+Test `pliron-clif-opt/tests/elabkeep_addr.rs`. On `csv` exact callgrind:
+`548.51M -> 542.86M` (`-5.65M`, `read_record` `208.48M -> 202.86M`);
+`tokio -0.54M`, `zstd -0.03M`, `blake3 -0.02M`, `ripgrep +0.03M`,
+`arrow +0.01M`, `image`/`httparse`/`rayon`/`sha2` `0.00M`.
