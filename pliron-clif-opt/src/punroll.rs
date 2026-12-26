@@ -2737,6 +2737,9 @@ fn run_loop(
     {
         bail!("vector-typed loop");
     }
+    if no_vecepi_on() && is_vec_epilogue(func, cfg, la, lp, h) {
+        bail!("vector loop scalar epilogue");
+    }
     let n_insts = body_insts(func, &chain);
     let Some(k) = unroll_width(n_insts) else {
         bail!("body too big");
@@ -3503,6 +3506,67 @@ fn vec_on() -> bool {
     static ON: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_get("PLIRON_PUNROLL_VEC").is_some_and(|v| v != "0"));
     *ON
+}
+
+fn no_vecepi_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_NO_VECEPI", "1"));
+    *ON
+}
+
+fn block_uses_vectors(func: &Function, b: Block) -> bool {
+    func.layout.block_insts(b).any(|i| {
+        func.dfg
+            .inst_results(i)
+            .iter()
+            .any(|&v| func.dfg.value_type(v).is_vector())
+            || func
+                .dfg
+                .inst_args(i)
+                .iter()
+                .any(|&v| func.dfg.value_type(v).is_vector())
+    })
+}
+
+/// Scalar epilogue / remainder tail of a `loopvec` vector loop: a non-latch
+/// predecessor `pred` of `h` either carries vector ops itself (the reduction
+/// fold in `ve`) or is reached from a block/loop carrying vector ops (`vh ->
+/// ve -> h` for store loops, `vb -> resume -> h` for early-exit scans). Such
+/// tails execute `< VF*UNROLL` iterations (0 on aligned lengths), so
+/// unrolling them 4x/8x in `punroll` is pure code-size bloat.
+fn is_vec_epilogue(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    la: &LoopAnalysis,
+    lp: Loop,
+    h: Block,
+) -> bool {
+    for pred in cfg.pred_iter(h) {
+        let pb = pred.block;
+        if la.is_in_loop(pb, lp) {
+            continue;
+        }
+        if block_uses_vectors(func, pb) {
+            return true;
+        }
+        for pp in cfg.pred_iter(pb) {
+            let ppb = pp.block;
+            if la.is_in_loop(ppb, lp) {
+                continue;
+            }
+            if block_uses_vectors(func, ppb) {
+                return true;
+            }
+            if la.innermost_loop(ppb).is_some()
+                && cfg
+                    .succ_iter(ppb)
+                    .any(|sb| sb != pb && !la.is_in_loop(sb, lp) && block_uses_vectors(func, sb))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn loop_uses_vectors(func: &Function, blocks: &[Block]) -> bool {
@@ -8787,6 +8851,93 @@ mod tests {
         assert_eq!(affine_with_inv(&func, &cfg, &dt, h, &body, ptr), Some((1, 0, base)));
         // A loop-variant base (`acc`) must be rejected.
         assert_eq!(affine_with_inv(&func, &cfg, &dt, h, &body, var_cmp), None);
+    }
+
+    /// A scalar remainder loop entered from a `loopvec` vector loop (`vh ->
+    /// ve -> h`, where `ve` holds vector reduction ops or `vh`'s body holds
+    /// vector loads/stores) must not be unrolled when
+    /// `PLIRON_PUNROLL_NO_VECEPI=1`.
+    #[test]
+    fn no_vecepi_skips_loopvec_scalar_tail() {
+        use cranelift_codegen::ir::MemFlagsData;
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I32));
+        sig.params.push(AbiParam::new(types::I32));
+        sig.returns.push(AbiParam::new(types::I32));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let entry = func.dfg.make_block();
+        let vh = func.dfg.make_block();
+        let vb = func.dfg.make_block();
+        let ve = func.dfg.make_block();
+        let h = func.dfg.make_block();
+        let exit = func.dfg.make_block();
+        for b in [entry, vh, vb, ve, h, exit] {
+            func.layout.append_block(b);
+        }
+        let base = func.dfg.append_block_param(entry, types::I32);
+        let n = func.dfg.append_block_param(entry, types::I32);
+        let vi = func.dfg.append_block_param(vh, types::I32);
+        let vacc = func.dfg.append_block_param(vh, types::I32X4);
+        let si = func.dfg.append_block_param(h, types::I32);
+        let sacc = func.dfg.append_block_param(h, types::I32);
+        let rx = func.dfg.append_block_param(exit, types::I32);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(entry);
+        let z = cur.ins().iconst(types::I32, 0);
+        let vz = cur.ins().splat(types::I32X4, z);
+        cur.ins().jump(vh, &[BlockArg::Value(z), BlockArg::Value(vz)]);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(vh);
+        let go_v = cur.ins().icmp(IntCC::UnsignedLessThan, vi, n);
+        cur.ins().brif(go_v, vb, &[], ve, &[]);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(vb);
+        let vp = cur.ins().iadd(base, vi);
+        let vl = cur
+            .ins()
+            .load(types::I32X4, MemFlagsData::new().with_notrap(), vp, 0);
+        let vacc1 = cur.ins().iadd(vacc, vl);
+        let c16 = cur.ins().iconst(types::I32, 16);
+        let vi1 = cur.ins().iadd(vi, c16);
+        cur.ins()
+            .jump(vh, &[BlockArg::Value(vi1), BlockArg::Value(vacc1)]);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(ve);
+        let s0 = cur.ins().extractlane(vacc, 0);
+        cur.ins().jump(h, &[BlockArg::Value(vi), BlockArg::Value(s0)]);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(h);
+        let sp = cur.ins().iadd(base, si);
+        let sl = cur
+            .ins()
+            .load(types::I32, MemFlagsData::new().with_notrap(), sp, 0);
+        let sacc1 = cur.ins().iadd(sacc, sl);
+        let c4 = cur.ins().iconst(types::I32, 4);
+        let si1 = cur.ins().iadd(si, c4);
+        let go_s = cur.ins().icmp(IntCC::UnsignedLessThan, si1, n);
+        cur.ins().brif(
+            go_s,
+            h,
+            &[BlockArg::Value(si1), BlockArg::Value(sacc1)],
+            exit,
+            &[BlockArg::Value(sacc1)],
+        );
+
+        FuncCursor::new(&mut func).at_bottom(exit).ins().return_(&[rx]);
+
+        let cfg = ControlFlowGraph::with_function(&func);
+        let dt = DominatorTree::with_function(&func, &cfg);
+        let mut la = LoopAnalysis::new();
+        la.compute(&func, &cfg, &dt);
+        let scalar_lp = la.loops().find(|&l| la.loop_header(l) == h).unwrap();
+        assert!(is_vec_epilogue(&func, &cfg, &la, scalar_lp, h));
+
+        let res = run_loop(&mut func, &cfg, &dt, &la, scalar_lp, h, "tail", None, true);
+        if no_vecepi_on() {
+            assert!(res.is_none(), "must skip vector epilogue when PLIRON_PUNROLL_NO_VECEPI=1");
+        } else {
+            assert!(res.is_some(), "expected baseline to unroll scalar epilogue");
+        }
     }
 
 }

@@ -1642,6 +1642,12 @@ pub struct WideCaps {
     /// or word lane reverse is an SSE2 unpack/shuffle/pack sequence (with
     /// `PLIRON_X64_SSE2SHUF`, on by default) or calls of a software helper.
     pub sse2_only: bool,
+    /// Optional override for the vector unroll factor (`0` = default `UNROLL`).
+    pub unroll: usize,
+    /// `PLIRON_VEC_WASM_BIGU2=1`: cap `unroll` at 2 for heavy multi-stage
+    /// widening (`elem*4 <= acc` or `Widen::Mul`) and FOR loops on wasm32,
+    /// where `U=2` already saturates ports while cutting bytecode size 30-50%.
+    pub big_unroll2: bool,
 }
 
 impl WideCaps {
@@ -1651,6 +1657,8 @@ impl WideCaps {
         fma: false,
         avx512bw: false,
         sse2_only: false,
+        unroll: 0,
+        big_unroll2: false,
     };
 }
 
@@ -3147,7 +3155,7 @@ fn plan(
         && !reducs.is_empty()
         && reducs.iter().all(|r| r.post_mask == Some(1))
         && early.is_empty();
-    if unroll == 1 {
+    if unroll == 1 && wc.unroll != 1 {
         if !band1_full && (!early.is_empty() || !reducs.is_empty()) {
             why!(fname; "rem: early exit or reduction");
         }
@@ -3219,6 +3227,16 @@ fn plan(
         && crate::env_is("PLIRON_X64_SSE2SHUF", "1")
     {
         unroll = 1;
+    }
+    if wc.big_unroll2
+        && unroll > 2
+        && (!for_params.is_empty()
+            || reducs.iter().any(|r| {
+                matches!(r.widen, Some(Widen::Mul { .. }))
+                    || (r.widen.is_some() && r.aty.bits() >= elem.bits() * 4)
+            }))
+    {
+        unroll = 2;
     }
     let vf = vb / elem.bits();
     let Some(vt) = elem.by(vf) else {
@@ -7000,8 +7018,9 @@ fn plan_with_band1(
     x64: bool,
     wc: WideCaps,
 ) -> Option<Plan> {
+    let base_unroll = if wc.unroll > 0 { wc.unroll } else { UNROLL };
     plan(
-        func, ps, facts, cfg, dt, la, lp, noalias, fname, cmp64, x64, wc, UNROLL,
+        func, ps, facts, cfg, dt, la, lp, noalias, fname, cmp64, x64, wc, base_unroll,
     )
     .or_else(|| {
         if crate::env_is("PLIRON_LOOPVEC_BAND1", "1") {
@@ -7728,6 +7747,7 @@ mod tests {
                 fma: true,
                 avx512bw: true,
                 sse2_only: false,
+                ..WideCaps::BASE
             },
         );
         assert_eq!(n, 0);
@@ -7959,6 +7979,7 @@ mod tests {
                 fma: true,
                 avx512bw: false,
                 sse2_only: false,
+                ..WideCaps::BASE
             },
         );
         assert_eq!(n, 1);
@@ -7984,6 +8005,7 @@ mod tests {
                 fma: true,
                 avx512bw: true,
                 sse2_only: false,
+                ..WideCaps::BASE
             },
         );
         assert_eq!(n, 1);
@@ -8008,6 +8030,7 @@ mod tests {
                 fma: true,
                 avx512bw: false,
                 sse2_only: false,
+                ..WideCaps::BASE
             },
         );
         assert_eq!(n, 1);
@@ -8503,6 +8526,62 @@ mod tests {
             } else {
                 assert_eq!(n, 0, "must stay scalar when PLIRON_VEC_FOR=0:\n{f}");
             }
+        }
+
+        // Verify `WideCaps::big_unroll2` halves vector unroll from 4 to 2 on
+        // heavy FOR/widening loops (2 I8X16 loads instead of 4).
+        if on {
+            let count_vloads = |f: &Function| -> usize {
+                f.layout
+                    .blocks()
+                    .flat_map(|b| f.layout.block_insts(b))
+                    .filter(|&i| {
+                        f.dfg.insts[i].opcode() == Opcode::Load
+                            && f.dfg.value_type(f.dfg.first_result(i)) == types::I8X16
+                    })
+                    .count()
+            };
+            let mut f4 = build_ws();
+            let mut an4 = crate::pipeline::Analysis::default();
+            assert_eq!(
+                run(
+                    &mut f4,
+                    &mut an4,
+                    "for_u4",
+                    &FxHashSet::default(),
+                    tcfg32(),
+                    true,
+                    false,
+                    true,
+                    &FxHashMap::default(),
+                    WideCaps::BASE,
+                ),
+                1
+            );
+            assert_eq!(count_vloads(&f4), 4, "expected 4 vector loads at default unroll:\n{f4}");
+
+            let mut f2 = build_ws();
+            let mut an2 = crate::pipeline::Analysis::default();
+            let wc2 = WideCaps {
+                big_unroll2: true,
+                ..WideCaps::BASE
+            };
+            assert_eq!(
+                run(
+                    &mut f2,
+                    &mut an2,
+                    "for_u2",
+                    &FxHashSet::default(),
+                    tcfg32(),
+                    true,
+                    false,
+                    true,
+                    &FxHashMap::default(),
+                    wc2,
+                ),
+                1
+            );
+            assert_eq!(count_vloads(&f2), 2, "expected 2 vector loads with big_unroll2:\n{f2}");
         }
     }
 }

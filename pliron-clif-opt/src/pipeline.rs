@@ -3899,11 +3899,26 @@ fn loopvec_wc(p: &Pipe) -> loopvec::WideCaps {
     } else {
         128
     };
+    // Measured on wasm32 SIMD: `PLIRON_VEC_WASM_UNROLL=N` overrides the
+    // default vector unroll factor (`UNROLL=4`) on wasm32 where bytecode size
+    // is a first-class metric and V8 TurboFan schedules/unrolls hot loops.
+    let unroll = if p.target.is_wasm() {
+        pliron_cfg::env_get("PLIRON_VEC_WASM_UNROLL")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&u| (1..=4).contains(&u))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let big_unroll2 =
+        p.target.is_wasm() && pliron_cfg::env_is("PLIRON_VEC_WASM_BIGU2", "1");
     loopvec::WideCaps {
         vbits: if p.target.is_x64() { vb.min(x64_wide_bits()) } else { 128 },
         fma: isa_flag("has_fma"),
         avx512bw: isa_flag("has_avx512bw"),
         sse2_only: p.target.is_x64() && !isa_flag("has_ssse3"),
+        unroll,
+        big_unroll2,
     }
 }
 
