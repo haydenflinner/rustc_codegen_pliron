@@ -157,6 +157,30 @@ pub const DEFAULT_ON: &[&str] = &[
     // fns 0 bad; cubecl-cpu 1068/1068 both paths. Off switches: `=0` each.
     "PLIRON_A64_FMINMAXNM",
     "PLIRON_VSPLAT",
+    // 2026-12-26 (`docs/history/2026-12-26-cubecl-x86-64.md`): CubeCL x86-64
+    // vectorization tail:
+    // - `PLIRON_VSELECT_WIDE`: 256/512-bit `<n x i32>` + `<n x f32>` wide leaf
+    //   planning and `vselect_fuse`/`splattable_vec`/`wide_op`. Haswell
+    //   `max_pool2d_with_indices_backward` 1,011 -> 401 insns (3.44x -> 1.36x
+    //   LLVM, 8x YMM `vpcmpeqd`+`vaddps`), `pool2d_direct_n_16` 0 -> 113 YMM
+    //   insns, `cpu_gemm_f32` 1.49x -> 1.19x.
+    // - `PLIRON_F16SPLAT` + `PLIRON_F16_EXACT_DEEP`: fold exact `fpext(fptrunc(w))`
+    //   on promoted f16 lane ops with O(N) memoized exactness (budget 256)
+    //   while keeping IEEE 754 rounding between consecutive f16 arithmetic ops.
+    //   Haswell `compute_direct_f16_n_32` 2,309 -> 1,279 insns (cvt 1,227 ->
+    //   246), `cpu_gemm_f16` 1.15-1.47x -> 0.91-1.08x LLVM; AArch64
+    //   `compute_direct_f16_n_4` 200 -> 155 insns (fcvt 69 -> 28).
+    // - `PLIRON_FMULADD_SPLIT`: split `llvm.fmuladd` (never `llvm.fma`) to
+    //   `fmul + fadd` on no-FMA targets (x86-64 SSE2, wasm). SSE2 across all
+    //   44 CubeCL kernels: 1,908 -> 0 `fmaf` libcalls, `cpu_gemm_f32`
+    //   3.20x -> 0.93-1.05x LLVM, `compute_direct_f32` 16.7-24.4x -> 2.1-2.7x,
+    //   44-kernel total 124,066 -> 70,856 insns (-42.9%).
+    // Smoke corpus 4,790 fns 0 bad (`PLIRON_VERIFY=full`); regression tests
+    // `x64_cubecl_tail.rs` + `ir_peeps.rs`. Off switches: `=0` each.
+    "PLIRON_VSELECT_WIDE",
+    "PLIRON_F16SPLAT",
+    "PLIRON_F16_EXACT_DEEP",
+    "PLIRON_FMULADD_SPLIT",
     // 2026-12-25 (`docs/history/2026-12-25-xdedup.md`): survivor-aware
     // per-CGU inline copy dedup on ELF and Mach-O (scoped off Windows/COFF
     // and wasm). Freezes candidate ABI/spec in stage A, elects the lowest
