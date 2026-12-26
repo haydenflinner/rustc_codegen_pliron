@@ -115,6 +115,18 @@ rebuilt in the same harness for the comparison:
   geomean **`wall 0.999x · ins 1.002x · cyc 0.993x`** (single-layout `0.996/1.000/1.006x`;
   vs `1fab892e` `1.036/1.007/1.030x`) — **wall and cycles now at-or-below LLVM**,
   total `__text` **`3,717,248 B` (`1.109x`, `-108,736 B` vs the previous card)**.
+- **aarch64-musl `bench/heldout` 8/8 exact-callgrind post-campaign verification
+  (2026-12-26, `a5c28b5e` + `maskbic` fix; [`history/2026-12-26-heldout-verification.md`](history/2026-12-26-heldout-verification.md))**:
+  **8/8 checksums equal, 8/8 improved** vs 12-25 pre-campaign musl callgrind
+  (`-5.09M` total, `-1.25%`, zero regressions): geomean **`0.9924x`** (was
+  `1.0038x`), unweighted sum **`0.9996x`** (`401.75M -> 401.60M`); 5/8 strictly
+  below LLVM (`rust-protobuf 0.9441x`, `rust-compression 0.9663x`,
+  `blind-sig 0.9703x`, `regex 0.9741x`, `rust-json 0.9983x`); caught and fixed
+  a `maskbic` dominance ICE on `brotli v7.0.0`; attributed remaining
+  `rust-html-rewriter` gap (`1.0659x`, `+5.65M`) in mass order (`mov-reg`/frame
+  shuffling on state-machine tail calls, `load.i8 -> uload8.i64` & `noalias`
+  gaps in `loadfwd`, 2-insn `mov; movk` loop sinking / `edgemerge` phi
+  constants, and out-of-line `to_ascii_lowercase` `from_iter` / `Drain`).
 - **wasm kernels (`70e9a5f1`+`b475b154`)**: 16-kernel geomean **`0.914x`** single-layout
   (`0.937x` `--perturb=4`) — `contains_rng` closed `+13.7% -> +0.6%`
   (`PLIRON_PUNROLL_BASEINV`), `strwork` improved to `+6.5%` (`PLIRON_INLINE_WASM_LEAF`;
