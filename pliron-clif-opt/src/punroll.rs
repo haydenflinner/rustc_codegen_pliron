@@ -1408,6 +1408,72 @@ fn guard_cap(
     Ok(k.min(1i64 << (63 - q.leading_zeros())))
 }
 
+/// Late unroll pass (`PLIRON_PUNROLL_ROT=1`) run after `looprot2`: targets
+/// only loops whose header carries a register-rotation / shift-register web
+/// (`>= 4` header params passed directly from distinct header params on the
+/// backedge, e.g. SHA/ChaCha/filter round loops) whose body sits in
+/// `(MAX_BODY, 96]`. Loops outside that set are untouched, and non-rotating
+/// functions return in `O(loops)` with zero IR edits.
+pub fn run_rot(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    name: &str,
+    prof: &FxHashMap<Block, u64>,
+    wasm: bool,
+) -> usize {
+    let mut tried: FxHashSet<Block> = FxHashSet::default();
+    let mut n = 0;
+    while n < MAX_LOOPS {
+        let mut hit = false;
+        {
+            let crate::pipeline::CfgDtLa { cfg, dt, la } = an.cfg_dt_la(func);
+            let mut loops: Vec<_> = la.loops().collect();
+            loops.sort_by_key(|&lp| std::cmp::Reverse(la.loop_level(la.loop_header(lp)).level()));
+            for lp in loops {
+                let h = la.loop_header(lp);
+                if tried.contains(&h) || func.dfg.block_params(h).len() < 4 {
+                    continue;
+                }
+                tried.insert(h);
+                if prof.get(&h) == Some(&0) {
+                    continue;
+                }
+                let Some(Walk {
+                    chain,
+                    latch,
+                    mid_exits,
+                    rotated,
+                    ..
+                }) = walk(func, cfg, dt, la, lp, h, name)
+                else {
+                    continue;
+                };
+                if chain.len() > 2
+                    || mid_exits.len() > usize::from(rotated)
+                    || loop_uses_vectors(func, &chain)
+                {
+                    continue;
+                }
+                let ni = body_insts(func, &chain);
+                if ni <= MAX_BODY || ni > 96 || rot_params(func, h, latch) < 4 {
+                    continue;
+                }
+                let trip = trip_est(cfg, la, lp, h, prof);
+                if run_loop(func, cfg, dt, la, lp, h, name, trip, wasm).is_some() {
+                    n += 1;
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if !hit {
+            break;
+        }
+        an.invalidate(func);
+    }
+    n
+}
+
 pub fn run(
     func: &mut Function,
     an: &mut crate::pipeline::Analysis,
@@ -2848,7 +2914,12 @@ fn run_loop(
         bail!("vector loop scalar epilogue");
     }
     let n_insts = body_insts(func, &chain);
-    let Some(k) = unroll_width(n_insts) else {
+    let rot_ok = pliron_cfg::env_is("PLIRON_PUNROLL_ROT", "1")
+        && chain.len() <= 2
+        && mid_exits.len() <= usize::from(rotated)
+        && n_insts <= 96
+        && rot_params(func, h, latch) >= 4;
+    let Some(k) = unroll_width(n_insts).or(rot_ok.then_some(UNROLL_BIG)) else {
         bail!("body too big");
     };
     let Some(k) = cap_unroll(k, trip) else {
@@ -2971,8 +3042,94 @@ fn run_loop(
                 return None;
             }
             let iv0 = crate::loopidiom::entry_arg(func, cfg, dt, h, cnt.pidx)?;
-            let (a, b) = (iconst(func, iv0)?, iconst(func, cnt.bound)?);
-            (cnt.step > 0).then(|| b.wrapping_sub(a).wrapping_sub(cnt.d) / cnt.step)
+            if cnt.step <= 0 {
+                return None;
+            }
+            if let (Some(a), Some(b)) = (iconst(func, iv0), iconst(func, cnt.bound)) {
+                return Some(b.wrapping_sub(a).wrapping_sub(cnt.d) / cnt.step);
+            }
+            // Same-stack-slot / same-base constant-offset pointer range
+            // (e.g. `for m in &[T; 40]`, `stack_addr ss + 0 .. stack_addr ss + 624`).
+            if rot_ok {
+                enum Root {
+                    Slot(StackSlot),
+                    Val(Value),
+                }
+                let base_off = |v: Value| -> (Root, i64) {
+                    let mut cur = func.dfg.resolve_aliases(v);
+                    let mut off = 0i64;
+                    for _ in 0..8 {
+                        let inst = match func.dfg.value_def(cur) {
+                            cranelift_codegen::ir::ValueDef::Result(i, _) => i,
+                            cranelift_codegen::ir::ValueDef::Param(pb, pi) => {
+                                let mut preds = cfg.pred_iter(pb);
+                                let Some(p0) = preds.next() else { break };
+                                if preds.next().is_some() {
+                                    break;
+                                }
+                                let Some(arg) = func.dfg.insts[p0.inst]
+                                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                                    .iter()
+                                    .find(|bc| bc.block(&func.dfg.value_lists) == pb)
+                                    .and_then(|bc| bc.args(&func.dfg.value_lists).nth(pi))
+                                    .and_then(|ba| ba.as_value())
+                                else {
+                                    break;
+                                };
+                                cur = func.dfg.resolve_aliases(arg);
+                                continue;
+                            }
+                            _ => break,
+                        };
+                        match func.dfg.insts[inst] {
+                            InstructionData::StackAddr {
+                                opcode: Opcode::StackAddr,
+                                stack_slot,
+                                offset,
+                            } => {
+                                return (
+                                    Root::Slot(stack_slot),
+                                    off.wrapping_add(i64::from(i32::from(offset))),
+                                );
+                            }
+                            InstructionData::Binary {
+                                opcode: Opcode::Iadd,
+                                args: [x, y],
+                            } => {
+                                if let Some(c) = iconst(func, y) {
+                                    off = off.wrapping_add(c);
+                                    cur = func.dfg.resolve_aliases(x);
+                                    continue;
+                                }
+                                if let Some(c) = iconst(func, x) {
+                                    off = off.wrapping_add(c);
+                                    cur = func.dfg.resolve_aliases(y);
+                                    continue;
+                                }
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    (Root::Val(cur), off)
+                };
+                let (ra, oa) = base_off(iv0);
+                let (rb, ob) = base_off(cnt.bound);
+                let same = match (ra, rb) {
+                    (Root::Slot(s1), Root::Slot(s2)) => s1 == s2,
+                    (Root::Val(v1), Root::Val(v2)) => v1 == v2,
+                    _ => false,
+                };
+                if same {
+                    let span = ob.wrapping_sub(oa);
+                    let diff = span.wrapping_sub(cnt.d);
+                    if span > 0 && diff >= 0 {
+                        // Do-while (`!rotated`): `diff / step` backedges = `+ 1` total trips.
+                        return Some(diff / cnt.step + 1);
+                    }
+                }
+            }
+            None
         })();
         if known.is_none_or(|t| t < 2 * k) {
             let fill = fill_on() && pure_fill(func, &body, &chain);
@@ -3693,6 +3850,36 @@ fn loop_uses_vectors(func: &Function, blocks: &[Block]) -> bool {
     })
 }
 
+/// Count header block parameters whose backedge argument on `latch -> h` is a
+/// *different* header block parameter (pure register-rotation / shift-register
+/// copies across iterations, e.g. SHA/ChaCha/filter round loops).
+fn rot_params(func: &Function, h: Block, latch: Block) -> usize {
+    let hps = func.dfg.block_params(h);
+    if hps.len() < 4 {
+        return 0;
+    }
+    let Some(lt) = func.layout.last_inst(latch) else {
+        return 0;
+    };
+    let Some(bc) = func.dfg.insts[lt]
+        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+        .iter()
+        .find(|bc| bc.block(&func.dfg.value_lists) == h)
+    else {
+        return 0;
+    };
+    bc.args(&func.dfg.value_lists)
+        .enumerate()
+        .filter(|&(j, a)| {
+            let BlockArg::Value(v) = a else {
+                return false;
+            };
+            let vr = func.dfg.resolve_aliases(v);
+            hps.iter().enumerate().any(|(m, &hp)| m != j && hp == vr)
+        })
+        .count()
+}
+
 /// Non-terminator body size for unroll sizing. Calls dominate a body —
 /// a `call`+`ret` pair costs far more than the few loop-closing insts
 /// an unroll saves — so bodies containing a call size themselves out.
@@ -3705,7 +3892,7 @@ fn body_insts(func: &Function, blocks: &[Block]) -> usize {
                 n + if op.is_terminator() {
                     0
                 } else if op.is_call() {
-                    MAX_BODY + 1
+                    1000
                 } else {
                     1
                 }

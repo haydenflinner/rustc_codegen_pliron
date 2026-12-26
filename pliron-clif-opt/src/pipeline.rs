@@ -4140,6 +4140,18 @@ fn s_punroll(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_punroll_rot(p: &mut Pipe, an: &mut Analysis) -> usize {
+    if wasm_small_fn(p, an) {
+        return 0;
+    }
+    punroll::set_target_x64(p.target.is_x64());
+    let k = punroll::run_rot(&mut p.clctx.func, an, p.fname, p.prof, p.target.is_wasm());
+    if k > 0 && p.dump {
+        p.dump("punroll_rot");
+    }
+    k
+}
+
 fn s_constdedup(p: &mut Pipe, an: &mut Analysis) -> usize {
     let (_, dt) = an.cfg_dt(&p.clctx.func);
     let k = constdedup::run(&mut p.clctx.func, dt);
@@ -7817,6 +7829,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // becomes one bottom `brif`.
         step("ivrefold2", "ivrefold", Gate::Env("PLIRON_IVREFOLD2"), s_ivrefold).needs(shape::LOOPS),
         step("looprot2", "looprot", Gate::Env("PLIRON_LOOPROT2"), s_looprot).needs(shape::LOOPS),
+        step("punroll_rot", "punroll", Gate::OptIn("PLIRON_PUNROLL_ROT"), s_punroll_rot).needs(shape::LOOPS),
         step("bunroll_rel", "bunroll", Gate::OptIn("PLIRON_BUNROLL_REL"), s_bunroll_rel).needs(shape::LOOPS),
         // Two `base[..n].rev()` cursors with the same `n` hit their bases
         // together, so the second end test and its freeze-select are dead
