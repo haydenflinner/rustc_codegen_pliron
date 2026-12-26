@@ -33,7 +33,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "target/parity")
 EXAMPLES = ["compute_direct", "memory", "memory_read", "memory_write"]
 LOG = re.compile(r"\[cubecl-pliron\] path=(\w+) kernel=(\S+) obj_bytes=(\d+) codegen_us=(\d+) total_us=(\d+)")
-ROW = re.compile(r"^\s+(\S+)\s+(.+?)\s+([\d.]+)\s*(GOPS/s|Gbytes/s|GB/s|TOPS/s|MOPS/s)\s*$")
+ROW = re.compile(r"^\s+(\S+)\s+(.+?)\s+([\d.]+)\s*(MOPS/s|GOPS/s|TOPS/s|Mbytes/s|Gbytes/s|Tbytes/s|MB/s|GB/s|TB/s)\s*$")
+UNIT_SCALE = {
+    "MOPS/s": (1e-3, "GOPS/s"),
+    "GOPS/s": (1.0, "GOPS/s"),
+    "TOPS/s": (1e3, "GOPS/s"),
+    "Mbytes/s": (1e-3, "Gbytes/s"),
+    "Gbytes/s": (1.0, "Gbytes/s"),
+    "Tbytes/s": (1e3, "Gbytes/s"),
+    "MB/s": (1e-3, "Gbytes/s"),
+    "GB/s": (1.0, "Gbytes/s"),
+    "TB/s": (1e3, "Gbytes/s"),
+}
 RSS = re.compile(r"(\d+)\s+maximum resident set size")
 
 
@@ -129,7 +140,8 @@ def main():
                         m = ROW.match(line)
                         if m:
                             key = f"{wname}: {m.group(1)} {m.group(2).strip()}"
-                            spd.setdefault(key, {}).setdefault(path, []).append((float(m.group(3)), m.group(4)))
+                            scale, norm_unit = UNIT_SCALE[m.group(4)]
+                            spd.setdefault(key, {}).setdefault(path, []).append((float(m.group(3)) * scale, norm_unit))
                 elif kind == "cubek":
                     cur = None
                     for line in out.splitlines():
