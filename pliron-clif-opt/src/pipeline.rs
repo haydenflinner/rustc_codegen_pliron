@@ -4955,6 +4955,17 @@ fn vec_loadfwd_target(p: &Pipe) -> bool {
     !p.target.is_x64() || pliron_cfg::env_is("PLIRON_VEC_LOADFWD_X64", "1")
 }
 
+fn s_cmpreconst(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = crate::edgeknown::reconst_cmp_params(&mut p.clctx.func);
+    if k > 0 {
+        an.invalidate(&p.clctx.func);
+        if p.dump {
+            p.dump("cmpreconst");
+        }
+    }
+    k
+}
+
 fn s_loadfwd2(p: &mut Pipe, an: &mut Analysis) -> usize {
     loadfwd::LF_VEC.with(|c| c.set(vec_loadfwd_target(p)));
     let breg_now = live_block_region(p);
@@ -7980,6 +7991,17 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // that earlier `loadfwd`/`loadfwd2` could not match.
         step("loadfwd3", "loadfwd2", Gate::OptIn("PLIRON_LOADFWD3"), s_loadfwd2)
             .needs(shape::LOAD),
+        // Dual of `unreach::phicmp`: reconstruct `icmp cc, lhs, p_m (+ off)`
+        // directly before `brif` uses when an `i8` block param receives
+        // `icmp cc, lhs, arg_m + off` on every incoming edge (opt-in:
+        // `PLIRON_CMPPARAM_RECONST=1`).
+        step(
+            "cmpreconst",
+            "edgeknown",
+            Gate::OptIn("PLIRON_CMPPARAM_RECONST"),
+            s_cmpreconst,
+        )
+        .needs(shape::BPARAM | shape::CONDBR),
         // Demanded bits: masks nobody reads go, and narrow i8/i16 chains
         // that are extended or stored narrow are rebuilt wide (the
         // `ireduce` `uxtb`s and the root extend on aarch64, the per-op

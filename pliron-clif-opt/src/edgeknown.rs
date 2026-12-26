@@ -28,9 +28,10 @@
 //! When all edges agree the `brif` becomes a `jump`.
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
+use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
-use cranelift_codegen::ir::{Block, BlockArg, Function, Inst, InstBuilder, InstructionData, Opcode, Value};
+use cranelift_codegen::ir::{Block, BlockArg, Function, Inst, InstBuilder, InstructionData, Opcode, Value, ValueDef};
 
 fn iconst(func: &Function, v: Value) -> Option<i64> {
     match func.dfg.insts[func.dfg.value_def(v).inst()?] {
@@ -1307,6 +1308,319 @@ pub fn param_cmps(func: &mut Function) -> usize {
         n += 1;
     }
     n
+}
+
+/// Resolve `v` to an unsigned `u64` constant through at most `depth`
+/// `iadd`s and single-predecessor block params (handles `v115 = iadd v229, 1`
+/// where `v229` is passed `0` by the unique predecessor).
+fn const_u64(func: &Function, cfg: &ControlFlowGraph, v: Value, depth: u8) -> Option<u64> {
+    let v = func.dfg.resolve_aliases(v);
+    match func.dfg.value_def(v) {
+        ValueDef::Result(i, 0) => match func.dfg.insts[i] {
+            InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            } => {
+                let bits = func.dfg.value_type(v).bits();
+                let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                Some((imm.bits() as u64) & mask)
+            }
+            InstructionData::Binary {
+                opcode: Opcode::Iadd,
+                args: [a, b],
+            } if depth > 0 => {
+                let x = const_u64(func, cfg, a, depth - 1)?;
+                let y = const_u64(func, cfg, b, depth - 1)?;
+                let bits = func.dfg.value_type(v).bits();
+                let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                Some((x.wrapping_add(y)) & mask)
+            }
+            _ => None,
+        },
+        ValueDef::Param(pb, idx) if depth > 0 => {
+            let mut ps = cfg.pred_iter(pb);
+            let (Some(p), None) = (ps.next(), ps.next()) else {
+                return None;
+            };
+            let dests = func.dfg.insts[p.inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+            let mut hits = dests
+                .iter()
+                .filter(|d| d.block(&func.dfg.value_lists) == pb);
+            let (Some(bc), None) = (hits.next(), hits.next()) else {
+                return None;
+            };
+            let BlockArg::Value(arg) = bc.args(&func.dfg.value_lists).nth(idx)? else {
+                return None;
+            };
+            const_u64(func, cfg, arg, depth - 1)
+        }
+        _ => None,
+    }
+}
+
+/// `PLIRON_CMPPARAM_RECONST=1` (opt-in): dual of `unreach::phicmp`.
+/// Reconstructs `icmp cc, lhs, p_m (+ off)` directly before each `brif` use
+/// when a block's `i8` param `p_k` receives `icmp cc, lhs, rhs_e` on every
+/// incoming edge (same `cc` and `lhs` strictly dominating `b`), and
+/// `rhs_e == arg_m + off` (non-wrapping `u64` offset) for another surviving
+/// param `p_m` of `b`.
+pub fn reconst_cmp_params(func: &mut Function) -> usize {
+    let cfg = ControlFlowGraph::with_function(func);
+    let dt = DominatorTree::with_function(func, &cfg);
+    let entry = func.layout.entry_block();
+    let blocks: Vec<Block> = func.layout.blocks().collect();
+
+    let mut is_i8_param: rustc_hash::FxHashSet<Value> = rustc_hash::FxHashSet::default();
+    for &b in &blocks {
+        if Some(b) == entry {
+            continue;
+        }
+        for &p in func.dfg.block_params(b) {
+            if func.dfg.value_type(p) == cranelift_codegen::ir::types::I8 {
+                is_i8_param.insert(p);
+            }
+        }
+    }
+    if is_i8_param.is_empty() {
+        return 0;
+    }
+    let mut param_uses: rustc_hash::FxHashMap<Value, Vec<(Block, Inst)>> =
+        rustc_hash::FxHashMap::default();
+    for &b in &blocks {
+        for inst in func.layout.block_insts(b) {
+            for v in func.dfg.inst_values(inst) {
+                let rv = func.dfg.resolve_aliases(v);
+                if is_i8_param.contains(&rv) {
+                    param_uses.entry(rv).or_default().push((b, inst));
+                }
+            }
+        }
+    }
+
+    let mut changed = 0;
+    for b in blocks {
+        if Some(b) == entry {
+            continue;
+        }
+        let nparams = func.dfg.num_block_params(b);
+        if nparams < 2 {
+            continue;
+        }
+        let preds: Vec<(Inst, usize)> = {
+            let mut v = Vec::new();
+            let mut ok = true;
+            for pred in cfg.pred_iter(b) {
+                if !matches!(
+                    func.dfg.insts[pred.inst].opcode(),
+                    Opcode::Jump | Opcode::Brif
+                ) {
+                    ok = false;
+                    break;
+                }
+                let dests = func.dfg.insts[pred.inst]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+                let hits: Vec<usize> = (0..dests.len())
+                    .filter(|&i| dests[i].block(&func.dfg.value_lists) == b)
+                    .collect();
+                let [slot] = hits[..] else {
+                    ok = false;
+                    break;
+                };
+                v.push((pred.inst, slot));
+            }
+            if !ok || v.len() < 2 {
+                continue;
+            }
+            v
+        };
+
+        let mut drop_idxs: Vec<usize> = Vec::new();
+        let mut pinned_idxs: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
+        for k in 0..nparams {
+            if pinned_idxs.contains(&k) {
+                continue;
+            }
+            let pk = func.dfg.block_params(b)[k];
+            if func.dfg.value_type(pk) != cranelift_codegen::ir::types::I8 {
+                continue;
+            }
+            let Some(uses) = param_uses.get(&pk) else {
+                continue;
+            };
+            if uses.is_empty() {
+                continue;
+            }
+            if !uses.iter().all(|&(ub, uinst)| {
+                (ub == b || dt.block_dominates(b, ub))
+                    && matches!(
+                        func.dfg.insts[uinst],
+                        InstructionData::Brif { arg, .. } if func.dfg.resolve_aliases(arg) == pk
+                    )
+            }) {
+                continue;
+            }
+            let mut common: Option<(IntCC, Value)> = None;
+            let mut rhss: Vec<Value> = Vec::with_capacity(preds.len());
+            let mut ok = true;
+            for &(pi, slot) in &preds {
+                let dests = func.dfg.insts[pi]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+                let Some(BlockArg::Value(ak)) = dests[slot].args(&func.dfg.value_lists).nth(k)
+                else {
+                    ok = false;
+                    break;
+                };
+                let ak = func.dfg.resolve_aliases(ak);
+                let Some(ci) = func.dfg.value_def(ak).inst() else {
+                    ok = false;
+                    break;
+                };
+                let InstructionData::IntCompare { cond, args: [a0, a1], .. } = func.dfg.insts[ci]
+                else {
+                    ok = false;
+                    break;
+                };
+                let (a0, a1) = (func.dfg.resolve_aliases(a0), func.dfg.resolve_aliases(a1));
+                match common {
+                    None => {
+                        let lhs_ty = func.dfg.value_type(a0);
+                        if !lhs_ty.is_int() || lhs_ty.bits() > 64 {
+                            ok = false;
+                            break;
+                        }
+                        let lhs_dom = match func.dfg.value_def(a0) {
+                            ValueDef::Result(di, _) => func
+                                .layout
+                                .inst_block(di)
+                                .is_some_and(|db| db != b && dt.block_dominates(db, b)),
+                            ValueDef::Param(db, _) => db != b && dt.block_dominates(db, b),
+                            _ => false,
+                        };
+                        if !lhs_dom {
+                            ok = false;
+                            break;
+                        }
+                        common = Some((cond, a0));
+                        rhss.push(a1);
+                    }
+                    Some((cc, lhs)) if cond == cc && a0 == lhs => rhss.push(a1),
+                    Some((cc, lhs)) if cond == cc.swap_args() && a1 == lhs => rhss.push(a0),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            let (true, Some((cc, lhs))) = (ok, common) else {
+                continue;
+            };
+            let lhs_ty = func.dfg.value_type(lhs);
+            let mut matched: Option<(usize, Value, u64)> = None;
+            for m in 0..nparams {
+                if m == k || drop_idxs.contains(&m) {
+                    continue;
+                }
+                let pm = func.dfg.block_params(b)[m];
+                if func.dfg.value_type(pm) != lhs_ty {
+                    continue;
+                }
+                let exact_eq = preds.iter().zip(&rhss).all(|(&(pi, slot), &rhs)| {
+                    let dests = func.dfg.insts[pi]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+                    matches!(
+                        dests[slot].args(&func.dfg.value_lists).nth(m),
+                        Some(BlockArg::Value(am)) if func.dfg.resolve_aliases(am) == rhs
+                    )
+                });
+                if exact_eq {
+                    matched = Some((m, pm, 0));
+                    break;
+                }
+                let mut off: Option<u64> = None;
+                let mut ok_m = true;
+                for (&(pi, slot), &rhs) in preds.iter().zip(&rhss) {
+                    let dests = func.dfg.insts[pi]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+                    let Some(BlockArg::Value(am)) = dests[slot].args(&func.dfg.value_lists).nth(m)
+                    else {
+                        ok_m = false;
+                        break;
+                    };
+                    let (Some(rc), Some(mc)) = (
+                        const_u64(func, &cfg, rhs, 2),
+                        const_u64(func, &cfg, am, 2),
+                    ) else {
+                        ok_m = false;
+                        break;
+                    };
+                    let Some(d) = rc.checked_sub(mc) else {
+                        ok_m = false;
+                        break;
+                    };
+                    match off {
+                        None => off = Some(d),
+                        Some(o) if o == d => {}
+                        _ => {
+                            ok_m = false;
+                            break;
+                        }
+                    }
+                }
+                if ok_m && let Some(d) = off {
+                    matched = Some((m, pm, d));
+                    break;
+                }
+            }
+            let Some((m, pm, off)) = matched else {
+                continue;
+            };
+            pinned_idxs.insert(m);
+            for &(_, uinst) in uses {
+                let mut cur = FuncCursor::new(func).at_inst(uinst);
+                let rhs_v = if off == 0 {
+                    pm
+                } else {
+                    let kv = cur.ins().iconst(lhs_ty, off as i64);
+                    cur.ins().iadd(pm, kv)
+                };
+                let nc = cur.ins().icmp(cc, lhs, rhs_v);
+                if let InstructionData::Brif { arg, .. } = &mut func.dfg.insts[uinst] {
+                    *arg = nc;
+                }
+            }
+            drop_idxs.push(k);
+            changed += 1;
+        }
+        drop_idxs.sort_unstable_by(|a, b| b.cmp(a));
+        for k in drop_idxs {
+            let pk = func.dfg.block_params(b)[k];
+            for &(pi, slot) in &preds {
+                let dfg = &mut func.dfg;
+                let (target, new_args) = {
+                    let dests = dfg.insts[pi]
+                        .branch_destination(&dfg.jump_tables, &dfg.exception_tables);
+                    let target = dests[slot].block(&dfg.value_lists);
+                    let new_args: Vec<BlockArg> = dests[slot]
+                        .args(&dfg.value_lists)
+                        .enumerate()
+                        .filter_map(|(i, a)| (i != k).then_some(a))
+                        .collect();
+                    (target, new_args)
+                };
+                let new_bc = cranelift_codegen::ir::BlockCall::new(
+                    target,
+                    new_args,
+                    &mut dfg.value_lists,
+                );
+                let dests = dfg.insts[pi]
+                    .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables);
+                dests[slot] = new_bc;
+            }
+            func.dfg.remove_block_param(pk);
+        }
+    }
+    changed
 }
 
 /// Same value, or two constants with one value.
