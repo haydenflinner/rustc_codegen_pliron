@@ -286,6 +286,18 @@ pub const DEFAULT_ON: &[&str] = &[
     // -0.22%. `PLIRON_IDIOM_PASSTHRU=0` / `PLIRON_INLINE_LEAN_WARM=0` off.
     "PLIRON_IDIOM_PASSTHRU_A64",
     "PLIRON_INLINE_LEAN_WARM_A64",
+    // 2026-12-26 (`docs/history/2026-12-26-image-drift.md`): exempt
+    // `drop_glue`/`drop_in_place` unwind edges from `lean_warm`. On `image`'s
+    // `horizontal_sample`, blocking the lean waiver on unwind pads left outer
+    // `drop_glue::<ImageBuffer<...>>` out-of-line (while `RawVec<f32>` still
+    // inlined on normal exit), expanding the frame 0x1a0 -> 0x1b0 and spilling
+    // 5 values inside the 556,800-iter pixel loop. image exact 0.9626x ->
+    // 0.9504x (-2.95M; beats LEAN=0 0.9511x), tokio 1.0824x -> 1.0766x
+    // (-1.61M), arrow 1.2667x -> 1.2621x (-0.64M), zstd compress_block
+    // 109.50M -> 109.52M (+0.02M, flat), csv +0.87M (+0.15%), ripgrep +0.05M,
+    // httparse/blake3/sha2/rayon flat; appbench-ext geomean ins 1.064x flat.
+    // Off switch: `PLIRON_INLINE_LEAN_WARM_DROP=0`.
+    "PLIRON_INLINE_LEAN_WARM_DROP",
     // 2026-12-25 (`docs/history/2026-12-25-crc32-pmull.md`): crc32fast's
     // `calculate_pmull`. `BITCAST_CHAIN` folds the `p128` bitcast chain
     // around `vmull_p64` (no corpus function changes), `UNROLL_SYMSEL` and

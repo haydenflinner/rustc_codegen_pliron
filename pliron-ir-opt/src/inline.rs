@@ -3069,8 +3069,8 @@ pub fn run(
         Some(v) => v == "1",
         None => st.target.is_aarch64() && crate::env_is("PLIRON_INLINE_LEAN_WARM_A64", "1"),
     };
-    // `PLIRON_INLINE_LEAN_WARM_DROP=1` (opt-in; `=0` off once default): exempt
-    // `drop_glue`/`drop_in_place` unwind edges from `lean_warm`. On `image`'s
+    // `PLIRON_INLINE_LEAN_WARM_DROP` (default on since 2026-12-26, `=0` off):
+    // exempt `drop_glue`/`drop_in_place` unwind edges from `lean_warm`. On `image`'s
     // `horizontal_sample`, blocking the lean waiver on unwind pads left outer
     // `drop_glue::<ImageBuffer<...>>` out-of-line (while `RawVec<f32>` still
     // inlined on normal exit), expanding the frame 0x1a0 -> 0x1b0 and spilling
