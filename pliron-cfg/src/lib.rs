@@ -50,6 +50,14 @@ pub const DEFAULT_ON: &[&str] = &[
     // zstd -0.02M). Off switches: `=0` (`PLIRON_INLINE_DROPLIM=64` prior cap).
     "PLIRON_X64_ATOMIC_ORDER",
     "PLIRON_MASK01_NICHE",
+    // 2026-12-26 (`docs/history/2026-12-26-zstd.md`): rewrite `x & ((1 << n) - 1)`
+    // to `x & ~(-1 << n)` on AArch64 so `band_not` emits `lsl; bic` (dropping
+    // `sub #1`), sharing one `iconst -1` per block. zstd exact 292.72M ->
+    // 290.33M (-2.39M, 1.0035x -> 0.9953x, -1.37M below LLVM; macOS 0.9842x),
+    // 9/9 popular crates flat or better, checksums equal, smoke+std 8,581 fns
+    // 0 bad under `PLIRON_VERIFY=full`. Test `maskbic.rs`.
+    // Off switch: `PLIRON_A64_MASKBIC=0`.
+    "PLIRON_A64_MASKBIC",
     // 2026-12-26 (`docs/history/2026-12-26-zstd.md`): fold modulo-width
     // shift-count arithmetic on wrapping shifts/rotates (`(K - y) -> -y`,
     // `((K - a) - b) -> -(a + b)`, `(K + y) -> y` for non-zero `K` multiple
