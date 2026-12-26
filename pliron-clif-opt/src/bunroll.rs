@@ -271,7 +271,7 @@ fn rec_expr_cyc(
                 for (x, c) in [(args[0], args[1]), (args[1], args[0])] {
                     if let Some(s) = iconst(func, c) {
                         if let Some(Rec::Expr(k, d)) = rec_expr_cyc(func, cfg, h, inset, x, depth - 1, stack) {
-                            return Some(Rec::Expr(k, d + s));
+                            return Some(Rec::Expr(k, d.checked_add(s)?));
                         }
                     }
                 }
@@ -332,7 +332,7 @@ fn rec_expr_flat(
                 for (x, c) in [(args[0], args[1]), (args[1], args[0])] {
                     if let Some(s) = iconst(func, c) {
                         if let Some((k, d)) = rec_expr_flat(func, cfg, h, inset, x, depth - 1) {
-                            return Some((k, d + s));
+                            return Some((k, d.checked_add(s)?));
                         }
                     }
                 }
@@ -1500,6 +1500,55 @@ fn repair(func: &mut Function, plan: &Plan) {
                 };
                 bc.append_argument(BlockArg::Value(a), &mut dfg.value_lists);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cranelift_reader::parse_functions;
+
+    #[test]
+    fn rec_expr_checked_add_overflow_returns_none() {
+        // Two chained adds summing past `i64::MAX` (and below `i64::MIN`) must
+        // bail out cleanly instead of panicking in `rec_expr_flat`/`rec_expr_cyc`.
+        for (c1, c2) in [
+            ("0x7fff_ffff_ffff_ffff", "1"),
+            ("-0x8000_0000_0000_0000", "-1"),
+        ] {
+            let src = format!(
+                "\
+function %f(i64, i64) -> i64 {{
+block0(v0: i64, v1: i64):
+    jump block1(v0)
+
+block1(v2: i64):
+    v3 = iconst.i64 {c1}
+    v4 = iadd v2, v3
+    v5 = iconst.i64 {c2}
+    v6 = iadd v4, v5
+    v7 = icmp eq v6, v1
+    brif v7, block2, block1(v6)
+
+block2:
+    return v6
+}}"
+            );
+            let f = parse_functions(&src).unwrap().remove(0);
+            let cfg = ControlFlowGraph::with_function(&f);
+            let h = f.layout.blocks().nth(1).unwrap();
+            let mut inset = FxHashSet::default();
+            inset.insert(h);
+            let v6 = f
+                .layout
+                .block_insts(h)
+                .filter_map(|i| f.dfg.inst_results(i).first().copied())
+                .nth(3)
+                .unwrap();
+            assert_eq!(rec_expr_flat(&f, &cfg, h, &inset, v6, 6), None);
+            let mut stack = Vec::new();
+            assert!(rec_expr_cyc(&f, &cfg, h, &inset, v6, 16, &mut stack).is_none());
         }
     }
 }
