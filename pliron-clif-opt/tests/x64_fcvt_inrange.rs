@@ -156,6 +156,56 @@ block3:
                     assert!(vc.contains(clamp), "direct {fty}->{out_ty} missing {clamp} when disabled:\n{vc}");
                 }
             }
+            // Deep-dominator case: 12 intervening single-pred blocks between
+            // the `> -1.0 && < 256.0` guards and `fcvt_to_uint_sat.i32`
+            // (matches RGBA `horizontal_sample`, where sibling channels and
+            // `put_pixel` bounds checks separate guards from conversion).
+            let mut deep = String::from(
+                "function %f_deep(f32, i32) -> i32 system_v {
+block0(v0: f32, v1: i32):
+    v2 = f32const -0x1.000000p0
+    v3 = fcmp gt v0, v2
+    brif v3, block1, block99
+block1:
+    v4 = f32const 0x1.000000p8
+    v5 = fcmp lt v0, v4
+    brif v5, block2, block99
+",
+            );
+            for i in 2..14 {
+                deep.push_str(&format!(
+                    "block{i}:
+    v{c} = iconst.i32 {i}
+    v{t} = icmp ne v1, v{c}
+    brif v{t}, block{n}, block99
+",
+                    c = 10 + i * 2,
+                    t = 11 + i * 2,
+                    n = i + 1
+                ));
+            }
+            deep.push_str(
+                "block14:
+    v90 = fcvt_to_uint_sat.i32 v0
+    return v90
+block99:
+    v91 = iconst.i32 7
+    return v91
+}",
+            );
+            let vc_deep = compile_vcode(&deep);
+            if on {
+                assert!(vc_deep.contains("cvttss2si"), "deep f32->i32 missing cvttss2si:\n{vc_deep}");
+                assert!(
+                    !vc_deep.contains("cvt_float32_to_uint32_sat_seq"),
+                    "deep f32->i32 missed FCVT_INRANGE (>8 idoms):\n{vc_deep}"
+                );
+            } else {
+                assert!(
+                    vc_deep.contains("cvt_float32_to_uint32_sat_seq"),
+                    "deep f32->i32 should keep sat seq when disabled:\n{vc_deep}"
+                );
+            }
             return;
         }
         run_child("x64::fcvt_inrange_positive_and_off_switch", "0");

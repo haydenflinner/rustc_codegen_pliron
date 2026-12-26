@@ -2875,7 +2875,10 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
     /// `FloatCC` bounds are accepted), truncation toward zero (`cvttss2si` /
     /// `cvttsd2si` to signed `i32`) yields an integer in `[0, min(max_k, i32::MAX)]`,
     /// matching `fcvt_to_uint_sat` identically including on `(-1.0, 0.0]`.
-    /// Walks at most 8 immediate dominators (bounded O(1) per conversion).
+    /// Walks up to 48 immediate dominators (bounded O(1) per conversion;
+    /// multi-channel loops such as RGBA `clamp.round() as u8` interleave
+    /// sibling channels' guards and bounds checks between the range checks
+    /// and the conversion).
     pub(crate) fn fcvt_in_u_range(&mut self, val: Value, max_k: u64) -> bool {
         use crate::ir::condcodes::{CondCode, FloatCC};
 
@@ -2910,7 +2913,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         let mut lo_ok = false;
         let mut hi_ok = false;
         let mut blk = cur_block;
-        for _ in 0..8 {
+        for _ in 0..48 {
             let pred_inst = {
                 let cfg = self.analysis_cfg.as_ref().unwrap();
                 let mut preds = cfg.pred_iter(blk);
