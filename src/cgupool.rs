@@ -50,7 +50,7 @@ use crate::context::{Exts, FuncInfo, State};
 use crate::pt;
 use crate::{abi, callgvn, constload, domcheck, guardelim, h2s, inline, instcombine, lutcorr, RustcProf};
 use crate::{env_get, env_is, env_set, wasm};
-use crate::{lower, memcpyopt, nnret, nocapture, nounwind, nowrite, pass_enabled, pgo, phisimp};
+use crate::{lower, memcpyopt, nnret, nocapture, nounwind, nowrite, pass_enabled, pgo, phisimp, ptrfwd};
 use crate::{retarg, spec, sroa, willreturn, xoridem};
 
 /// The pliron half of a `CodegenCx`: everything `finish_module` needs
@@ -2538,6 +2538,16 @@ pub(crate) fn iropt_head(
         pt!(prof, cgu, "domcheck:sf", domcheck::run(ctx, st, "sroa-fwd"));
         dumpfn(ctx, st, "sroa-fwd");
     }
+    // `PLIRON_PTRFWD=1` (opt-in): scalar pointer-slot forwarding (mem2reg).
+    // `PLIRON_PTRFWD_POS=pre|post|both` selects placement (default `post`).
+    if env_is("PLIRON_PTRFWD", "1")
+        && matches!(env_get("PLIRON_PTRFWD_POS"), Some("pre" | "both"))
+    {
+        let n = pt!(prof, cgu, "ptrfwd-pre", ptrfwd::run(ctx, st));
+        if n > 0 {
+            pt!(prof, cgu, "domcheck:pf0", domcheck::run(ctx, st, "ptrfwd-pre"));
+        }
+    }
     if pass_enabled("PLIRON_PHISIMP") {
         pt!(prof, cgu, "phisimp", phisimp::run(ctx, st));
         pt!(prof, cgu, "domcheck:ps", domcheck::run(ctx, st, "phisimp"));
@@ -2881,6 +2891,17 @@ pub(crate) fn iropt_tail(
         let n = pt!(prof, cgu, "sroa3", sroa::retry_deferred(ctx, st));
         if n > 0 {
             pt!(prof, cgu, "domcheck:sroa3", domcheck::run(ctx, st, "sroa3"));
+        }
+    }
+    // `PLIRON_PTRFWD=1` (opt-in): scalar pointer-slot forwarding (mem2reg)
+    // ahead of `h2s` so pointers flowing through `Option`/`NonNull` carrier
+    // allocas become SSA values (`PLIRON_PTRFWD_POS=pre|post|both`, default `post`).
+    if env_is("PLIRON_PTRFWD", "1")
+        && matches!(env_get("PLIRON_PTRFWD_POS"), None | Some("post" | "both"))
+    {
+        let n = pt!(prof, cgu, "ptrfwd", ptrfwd::run(ctx, st));
+        if n > 0 {
+            pt!(prof, cgu, "domcheck:pf", domcheck::run(ctx, st, "ptrfwd"));
         }
     }
     // `PLIRON_H2S=1` (opt-in): promote constant-size, non-escaping

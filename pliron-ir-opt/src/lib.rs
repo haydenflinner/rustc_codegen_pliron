@@ -40,6 +40,7 @@ pub mod nowrite;
 pub mod partinline;
 pub mod pgo;
 pub mod phisimp;
+pub mod ptrfwd;
 pub mod retarg;
 pub mod spec;
 pub mod sroa;
