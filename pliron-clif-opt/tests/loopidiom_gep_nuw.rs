@@ -86,6 +86,7 @@ block3:
         tcfg(),
         "f",
         Some(&VFacts::default()),
+        false,
     );
     assert_eq!(n, 1);
     assert!(has_call(&f_no));
@@ -112,6 +113,7 @@ block3:
         tcfg(),
         "f",
         Some(&vf),
+        false,
     );
     assert_eq!(n, 1);
     assert!(has_call(&f_yes));
@@ -180,6 +182,7 @@ block3:
         tcfg(),
         "g",
         Some(&vf2),
+        false,
     );
     assert_eq!(n, 1);
     assert!(has_call(&f_dyn));
@@ -211,6 +214,7 @@ block3:
         tcfg(),
         "f",
         Some(&vf_bad),
+        false,
     );
     assert_eq!(n, 1);
     let brifs_bad = f_bad

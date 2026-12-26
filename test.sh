@@ -1305,11 +1305,15 @@ t_closurehint() {
   # calls inline even without the hint (on/off=0/0). aarch64 never scopes
   # the waiver in, so the fixture only drifted on x64; the generic pin
   # keeps the meaning if the scope widens later.
+  # PLIRON_INLINE_LEAN=0 pins the aarch64 lean waiver (LEAN_A64=16,
+  # 2026-12-25) the same way: the closure is lean enough that the waiver
+  # inlines it with the hint or without (on/off=0/0).
   local f
   for f in on off; do
     rm -f $out/closurehint_$f.rem.*
     (
       [ $f = off ] && export PLIRON_CLOSURE_HINT=0
+      PLIRON_INLINE_LEAN=0 \
       PLIRON_INLINE_LOOPENG_LEAF=0 \
       PLIRON_INLINE_TWOPASS=0 \
       PLIRON_REMARKS=$out/closurehint_$f.rem \
