@@ -812,7 +812,7 @@ column; instructions take the minimum over rounds.
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
 | ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x (1.130x at `e3c71e43`, 1.125x♭, 1.121x♭, **1.123x**♭) |
 | image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶, 0.963x‖) |
-| arrow (polars slot) | 1.355x | 1.010x | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, **1.267x**‖) |
+| arrow (polars slot) | 1.355x (**1.132x**⋄) | 1.010x (**0.942x**⋄) | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, 1.267x‖, 1.175x⋄, **1.095x**⋄) |
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
 | httparse | 1.173x | 0.943x | 1.187x |
@@ -1001,21 +1001,29 @@ the loops of the uses (outermost loops only: regex's one-trip varint loop
 lost 6% with every loop). arrow exact 1.2984x -> **1.2667x**, the other
 popular crates equal, held-out within 6k.
 
-**Open, for a future lane** (each lands opt-in with a test and a stanza,
-measured on popular + held-out, flipped separately):
-- (A) loopvec: a reduction `acc |= zext(cmp) << iv` over a constant 64-trip
-  loop as `zext(cmp) & splat(1 << lane)` per vector, the bit-mask vector
-  stepped by `<< vf` per vector trip, one `orr` fold at the end. Check the
-  generalization boundary first (bitmap and compression code pack bits the
-  same way); if it fires on arrow's kernel shape only, it stays opt-in.
-  Rows: `collect_bool<apply_op<&[i64], is_lt>>` 8.27M vs LLVM's
-  `apply_op<&[i64]>` 2.13M; `apply_op<&[i32], is_lt>` 8.24M vs 2.36M.
-- (B) `PLIRON_SLP_ACC` (`slp.rs`, `run_acc`) takes one-op-per-lane
-  accumulators only; extend it to a lane accumulator that is a
-  `select`/`fcsel` of the op and the old value on a per-lane mask (a
-  lane-wise tree over the validity word), plus `total_cmp`'s
-  `asr`/`eor` key as lane ops. Rows: `aggregate_nullable_lanes<f64, Sum,
-  2>` +5.24M, `Min` +3.70M, `Max` +3.70M.
+⋄ 2026-12-26 (`docs/history/2026-12-26-arrow-vec.md`): (A) and (B) closed.
+(A) `PLIRON_VEC_BITPACK` + `PLIRON_VEC_XLCSSA` (default on): loopvec
+vectorizes lane-index OR bit-packing reductions `acc |= (pred as T) << shift`
+(any `i8..f64` lane into `i16/i32/i64` accumulator, LSB- or MSB-first,
+aligned or wrapping unaligned start; skips `i64` when `!cmp64`), and
+LCSSA-closes dedicated exits of exact-multiple constant-trip post-tested
+loops so `XARGS` drops the scalar tail. arrow exact 1.2667x -> **1.1748x**
+(-12.80M: `collect_bool<i64>` 8.27M -> 2.38M, `apply_op<i32>` 8.24M -> 1.34M,
+-1.02M below LLVM); 10/10 popular crates flat or better. (B)
+`PLIRON_SLP_ACC_SEL` (default on): `PLIRON_SLP_ACC` extends to select-based
+loop-carried lane accumulators (`f64x2`/`f32x4`/`i64x2`/`i32x4`, `bitcast`
+for `total_cmp`, narrowed bitmap tests, DAG column memo, cold exit-`brif`
+trampolines, extra back-edge shadow slots; `!cmp64`-guarded on 64-bit
+lanes). arrow exact 1.1748x -> **1.0952x** (-11.09M: `Min`/`Max` 14.88M ->
+10.21M each, -0.97M below LLVM; `Sum` 9.27M -> 7.52M), macOS instructions
+1.132x, cycles **0.942x** LLVM (wall 0.917x); 9/9 other popular crates 0
+size-diff fns and 10/10 checksums equal; `smoke`+`std` 8,581 fns 0 bad under
+`PLIRON_VERIFY=full`.
+
+**Open, for a future lane** (remaining +13.26M in arrow is mostly
+`Sum`'s unrolled 32-iter inner loop +3.5M, `memchr` Rabin-Karp +3.1M,
+`take_native` +1.8M each, `count_ones` +1.7M, `cast i64->f64` +1.6M,
+`filter_bits_compress` +1.4M; no single genus dominates).
 
 image at the same close: exact **0.9626x** (232.97M against 242.02M, the
 same with `PLIRON_ELABKEEP_EXACT=0`). It was 0.942x at ¶ and 0.9511x after
