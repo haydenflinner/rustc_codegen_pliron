@@ -195,6 +195,40 @@ pub const DEFAULT_ON: &[&str] = &[
     // `for_param_vectorizes_word_count_and_delta`. Off switches: `=0`.
     "PLIRON_PUNROLL_NO_VECEPI",
     "PLIRON_VEC_WASM_BIGU2",
+    // 2026-12-26 (`docs/history/2026-12-26-sha2-x64.md`): six general passes
+    // closing `sha2` x86-64 from 102.73M (1.1269x LLVM) to 90.52M (0.9932x
+    // LLVM, -0.62M below LLVM, -12.22M total) together with `PLIRON_SIMD_VHALVES`:
+    // - `PLIRON_INLINE_LOOPENG_WARMLEAF`: allow single-caller non-EH looping
+    //   callees with zero warm calls (cold panic/bounds checks only) past the
+    //   `loopeng` guard (`sha512::rounds_0_63_avx2`, -2.46M; test `loopeng_warmleaf.rs`).
+    // - `PLIRON_EXTRACTLANE_LOAD`: split 128-bit `notrap` non-volatile vector
+    //   loads whose only uses (incl. through 128-bit `Bitcast`) are <=2 distinct
+    //   32/64-bit `Extractlane`s into scalar loads at the load site (-0.34M +
+    //   unlocks scalar unrolling; test `extractlane_load.rs`).
+    // - `PLIRON_PUNROLL_ROT`: late post-`looprot2` 4x unroll of scalar loops
+    //   carrying >=4 rotating header params in `(MAX_BODY, 96]` including
+    //   same-base/same-slot constant pointer ranges (-1.52M; test `punroll_rot.rs`).
+    // - `PLIRON_X64_LOADSINK_USE`: sink single-use scalar `notrap` simple-addr
+    //   loads before foldable x86-64 ALU/cmp uses in >=4-load epochs (dist >=8)
+    //   to restore `sinkable_load` folding after `egraph2` (-0.93M; test `x64_loadsink_use.rs`).
+    // - `PLIRON_SELKNOWN2`: derive `x` truthiness from `brif (icmp ne/eq x, 0)`
+    //   for `select x, a, b` and run late select folding after `looprot2`
+    //   (-1.04M; test `selknown2.rs`).
+    // - `PLIRON_VRP_COUPLED_IV`: inductive bounds for ascending IVs (and 1-step
+    //   delayed copies) coupled to a guarded constant-init countdown param
+    //   (`rem - 1`, `rem != 0`), folding `StepBy` bounds checks (-1.66M;
+    //   test `vrp_coupled_iv.rs`).
+    // Flatness (9 x86-64 popular crates, all checksums equal): `zstd` -0.85M
+    // (-0.25%), `image` -1.05M (-0.23%), `csv` -0.60M (-0.12%), `httparse`
+    // -0.04M, `blake3` -0.01M, `ripgrep` +0.001M (1.0000x), `rayon` +0.002M
+    // (1.0000x), `tokio` +0.02M (+0.01%). Local `smoke`+`std` corpora (8,581
+    // fns) 0 bad under `PLIRON_VERIFY=full`. Off switches: `=0`.
+    "PLIRON_INLINE_LOOPENG_WARMLEAF",
+    "PLIRON_EXTRACTLANE_LOAD",
+    "PLIRON_PUNROLL_ROT",
+    "PLIRON_X64_LOADSINK_USE",
+    "PLIRON_SELKNOWN2",
+    "PLIRON_VRP_COUPLED_IV",
     // 2026-12-26: lower 128+128->256 half-aligned shuffles (`_mm256_set_m128i`,
     // `_mm256_castsi128_si256`) and 256->128 half-aligned extractions
     // (`_mm256_extracti128_si256`, `_mm256_castsi256_si128`) directly to
