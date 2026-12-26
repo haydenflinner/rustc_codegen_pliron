@@ -564,6 +564,19 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         }
     }
 
+    /// PLIRON (`PLIRON_SHIFT_NEG=1`, opt-in): fold modulo-width shift-count
+    /// arithmetic `(K - y) -> -y`, `((K - a) - b) -> -(a + b)`, `(K + y) -> y`
+    /// on wrapping shifts/rotates whenever `K` is a non-zero multiple of `ty.bits()`.
+    fn pliron_shift_neg_on(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_SHIFT_NEG").as_deref() == Ok("1"))
+    }
+
+    fn pliron_shift_neg_k_ok(&mut self, ty: Type, k: u64) -> bool {
+        let b = u64::from(ty.bits());
+        ty.is_int() && b <= 64 && k != 0 && (k & (b - 1)) == 0
+    }
+
     /// PLIRON (`PLIRON_BAND_EQ_BIT=1`, opt-in): canonicalize
     /// `(x & m) == m` / `(x & m) != m` to `(x & m) != 0` / `(x & m) == 0`
     /// whenever `m` is guaranteed to be a single bit (`2^k` or `1 << b`).

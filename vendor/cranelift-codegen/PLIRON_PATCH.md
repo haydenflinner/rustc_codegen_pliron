@@ -6343,3 +6343,19 @@ their tied `arg0` on behalf of three-address `Iadd`/`Bxor`. Test
   (priority 21) lowering `(1 << b) & a != 0` to `bt`, matching the existing
   `a & (1 << b)` rule. Keyed in `stepcache.rs::VENDOR_KNOBS` as
   `PLIRON_X64_BT_SYM`. Test `pliron-clif-opt/tests/x64_tokio_wave1.rs`.
+
+### `PLIRON_SHIFT_NEG`: modulo-width shift-count negation in the egraph
+
+`opts/pliron.isle`, `opts.rs` (`pliron_shift_neg_on`, `pliron_shift_neg_k_ok`;
+opt-in `=1`, keyed in `stepcache.rs::VENDOR_KNOBS`). CLIF wrapping shifts and
+rotates (`ishl`/`ushr`/`sshr`/`rotl`/`rotr`) on scalar integer type `ty` of
+width `W <= 64` mask their shift amount mod `W`, and every scalar integer shift
+amount type has modulus `2^aty.bits >= 256` divisible by `W`. For any non-zero
+multiple `K` of `W`:
+- `(K - y) mod W == (-y) mod W` (`isub K, y -> ineg y`),
+- `((K - a) - b) mod W == (-(a + b)) mod W` (`isub (isub K, a), b -> ineg (iadd a, b)`),
+- `((-a) - b) mod W == (-(a + b)) mod W` (`isub (ineg a), b -> ineg (iadd a, b)`),
+- `(K + y) mod W == y mod W` (`iadd K, y -> y`).
+Also adds the `ineg` mirror rules to `PLIRON_ROTVAR`'s `rotr` patterns so
+variable rotates remain recognized when `W - s` folds to `-s`. Test
+`pliron-clif-opt/tests/shift_neg.rs`.
