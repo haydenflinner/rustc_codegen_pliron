@@ -1646,6 +1646,21 @@ pub fn kill(
     kill_inner(av, r, o, ty, ms, own_roots, iso, ncc, invs, cur, invreg, rpar, None);
 }
 
+/// `PLIRON_LOADFWD_STOPALT=1` (opt-in): in `kill_inner` / `kill_st`, compare
+/// an `ofrozen`/`sstops` stop pointer and a plain (or sibling stop) location
+/// through their `na0` plain base+offset (`n0`) when both resolve to the same
+/// base root, instead of wiping the whole availability map as cross-root
+/// may-alias (rustc's `small_sort_network` stores through `ofrozen` derived
+/// element pointers `v17+32`, wiping sibling slots `v17+0..28`).
+static STOPALT: pliron_cfg::EnvMemo<bool> =
+    pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOADFWD_STOPALT", "1"));
+
+#[inline]
+fn disjoint_bytes(o1: i64, w1: i64, o2: i64, w2: i64) -> bool {
+    (o2 as i128) >= (o1 as i128) + (w1 as i128)
+        || (o1 as i128) >= (o2 as i128) + (w2 as i128)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn kill_inner(
     av: &mut Avail,
@@ -1662,11 +1677,44 @@ fn kill_inner(
     rpar: &pliron::cols::ColMap<Region, Region>,
     sp: Option<(&Function, &crate::slotprov::SlotProv)>,
 ) {
+    kill_inner_alt(av, r, o, ty, ms, None, None, own_roots, iso, ncc, invs, cur, invreg, rpar, sp);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kill_inner_alt(
+    av: &mut Avail,
+    r: Root,
+    o: i64,
+    ty: Type,
+    ms: Option<(Root, i64)>,
+    alt: Option<(Root, i64)>,
+    stop0: Option<&dyn Fn(Value) -> Option<(Root, i64)>>,
+    own_roots: &[Root],
+    iso: &RootSet,
+    ncc: &RootSet,
+    invs: &FxHashSet<Loc>,
+    cur: Option<Region>,
+    invreg: &FxHashMap<Loc, Vec<Region>>,
+    rpar: &pliron::cols::ColMap<Region, Region>,
+    sp: Option<(&Function, &crate::slotprov::SlotProv)>,
+) {
     if av.is_empty() {
         return;
     }
     let n = i64::from(ty.bytes());
     let hi = o.saturating_add(n);
+    let plain_pair = (alt.is_some() || stop0.is_some()).then(|| alt.unwrap_or((r, o)));
+    let same_plain_disjoint = |r2: Root, o2: i64, t2: Type| -> Option<bool> {
+        let (sr0, so0) = plain_pair?;
+        let (er0, eo0) = match (r2, stop0) {
+            (Root::V(x), Some(f)) => match f(x) {
+                Some((rx, ox)) => (rx, ox.wrapping_add(o2)),
+                None => (r2, o2),
+            },
+            _ => (r2, o2),
+        };
+        (sr0 == er0).then(|| disjoint_bytes(so0, n, eo0, i64::from(t2.bytes())))
+    };
     // `iso` roots can't be reached by untracked pointers at all; `ncc`
     // roots only escape through `nocapture` call operands, so no
     // *lasting* untracked alias exists — for a store's kill set the two
@@ -1682,6 +1730,8 @@ fn kill_inner(
         av.retain(|&(r2, o2, t2), _| {
             if r2 == r {
                 o2 >= hi || o >= o2.saturating_add(i64::from(t2.bytes()))
+            } else if let Some(d) = same_plain_disjoint(r2, o2, t2) {
+                d
             } else {
                 !has_dyn || iso.dyn_owner.get(&r2) != Some(&r)
             }
@@ -1697,6 +1747,9 @@ fn kill_inner(
         if r == r2 {
             // Same-root overlap is always killed; disjoint always survives.
             return o2 >= hi || o >= o2.saturating_add(i64::from(t2.bytes()));
+        }
+        if let Some(d) = same_plain_disjoint(r2, o2, t2) {
+            return d;
         }
         if r_is_slot && matches!(r2, Root::S(_)) {
             return true;
@@ -3394,19 +3447,27 @@ fn transfer(
                 } else {
                     Vec::new()
                 };
-                kill_inner(av, r, o, ty, ms, &own_roots, iso, ncc, invs, cur, invreg, rpar, sp_ctx);
-                // `na` includes `ofrozen` stops but `iso`/`ncc` classify
-                // under `na0` — the same memory can carry two root names.
-                // Kill under the `na0` name too or the store dodges the
-                // classification it was made under.
-                if r0 != r || o0 != o {
-                    kill_inner(av, r0, o0, ty, None, &own_roots, iso, ncc, invs, cur, invreg, rpar, sp_ctx);
-                }
+                let stop_alt = has_stops && *STOPALT;
                 // Locs kept under an `ofrozen` stop name (`kill_stops`).
                 let stop0 = |x: Value| {
                     (has_stops && na.contains(&x) && !na0.contains(&x))
                         .then(|| nm.n0(func, ps, na0, x))
                 };
+                let alt = (stop_alt && (r0 != r || o0 != o)).then_some((r0, o0));
+                let stop0_opt: Option<&dyn Fn(Value) -> Option<(Root, i64)>> =
+                    stop_alt.then_some(&stop0);
+                kill_inner_alt(
+                    av, r, o, ty, ms, alt, stop0_opt, &own_roots, iso, ncc, invs, cur, invreg, rpar, sp_ctx,
+                );
+                // `na` includes `ofrozen` stops but `iso`/`ncc` classify
+                // under `na0` — the same memory can carry two root names.
+                // Kill under the `na0` name too or the store dodges the
+                // classification it was made under.
+                if r0 != r || o0 != o {
+                    kill_inner_alt(
+                        av, r0, o0, ty, None, None, stop0_opt, &own_roots, iso, ncc, invs, cur, invreg, rpar, sp_ctx,
+                    );
+                }
                 let imm = |l: &Loc| {
                     invs.contains(l)
                         || cur.is_some_and(|cur| {
@@ -3442,11 +3503,16 @@ fn transfer(
                         } else {
                             Vec::new()
                         };
-                        kill_inner(av, ra, oa, ty, ms, &aown, iso, ncc, invs, cur, invreg, rpar, sp_ctx);
                         let (ra0, oa0) = nm.n0(func, ps, na0, a);
                         let oa0 = oa0.wrapping_add(o);
+                        let aalt = (stop_alt && (ra0 != ra || oa0 != oa)).then_some((ra0, oa0));
+                        kill_inner_alt(
+                            av, ra, oa, ty, ms, aalt, stop0_opt, &aown, iso, ncc, invs, cur, invreg, rpar, sp_ctx,
+                        );
                         if ra0 != ra || oa0 != oa {
-                            kill_inner(av, ra0, oa0, ty, None, &aown, iso, ncc, invs, cur, invreg, rpar, sp_ctx);
+                            kill_inner_alt(
+                                av, ra0, oa0, ty, None, None, stop0_opt, &aown, iso, ncc, invs, cur, invreg, rpar, sp_ctx,
+                            );
                         }
                         if has_stops {
                             kill_stops(av, (ra0, oa0, ty), &stop0, iso, ncc, &imm, sp_ctx);
@@ -4280,23 +4346,42 @@ fn kill_st(
     o: i64,
     ty: Type,
     ms: Option<(Root, i64)>,
+    alt: Option<(Root, i64)>,
+    stop0: Option<&dyn Fn(Value) -> Option<(Root, i64)>>,
     iso: &RootSet,
     ncc: &RootSet,
 ) {
     let n = i64::from(ty.bytes());
+    let plain_pair = (alt.is_some() || stop0.is_some()).then(|| alt.unwrap_or((r, o)));
     // Same retain rule as `kill` (minus the invariant sets `pre` doesn't
     // track): `st` must agree with the `out` availability sets or
     // `end_val`'s `St::In` lookup finds a loc `st` dropped.
     let shel = |x: &Root| iso.contains(x) || ncc.contains(x);
     let has_dyn = !iso.dyn_owner.is_empty();
-    st.retain(|&(r2, o2, t2), _| match (r, r2) {
-        _ if r == r2 => o2 >= o.saturating_add(n) || o >= o2.saturating_add(i64::from(t2.bytes())),
-        _ if has_dyn && iso.dyn_owner.get(&r2) == Some(&r) => false,
-        (Root::S(_), Root::S(_)) => true,
-        _ => {
-            shel(&r)
-                || shel(&r2)
-                || ms.is_some_and(|(mr, mo)| mr == r2 && mo >= o2.saturating_add(i64::from(t2.bytes())))
+    st.retain(|&(r2, o2, t2), _| {
+        if r == r2 {
+            return o2 >= o.saturating_add(n) || o >= o2.saturating_add(i64::from(t2.bytes()));
+        }
+        if let Some((sr0, so0)) = plain_pair {
+            let (er0, eo0) = match (r2, stop0) {
+                (Root::V(x), Some(f)) => match f(x) {
+                    Some((rx, ox)) => (rx, ox.wrapping_add(o2)),
+                    None => (r2, o2),
+                },
+                _ => (r2, o2),
+            };
+            if sr0 == er0 {
+                return disjoint_bytes(so0, n, eo0, i64::from(t2.bytes()));
+            }
+        }
+        match (r, r2) {
+            _ if has_dyn && iso.dyn_owner.get(&r2) == Some(&r) => false,
+            (Root::S(_), Root::S(_)) => true,
+            _ => {
+                shel(&r)
+                    || shel(&r2)
+                    || ms.is_some_and(|(mr, mo)| mr == r2 && mo >= o2.saturating_add(i64::from(t2.bytes())))
+            }
         }
     });
 }
@@ -5393,23 +5478,27 @@ fn pre(
                         Root::V(rv) => ms_of(rv, o),
                         _ => None,
                     };
-                    kill_st(&mut st, r, o, ty, ms, &iso, ncc);
-                    writes.push(((r, o, ty), ms));
-                    // `na0` name too — `iso`/`ncc` classify under it,
-                    // so a store named only under `na`'s `ofrozen` stop
-                    // would dodge its kill set (see `transfer`).
                     let (r0, o0) = nm.n0(func, ps, na0, args[1]);
                     let o0 = o0.wrapping_add(i64::from(i32::from(offset)));
-                    if r0 != r || o0 != o {
-                        kill_st(&mut st, r0, o0, ty, None, &iso, ncc);
-                        writes.push(((r0, o0, ty), None));
-                    }
-                    // Stop-named locs, as in `transfer` (no immunities
-                    // here, matching the empty sets the fixpoint used).
+                    let stop_alt = has_stops && *STOPALT;
                     let stop0 = |x: Value| {
                         (has_stops && na.contains(&x) && !na0.contains(&x))
                             .then(|| nm.n0(func, ps, na0, x))
                     };
+                    let alt = (stop_alt && (r0 != r || o0 != o)).then_some((r0, o0));
+                    let stop0_opt: Option<&dyn Fn(Value) -> Option<(Root, i64)>> =
+                        stop_alt.then_some(&stop0);
+                    kill_st(&mut st, r, o, ty, ms, alt, stop0_opt, &iso, ncc);
+                    writes.push(((r, o, ty), ms));
+                    // `na0` name too — `iso`/`ncc` classify under it,
+                    // so a store named only under `na`'s `ofrozen` stop
+                    // would dodge its kill set (see `transfer`).
+                    if r0 != r || o0 != o {
+                        kill_st(&mut st, r0, o0, ty, None, None, stop0_opt, &iso, ncc);
+                        writes.push(((r0, o0, ty), None));
+                    }
+                    // Stop-named locs, as in `transfer` (no immunities
+                    // here, matching the empty sets the fixpoint used).
                     if has_stops {
                         kill_stops(&mut st, (r0, o0, ty), &stop0, &iso, ncc, &|_| false, None);
                     }
@@ -5431,14 +5520,15 @@ fn pre(
                                 Root::V(arv) => ms_of(arv, oa),
                                 _ => None,
                             };
-                            let al = (ra, oa, ty);
-                            kill_st(&mut st, al.0, al.1, al.2, ms, &iso, ncc);
-                            writes.push((al, ms));
                             let (ra0, oa0) = nm.n0(func, ps, na0, a);
                             let oa0 = oa0.wrapping_add(o);
+                            let aalt = (stop_alt && (ra0 != ra || oa0 != oa)).then_some((ra0, oa0));
+                            let al = (ra, oa, ty);
+                            kill_st(&mut st, al.0, al.1, al.2, ms, aalt, stop0_opt, &iso, ncc);
+                            writes.push((al, ms));
                             if ra0 != ra || oa0 != oa {
                                 let a0 = (ra0, oa0, ty);
-                                kill_st(&mut st, a0.0, a0.1, a0.2, None, &iso, ncc);
+                                kill_st(&mut st, a0.0, a0.1, a0.2, None, None, stop0_opt, &iso, ncc);
                                 writes.push((a0, None));
                             }
                             if has_stops {
@@ -6361,6 +6451,113 @@ mod tests {
         let text = format!("{func}");
         assert!(!text.contains("load.i32"), "load.i32 should be synthesized:\n{text}");
         assert!(text.contains("bor"), "expected shift-or synthesis:\n{text}");
+    }
+
+    #[test]
+    fn stopalt_preserves_disjoint_and_kills_overlapping_stop_aliases() {
+        let v17 = Value::from_u32(17);
+        let v3698 = Value::from_u32(3698); // v17 + 32
+        let v3700 = Value::from_u32(3700); // v17 + 0
+        let v99 = Value::from_u32(99);
+        let val = Value::from_u32(50);
+        let iso = RootSet::new(FxHashSet::default());
+        let ncc = RootSet::new(FxHashSet::default());
+        let invs = FxHashSet::default();
+        let invreg = FxHashMap::default();
+        let rpar = pliron::cols::ColMap::default();
+        let stop0 = |x: Value| -> Option<(Root, i64)> {
+            if x == v3698 {
+                Some((Root::V(v17), 32))
+            } else if x == v3700 {
+                Some((Root::V(v17), 0))
+            } else {
+                None
+            }
+        };
+
+        // Pre-fix baseline: storing through stop v3698 (v17+32) wipes (v17, 0).
+        let mut av0 = Avail::default();
+        av0.insert((Root::V(v17), 0, types::I32), val);
+        kill_inner(&mut av0, Root::V(v3698), 0, types::I32, None, &[], &iso, &ncc, &invs, None, &invreg, &rpar, None);
+        assert!(av0.is_empty(), "expected pre-fix kill_inner to wipe disjoint (v17, 0)");
+
+        // STOPALT: store through stop v3698 (v17+32) keeps (v17, 0) & (v3700, 0), kills (v17, 32) & (v3698, 0) & unrelated (v99, 0).
+        let mut av = Avail::default();
+        av.insert((Root::V(v17), 0, types::I32), val);
+        av.insert((Root::V(v17), 32, types::I32), val);
+        av.insert((Root::V(v3698), 0, types::I32), val);
+        av.insert((Root::V(v3700), 0, types::I32), val);
+        av.insert((Root::V(v99), 0, types::I32), val);
+        kill_inner_alt(
+            &mut av,
+            Root::V(v3698),
+            0,
+            types::I32,
+            None,
+            Some((Root::V(v17), 32)),
+            Some(&stop0),
+            &[],
+            &iso,
+            &ncc,
+            &invs,
+            None,
+            &invreg,
+            &rpar,
+            None,
+        );
+        assert!(av.contains_key(&(Root::V(v17), 0, types::I32)));
+        assert!(av.contains_key(&(Root::V(v3700), 0, types::I32)));
+        assert!(!av.contains_key(&(Root::V(v17), 32, types::I32)));
+        assert!(!av.contains_key(&(Root::V(v3698), 0, types::I32)));
+        assert!(!av.contains_key(&(Root::V(v99), 0, types::I32)));
+
+        // Mirror check on kill_st (PRE).
+        let mut st: FxHashMap<Loc, St> = FxHashMap::default();
+        st.insert((Root::V(v17), 0, types::I32), St::Local(val));
+        st.insert((Root::V(v17), 32, types::I32), St::Local(val));
+        st.insert((Root::V(v3698), 0, types::I32), St::Local(val));
+        st.insert((Root::V(v3700), 0, types::I32), St::Local(val));
+        st.insert((Root::V(v99), 0, types::I32), St::Local(val));
+        kill_st(
+            &mut st,
+            Root::V(v3698),
+            0,
+            types::I32,
+            None,
+            Some((Root::V(v17), 32)),
+            Some(&stop0),
+            &iso,
+            &ncc,
+        );
+        assert!(st.contains_key(&(Root::V(v17), 0, types::I32)));
+        assert!(st.contains_key(&(Root::V(v3700), 0, types::I32)));
+        assert!(!st.contains_key(&(Root::V(v17), 32, types::I32)));
+        assert!(!st.contains_key(&(Root::V(v3698), 0, types::I32)));
+        assert!(!st.contains_key(&(Root::V(v99), 0, types::I32)));
+
+        // Reverse direction: store through plain (v17, 0) keeps stop (v3698, 0), kills stop (v3700, 0).
+        let mut av2 = Avail::default();
+        av2.insert((Root::V(v3698), 0, types::I32), val);
+        av2.insert((Root::V(v3700), 0, types::I32), val);
+        kill_inner_alt(
+            &mut av2,
+            Root::V(v17),
+            0,
+            types::I32,
+            None,
+            None,
+            Some(&stop0),
+            &[],
+            &iso,
+            &ncc,
+            &invs,
+            None,
+            &invreg,
+            &rpar,
+            None,
+        );
+        assert!(av2.contains_key(&(Root::V(v3698), 0, types::I32)));
+        assert!(!av2.contains_key(&(Root::V(v3700), 0, types::I32)));
     }
 }
 
