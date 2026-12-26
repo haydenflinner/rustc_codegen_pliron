@@ -1056,13 +1056,13 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON
     }
 
-    /// pliron: `PLIRON_X64_FCVT_UWIDEN=1` lowers
+    /// pliron: `PLIRON_X64_FCVT_UWIDEN=0` disables lowering
     /// `(fcvt_from_uint $F32X4 (uwiden_{low,high} $I32X4 _))` directly to
-    /// `cvtdq2ps` (every lane is in `[0, 65535]`, sign bit 0).
+    /// `cvtdq2ps` (default on since 2026-12-26).
     #[inline]
     fn pliron_x64_fcvt_uwiden(&mut self) -> bool {
         static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_FCVT_UWIDEN").as_deref() == Ok("1"));
+            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_FCVT_UWIDEN").as_deref() != Ok("0"));
         *ON
     }
 

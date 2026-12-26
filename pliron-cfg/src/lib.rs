@@ -42,6 +42,19 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-26 (x86-64 image wave): `PLIRON_X64_FCVT_UWIDEN` lowers
+    // `fcvt_from_uint.f32x4(uwiden_{low,high})` directly to `cvtdq2ps` (sign
+    // bit guaranteed 0; 1 insn vs 9-insn SSE2 split).
+    // `PLIRON_SATCLAMP_X64_NARROW` preserves `umax 0`/`umin 255|65535` on
+    // `fcvt_to_uint_sat.i32` feeding `ireduce.{i8,i16}` on x86-64 so
+    // `lower.isle` rules 4/5 emit branchless `maxss; minss; cvttss2si`
+    // instead of the 9-insn `0x4f000000` scalar sequence. x86-64 exact
+    // callgrind: `image` 482.62M -> 461.13M (1.3907x -> 1.3287x, -21.49M:
+    // FCVT_UWIDEN -18.94M, SATCLAMP_X64_NARROW -2.55M); `zstd` -0.64M; 9/9
+    // fast crates equal checksums and clean. Test `x64_image_fcvt.rs`.
+    // Off switches: `PLIRON_X64_FCVT_UWIDEN=0`, `PLIRON_SATCLAMP_X64_NARROW=0`.
+    "PLIRON_X64_FCVT_UWIDEN",
+    "PLIRON_SATCLAMP_X64_NARROW",
     // 2026-12-26 (`docs/history/2026-12-26-x64-inline-always-tf.md`): allow
     // `#[inline]`/`#[inline(always)]` `#[target_feature]` leaf wrappers (the
     // real `core::core_arch` shape) and `#[inline(always)]` non-feature
