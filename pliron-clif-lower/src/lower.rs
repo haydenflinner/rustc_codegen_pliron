@@ -6400,16 +6400,35 @@ impl<'a, 'b> FnLower<'a, 'b> {
         // variable that is read on a path with no write.
         let n0 = self.b.func.dfg.num_insts();
         self.b.seal_all_blocks();
+        let undef_on = self.st.target.is_x64() && crate::env_is("PLIRON_CLIF_UNDEF", "1");
+        let undef_seal = undef_on && crate::env_is("PLIRON_CLIF_UNDEF_SEAL", "1");
         for k in n0..self.b.func.dfg.num_insts() {
             let i = ir::Inst::new(k);
+            if undef_seal && self.b.func.layout.inst_block(i).is_some() {
+                let op = self.b.func.dfg.insts[i].opcode();
+                if matches!(op, ir::Opcode::Iconst | ir::Opcode::F32const | ir::Opcode::F64const)
+                    && self.b.func.dfg.inst_results(i).len() == 1
+                {
+                    let ty = self.b.func.dfg.value_type(self.b.func.dfg.first_result(i));
+                    if matches!(
+                        ty,
+                        clt::I8 | clt::I16 | clt::I32 | clt::I64 | clt::F32 | clt::F64
+                    ) {
+                        self.b.func.dfg.insts[i] = ir::InstructionData::NullAry {
+                            opcode: ir::Opcode::Undef,
+                        };
+                    }
+                }
+            }
             self.undef.extend(self.b.func.dfg.inst_results(i).iter().copied());
         }
         // `PLIRON_CLIF_UNDEF=1` (edge-only v1): keep `Opcode::Undef` strictly
         // on `jump`/`brif` destination block-arg edges; materialize `0` for
         // any non-edge operand use (including `brif`'s condition operand).
-        if self.st.target.is_x64() && crate::env_is("PLIRON_CLIF_UNDEF", "1") {
+        if undef_on {
             use cranelift_codegen::cursor::Cursor as _;
             let f = &mut self.b.func;
+            let mut new_undef_zeros: Vec<ir::Value> = Vec::new();
             let undef_vals: FxHashSet<ir::Value> = f
                 .layout
                 .blocks()
@@ -6476,13 +6495,15 @@ impl<'a, 'b> FnLower<'a, 'b> {
                                             let mut pos =
                                                 cranelift_codegen::cursor::FuncCursor::new(f)
                                                     .at_inst(i);
-                                            if ty == clt::F32 {
+                                            let z = if ty == clt::F32 {
                                                 pos.ins().f32const(Ieee32::with_bits(0))
                                             } else if ty == clt::F64 {
                                                 pos.ins().f64const(Ieee64::with_bits(0))
                                             } else {
                                                 pos.ins().iconst(ty, 0)
-                                            }
+                                            };
+                                            new_undef_zeros.push(z);
+                                            z
                                         });
                                         map.insert(vr, z);
                                     }
@@ -6542,13 +6563,15 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             let z = *zero_of.entry((b, ty)).or_insert_with(|| {
                                 let mut pos =
                                     cranelift_codegen::cursor::FuncCursor::new(f).at_inst(i);
-                                if ty == clt::F32 {
+                                let z = if ty == clt::F32 {
                                     pos.ins().f32const(Ieee32::with_bits(0))
                                 } else if ty == clt::F64 {
                                     pos.ins().f64const(Ieee64::with_bits(0))
                                 } else {
                                     pos.ins().iconst(ty, 0)
-                                }
+                                };
+                                new_undef_zeros.push(z);
+                                z
                             });
                             f.dfg.inst_args_mut(i)[ai] = z;
                         }
@@ -6564,6 +6587,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     }
                 }
             }
+            self.undef.extend(new_undef_zeros);
         }
     }
 

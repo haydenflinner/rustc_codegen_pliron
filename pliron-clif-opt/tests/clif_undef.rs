@@ -329,4 +329,87 @@ block3:
             "expected no block0 moves from uninit defs (len={len}):\n{dis}"
         );
     }
+
+    /// Regression test for the `vcode.rs` `alt_zero` / `uninit_elide` bug:
+    /// when `zero_flags` rewrites `movl r, 0` into `xor r, r` (`alt_zero`),
+    /// `uninit_elide` must clear `r`'s stale uninit bit before subsequent
+    /// `Edit::Move`s read `r` (otherwise a real `0` store to a stack slot is
+    /// silently dropped, as happened to `Row::visit_map`'s `lat.disc` under
+    /// `PLIRON_CLIF_UNDEF=1 PLIRON_CLIF_UNDEF_SEAL=1`).
+    #[test]
+    fn x64_alt_zero_clears_uninit_for_subsequent_store() {
+        if std::env::var_os("PLIRON_CLIF_UNDEF_CHILD").is_none() {
+            let (ok, out) = run_sub("x64::x64_alt_zero_clears_uninit_for_subsequent_store", "1");
+            assert!(ok, "child failed:\n{out}");
+            return;
+        }
+        // Pressure GPRs with 16 live `i64` values across `block0 -> block1`
+        // so `regalloc2` assigns `undef.i64` and `iconst.i64 0` to overlapping
+        // GPRs and spills the real `0` via `Edit::Move` after `alt_zero`.
+        const SRC: &str = r#"
+function u0:0(i64) -> i64 {
+block0(v0: i64):
+    v1 = undef.i64
+    v2 = iconst.i64 0
+    v3 = load.i64 notrap v0+0
+    v4 = load.i64 notrap v0+8
+    v5 = load.i64 notrap v0+16
+    v6 = load.i64 notrap v0+24
+    v7 = load.i64 notrap v0+32
+    v8 = load.i64 notrap v0+40
+    v9 = load.i64 notrap v0+48
+    v10 = load.i64 notrap v0+56
+    v11 = load.i64 notrap v0+64
+    v12 = load.i64 notrap v0+72
+    v13 = load.i64 notrap v0+80
+    v14 = load.i64 notrap v0+88
+    v15 = load.i64 notrap v0+96
+    v16 = load.i64 notrap v0+104
+    v17 = load.i64 notrap v0+112
+    jump block1(v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17)
+block1(
+    v20: i64, v21: i64, v22: i64, v23: i64, v24: i64,
+    v25: i64, v26: i64, v27: i64, v28: i64, v29: i64,
+    v30: i64, v31: i64, v32: i64, v33: i64, v34: i64,
+    v35: i64, v36: i64
+):
+    store.i64 v21, v0+0
+    v40 = iadd v20, v21
+    v41 = iadd v22, v23
+    v42 = iadd v24, v25
+    v43 = iadd v26, v27
+    v44 = iadd v28, v29
+    v45 = iadd v30, v31
+    v46 = iadd v32, v33
+    v47 = iadd v34, v35
+    v48 = iadd v36, v40
+    v49 = iadd v41, v42
+    v50 = iadd v43, v44
+    v51 = iadd v45, v46
+    v52 = iadd v47, v48
+    v53 = iadd v49, v50
+    v54 = iadd v51, v52
+    v55 = iadd v53, v54
+    return v55
+}
+"#;
+        let (_len, dis) = compile(SRC);
+        // `v21` (the real `0`) must either be explicitly zeroed in `block0`
+        // (`gpr_zero`/`xorl`/`movl`) or folded into `movq $0x0, (%rdi)` in
+        // `block1` — never silently dropped.
+        let has_zero = dis
+            .lines()
+            .skip_while(|l| !l.trim().starts_with("block0:"))
+            .take_while(|l| !l.trim().starts_with("block1:"))
+            .any(|l| {
+                let m = l.trim().split_whitespace().next().unwrap_or("");
+                matches!(m, "gpr_zero" | "xorl" | "movl")
+            })
+            || dis.contains("movq $0x0, (%rdi)");
+        assert!(has_zero, "expected real zero for v21 (never dropped):\n{dis}");
+        assert!(
+            dis.contains("movq") && dis.contains("(%rdi)"),
+            "expected store of v21 in block1:\n{dis}"
+        );
+    }
 }

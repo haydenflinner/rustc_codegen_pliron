@@ -6947,6 +6947,17 @@ impl<I: VCodeInst> VCode<I> {
                                             PLIRON_KEEP_LEA.with(|c| c.set(false));
                                         }
                                     }
+                                    if uninit_elide {
+                                        for &d in &preg_ops[iix.index()].1 {
+                                            if let Some(rr) = d.to_real_reg() {
+                                                zclear_reg(
+                                                    PReg::from(rr),
+                                                    &mut uninit_gprs,
+                                                    &mut uninit_xmms,
+                                                );
+                                            }
+                                        }
+                                    }
                                     if zero_reuse && !skip_az {
                                         for &d in &preg_ops[iix.index()].1 {
                                             if let Some(rr) = d.to_real_reg() {
