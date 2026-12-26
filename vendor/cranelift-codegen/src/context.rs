@@ -344,6 +344,7 @@ impl Context {
         // (`amode_split`).
         if opt_level != OptLevel::None {
             self.exit_post();
+            self.load_interleave();
         }
         self.lastuse_schedule();
         if opt_level != OptLevel::None {
@@ -1268,6 +1269,226 @@ impl Context {
     /// copies elsewhere. Placed insts are frozen so cyclic operand
     /// sharing cannot oscillate; the move set and per-block budget keep
     /// the pass effectively linear.
+    /// PLIRON (`PLIRON_LOAD_INTERLEAVE=1`, opt-in): intra-block pure-op
+    /// interleaving across bunched side-effecting loads. Cranelift's egraph
+    /// elaborator emits all side-effecting skeleton ops (such as `read_volatile`
+    /// round-constant loads in unrolled SHA-512) back-to-back ahead of pure
+    /// computations that only reach a later store, making dozens of load
+    /// results live simultaneously across the entire block and forcing massive
+    /// stack spilling.
+    ///
+    /// In blocks with >= 16 loads where at least one load's earliest use is
+    /// separated from its load by >= 8 other pinned ops, this strictly O(N)
+    /// pass anchors direct pure consumers of pinned loads at their earliest
+    /// ready epoch (immediately after the latest load they depend on) and
+    /// schedules all other pure ops ALAP (`min_use`) so non-load chains (like
+    /// message-schedule words) and constants are never hoisted early. Every
+    /// pinned/side-effecting instruction stays in its exact original order.
+    fn load_interleave(&mut self) {
+        use crate::inst_predicates::is_pure_for_egraph;
+        use crate::ir::{Inst, ValueDef};
+        use crate::FxHashMap;
+        use alloc::vec;
+        use alloc::vec::Vec;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_LOAD_INTERLEAVE").as_deref() == Ok("1")) {
+            return;
+        }
+
+        let blocks: Vec<_> = self.func.layout.blocks().collect();
+        for block in blocks {
+            let insts: Vec<Inst> = self.func.layout.block_insts(block).collect();
+            let n = insts.len();
+            if n < 32 {
+                continue;
+            }
+            let mut is_pinned = vec![false; n];
+            let mut is_load = vec![false; n];
+            let mut epoch = vec![0usize; n]; // 1..=m for pinned ops
+            let mut m = 0usize;
+            let mut n_loads = 0usize;
+            for (k, &inst) in insts.iter().enumerate() {
+                if !is_pure_for_egraph(&self.func, inst) {
+                    m += 1;
+                    is_pinned[k] = true;
+                    epoch[k] = m;
+                    let op = self.func.dfg.insts[inst].opcode();
+                    if op.can_load() && !self.func.dfg.inst_results(inst).is_empty() {
+                        is_load[k] = true;
+                        n_loads += 1;
+                    }
+                }
+            }
+            if n_loads < 16 || m < 17 {
+                continue;
+            }
+            // Map in-block defining Inst -> index `0..n`.
+            let mut idx_of: FxHashMap<Inst, usize> =
+                FxHashMap::with_capacity_and_hasher(n, Default::default());
+            for (k, &inst) in insts.iter().enumerate() {
+                idx_of.insert(inst, k);
+            }
+            // Check whether loads are bunched ahead of their uses: count
+            // pinned ops between each load and its first in-block use.
+            let mut first_use_pinned = vec![usize::MAX; n];
+            let mut seen_pinned = 0usize;
+            let mut bunched = false;
+            for (k, &inst) in insts.iter().enumerate() {
+                if is_pinned[k] {
+                    seen_pinned += 1;
+                }
+                for a in self.func.dfg.inst_values(inst) {
+                    let a = self.func.dfg.resolve_aliases(a);
+                    if let ValueDef::Result(def, _) = self.func.dfg.value_def(a)
+                        && let Some(&dk) = idx_of.get(&def)
+                        && is_load[dk]
+                        && first_use_pinned[dk] == usize::MAX
+                    {
+                        first_use_pinned[dk] = seen_pinned;
+                        if seen_pinned.saturating_sub(epoch[dk]) >= 8 {
+                            bunched = true;
+                        }
+                    }
+                }
+            }
+            if !bunched {
+                continue;
+            }
+
+            // Forward pass: `earliest[k]` = max epoch of in-block operands
+            // (`epoch[k]` for pinned ops, `0` if no in-block operand depends
+            // on a pinned op). Also track `load_hop[k]` — distance (in pure
+            // ops) from a pinned load at `epoch == earliest[k]` (`0` for the
+            // load itself, `u8::MAX` if no operand comes from a pinned load at
+            // `earliest[k]`). Anchoring pure ops within a short hop radius
+            // (`<= 3`) consumes the load and retires short-lived intermediates
+            // (like SHA-512's `t1_r` shared by `a'_r` and `e'_r`) in the same
+            // epoch without pulling distant unrelated chains early.
+            let mut earliest = vec![0usize; n];
+            let mut load_hop = vec![u8::MAX; n];
+            for (k, &inst) in insts.iter().enumerate() {
+                if is_pinned[k] {
+                    earliest[k] = epoch[k];
+                    if is_load[k] {
+                        load_hop[k] = 0;
+                    }
+                    continue;
+                }
+                let mut e = 0usize;
+                for a in self.func.dfg.inst_values(inst) {
+                    let a = self.func.dfg.resolve_aliases(a);
+                    if let ValueDef::Result(def, _) = self.func.dfg.value_def(a)
+                        && let Some(&dk) = idx_of.get(&def)
+                    {
+                        e = e.max(earliest[dk]);
+                    }
+                }
+                earliest[k] = e;
+                if e > 0 {
+                    let mut best_hop = u8::MAX;
+                    for a in self.func.dfg.inst_values(inst) {
+                        let a = self.func.dfg.resolve_aliases(a);
+                        if let ValueDef::Result(def, _) = self.func.dfg.value_def(a)
+                            && let Some(&dk) = idx_of.get(&def)
+                            && earliest[dk] == e
+                            && load_hop[dk] < u8::MAX
+                        {
+                            best_hop = best_hop.min(load_hop[dk].saturating_add(1));
+                        }
+                    }
+                    load_hop[k] = best_hop;
+                }
+            }
+
+            // Track whether a pure inst has ONLY pinned users in this block
+            // (so address/compare producers stay glued immediately before
+            // their pinned consumer instead of pulling away).
+            let mut has_pure_user = vec![false; n];
+            let mut has_pinned_user = vec![false; n];
+            for (k, &inst) in insts.iter().enumerate() {
+                for a in self.func.dfg.inst_values(inst) {
+                    let a = self.func.dfg.resolve_aliases(a);
+                    if let ValueDef::Result(def, _) = self.func.dfg.value_def(a)
+                        && let Some(&dk) = idx_of.get(&def)
+                    {
+                        if is_pinned[k] {
+                            has_pinned_user[dk] = true;
+                        } else {
+                            has_pure_user[dk] = true;
+                        }
+                    }
+                }
+            }
+
+            // Backward pass: compute `target[k]` bucket in `0..=m - 1` for
+            // every pure op (bucket `0` = before pinned #1; bucket `b` for
+            // `1 <= b < m` = after pinned #`b` and before pinned #`b + 1`).
+            // Pinned ops stay fixed at their epoch `1..=m`.
+            let last_bucket = m - 1;
+            let mut min_use = vec![last_bucket; n];
+            let mut target = vec![last_bucket; n];
+            for k in (0..n).rev() {
+                let my_target = if is_pinned[k] {
+                    // A pinned op #e requires its operands before epoch e,
+                    // i.e. in bucket <= e - 1.
+                    epoch[k] - 1
+                } else {
+                    let mu = min_use[k];
+                    let only_pinned_users = has_pinned_user[k] && !has_pure_user[k];
+                    let anchor = load_hop[k] == 1
+                        || (load_hop[k] <= 3 && mu.saturating_sub(earliest[k]) <= 6);
+                    let t = if anchor && !only_pinned_users {
+                        earliest[k].min(mu)
+                    } else {
+                        mu
+                    };
+                    debug_assert!(t >= earliest[k] && t <= last_bucket);
+                    target[k] = t;
+                    t
+                };
+                for a in self.func.dfg.inst_values(insts[k]) {
+                    let a = self.func.dfg.resolve_aliases(a);
+                    if let ValueDef::Result(def, _) = self.func.dfg.value_def(a)
+                        && let Some(&dk) = idx_of.get(&def)
+                        && !is_pinned[dk]
+                        && my_target < min_use[dk]
+                    {
+                        min_use[dk] = my_target;
+                    }
+                }
+            }
+
+            // Bucket emission: bucket 0, then (pinned #1, bucket 1), ...,
+            // (pinned #m-1, bucket m-1), pinned #m (terminator).
+            let mut buckets: Vec<Vec<Inst>> = vec![Vec::new(); m];
+            let mut pinned_insts: Vec<Inst> = Vec::with_capacity(m);
+            for (k, &inst) in insts.iter().enumerate() {
+                if is_pinned[k] {
+                    pinned_insts.push(inst);
+                } else {
+                    buckets[target[k]].push(inst);
+                }
+            }
+
+            let mut new_order: Vec<Inst> = Vec::with_capacity(n);
+            for b in 0..m {
+                new_order.extend_from_slice(&buckets[b]);
+                new_order.push(pinned_insts[b]);
+            }
+            debug_assert_eq!(new_order.len(), n);
+            if new_order == insts {
+                continue;
+            }
+            for &inst in &insts {
+                self.func.layout.remove_inst(inst);
+            }
+            for &inst in &new_order {
+                self.func.layout.append_inst(inst, block);
+            }
+        }
+    }
+
     fn lastuse_schedule(&mut self) {
         use crate::inst_predicates::is_pure_for_egraph;
         use crate::ir::{Inst, Opcode, Value};

@@ -6237,3 +6237,18 @@ vector `bxor` muxes fold to `bitselect` (1 `bsl`). Test
 (`-5.41M` insns, 80/80 SHA-512 rounds at exact arithmetic parity with LLVM),
 8/8 popular crates flat or better, checksums equal, smoke+std 8,581 fns 0 bad
 under `PLIRON_VERIFY=full`.
+
+### `PLIRON_LOAD_INTERLEAVE`: intra-block pure-op interleaving across bunched loads
+
+`context.rs` (`Context::load_interleave`, called right before
+`lastuse_schedule`). Cranelift's egraph elaborator emits all side-effecting
+skeleton ops (e.g., 80 `read_volatile` round-constant loads in unrolled
+SHA-512) back-to-back ahead of pure computations that only feed trailing
+stores, making dozens of load results live simultaneously across the entire
+block and forcing heavy stack spilling. Under `PLIRON_LOAD_INTERLEAVE=1`
+(opt-in, keyed in `stepcache.rs::VENDOR_KNOBS`), in blocks with `>= 16` loads
+where a load's first use sits past `>= 8` other pinned ops, a strictly linear
+`O(N)` pass anchors direct pure consumers of pinned loads at their earliest
+ready epoch and schedules all other pure ops ALAP (`min_use`) while keeping
+every pinned instruction in its exact original order. Test
+`pliron-clif-opt/tests/load_interleave.rs`.
