@@ -5983,3 +5983,27 @@ search loop (`searcher_kind_neon`): 13 -> 10 instructions a byte, arrow exact
 held-out within 6k. Test `pliron-clif-opt/tests/aarch64_elabkeep_exact.rs`.
 Default on for an AArch64 build since 2026-12-25 (`=0` off, `=1` any
 target; x86-64 not measured).
+
+## `PLIRON_AMODESHARE_ISHL`: share `iadd(base, ishl(i, k))` across offsets (2026-12-26)
+
+`machinst/lower.rs` (`Lower::amode_share_ishl_ok`), `isa/aarch64/lower/isle.rs`
+(`amode_share_ok_ty`), `isa/aarch64/inst.isle` (rules 9/10). When a multi-use
+`iadd(base, ishl(i, k))` has a single-use shift whose scale `1 << k` does not
+match the access width (e.g. a 16-byte struct element accessed at offsets 0, 4,
+and 8), decomposing the offset-0 access emits a standalone `lsl` even though
+the other accesses already materialized `base + (i << k)`. Test
+`pliron-clif-opt/tests/aarch64_amodeshare_ishl.rs`. On `ripgrep` exact
+callgrind: `594.16M -> 584.94M` (`-9.22M`, `1.0586x -> 1.0422x`). Opt-in
+(`PLIRON_AMODESHARE_ISHL=1`).
+
+## `PLIRON_A64_POPCNT_VEC`: keep `popcnt.i64` of vector lane-0 extract in NEON (2026-12-26)
+
+`isa/aarch64/lower.isle` (rules 10–14 under `popcnt_64`),
+`isa/aarch64/lower/isle.rs` (`pliron_a64_popcnt_vec`, `u64_repeating_byte_imm`).
+Keeps `popcnt.i64` of a vector lane-0 extract (optionally masked by a uniform
+repeating byte, including the `vshrn_n_u16(..., 4)` movemask form used by
+`memchr`) inside NEON (`and v.8b; cnt; addv; umov`) instead of bouncing
+`mov x, v.d[0]; and; fmov d, x; cnt; addv; umov`. Test
+`pliron-clif-opt/tests/aarch64_popcnt_vec.rs`. On `ripgrep` exact callgrind:
+`grep_searcher::lines::count` `9.95M -> 9.29M` (`-0.66M`). Opt-in
+(`PLIRON_A64_POPCNT_VEC=1`).

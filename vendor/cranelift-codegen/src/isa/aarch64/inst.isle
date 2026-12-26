@@ -4820,6 +4820,8 @@
 ;; Opt-in: `PLIRON_AMODESHARE=1` enables.
 (decl pure amode_share_ok (Value) bool)
 (extern constructor amode_share_ok amode_share_ok)
+(decl pure amode_share_ok_ty (Value Type) bool)
+(extern constructor amode_share_ok_ty amode_share_ok_ty)
 
 ;; PLIRON (`PLIRON_AMODEMAT`, default on, `=0` off): the `iadd`/`isub` behind a
 ;; load/store base materializes anyway (a non-amode use forces its
@@ -4831,11 +4833,11 @@
 (extern constructor amode_no_fold_imm amode_no_fold_imm)
 
 (rule 9 (amode_no_more_iconst ty v @ (iadd _ _ _) offset)
-        (if-let true (amode_share_ok v))
+        (if-let true (amode_share_ok_ty v ty))
         (if-let uimm12 (uimm12_scaled_from_i64 offset ty))
         (AMode.UnsignedOffset v uimm12))
 (rule 10 (amode_no_more_iconst ty v @ (iadd _ _ _) offset)
-         (if-let true (amode_share_ok v))
+         (if-let true (amode_share_ok_ty v ty))
          (if-let simm9 (simm9_from_i64 offset))
          (AMode.Unscaled v simm9))
 

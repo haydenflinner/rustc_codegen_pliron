@@ -2877,6 +2877,59 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         self.value_max_pressure[val] <= max
     }
 
+    /// PLIRON (`PLIRON_AMODESHARE_ISHL=1`, opt-in): a multi-use
+    /// `iadd(base, ishl(i, k))` where `ishl` has no other use and
+    /// `1 << k != access_bytes` cannot fold the shift into an AArch64
+    /// `RegScaled` addressing mode; decomposing it emits a standalone
+    /// `lsl` even when another access at a non-zero offset already
+    /// materialized `base + (i << k)`.
+    pub fn amode_share_ishl_ok(&self, val: Value, access_bytes: u32) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_AMODESHARE_ISHL").as_deref() == Ok("1")) {
+            return false;
+        }
+        if self.value_ir_uses[val] != ValueUseState::Multiple || self.value_direct_uses[val] <= 1 {
+            return false;
+        }
+        let ValueDef::Result(inst, _) = self.f.dfg.value_def(val) else {
+            return false;
+        };
+        let crate::ir::InstructionData::Binary {
+            opcode: crate::ir::Opcode::Iadd,
+            args,
+        } = self.f.dfg.insts[inst]
+        else {
+            return false;
+        };
+        args.iter().any(|&a| {
+            if self.value_direct_uses[a] != 1 {
+                return false;
+            }
+            let ValueDef::Result(ai, _) = self.f.dfg.value_def(a) else {
+                return false;
+            };
+            let crate::ir::InstructionData::Binary {
+                opcode: crate::ir::Opcode::Ishl,
+                args: [_, sh],
+            } = self.f.dfg.insts[ai]
+            else {
+                return false;
+            };
+            let ValueDef::Result(si, _) = self.f.dfg.value_def(sh) else {
+                return false;
+            };
+            let crate::ir::InstructionData::UnaryImm {
+                opcode: crate::ir::Opcode::Iconst,
+                imm,
+            } = self.f.dfg.insts[si]
+            else {
+                return false;
+            };
+            let k = imm.bits() & 63;
+            k > 0 && (k >= 5 || (1u32 << k) != access_bytes)
+        })
+    }
+
     /// PLIRON: does `val` have a use that cannot fold into a memory
     /// addressing mode (an arithmetic/branch/compare operand, or the
     /// stored value rather than the address)? Such a value materializes

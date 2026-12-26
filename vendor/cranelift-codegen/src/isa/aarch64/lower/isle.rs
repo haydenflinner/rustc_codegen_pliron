@@ -2469,6 +2469,29 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
             && self.lower_ctx.amode_shareable(val)
     }
 
+    fn amode_share_ok_ty(&mut self, val: Value, ty: Type) -> bool {
+        self.amode_share_ok(val) || self.lower_ctx.amode_share_ishl_ok(val, ty.bytes())
+    }
+
+    /// PLIRON (`PLIRON_A64_POPCNT_VEC=1`, opt-in): keep `popcnt.i64` of a
+    /// vector lane-0 extract (or uniform-byte mask of one) in NEON instead
+    /// of bouncing `mov x, v.d[0]; and; fmov d, x; cnt; addv; umov`.
+    fn pliron_a64_popcnt_vec(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_POPCNT_VEC").as_deref() == Ok("1"))
+    }
+
+    /// PLIRON: if `k` is a single byte repeated across all 8 lanes, return
+    /// its `ASIMDMovModImm` (`movi v.8b, #b`).
+    fn u64_repeating_byte_imm(&mut self, k: u64) -> Option<ASIMDMovModImm> {
+        let b = k & 0xff;
+        if b.wrapping_mul(0x0101_0101_0101_0101) == k {
+            ASIMDMovModImm::maybe_from_u64(b, ScalarSize::Size8)
+        } else {
+            None
+        }
+    }
+
     /// PLIRON (`PLIRON_AMODEMAT`, default on, `=0` off): the `iadd`/`isub` behind a
     /// load/store base materializes in a register anyway — a non-amode
     /// use (compare, branch argument, arithmetic) forces it — so folding
