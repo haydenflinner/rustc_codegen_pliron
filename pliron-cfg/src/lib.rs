@@ -66,6 +66,20 @@ pub const DEFAULT_ON: &[&str] = &[
     "PLIRON_AMODESHARE_ISHL",
     "PLIRON_A64_POPCNT_VEC",
     "PLIRON_COLDSTORE_EARLY",
+    // 2026-12-26 (`docs/history/2026-12-26-cubecl-throughput.md`): native
+    // aarch64 `fminnm`/`fmaxnm` (`a64_fminnm`/`a64_fmaxnm` CLIF ops) for
+    // `llvm.minnum`/`llvm.maxnum` (bare single instruction, IEEE 754-2008) and
+    // `llvm.minimumnum`/`llvm.maximumnum` (`fminnm v,v` sNaN quietening +
+    // `fminnm`/`fmaxnm`, IEEE 754-2019, Rust `f32::min`/`f32::max`), plus
+    // `PLIRON_VSPLAT` direct native-width vector splat + cast commutation
+    // (`cast(vsplat(s)) -> vsplat(cast(s))`) and post-SROA lane folding.
+    // CubeCL f16 GEMM 2.0x -> ~1.00x (fcvt 20-26 -> 0), max_pool2d_forward
+    // 1.65x -> 1.08x (d1e6144e 643 -> 407 insns, 44bf94e7 569 -> 371 insns),
+    // 348-kernel obj size 1.45x -> 1.35x; popular crates (image, csv,
+    // httparse, zstd, sha2, blake3) flat (image -0.24%); smoke corpus 4,790
+    // fns 0 bad; cubecl-cpu 1068/1068 both paths. Off switches: `=0` each.
+    "PLIRON_A64_FMINMAXNM",
+    "PLIRON_VSPLAT",
     // 2026-12-25 (`docs/history/2026-12-25-xdedup.md`): survivor-aware
     // per-CGU inline copy dedup on ELF and Mach-O (scoped off Windows/COFF
     // and wasm). Freezes candidate ABI/spec in stage A, elects the lowest
