@@ -3643,6 +3643,17 @@ fn s_lowbit(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+// Hacker's Delight §5-1 Kernighan popcount loop `while x != 0 { x &= x - 1;
+// c += 1 }` -> `c0 + popcnt(x0)` (with zero-trip `select` on unguarded
+// rotated loops). Disjoint from `lowbit` (which requires `urem`/`srem`).
+fn s_popcntloop(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = popcntloop::run(&mut p.clctx.func, an);
+    if k > 0 && p.dump {
+        p.dump("popcntloop");
+    }
+    k
+}
+
 // A second ifconv round: loadfwd/egraph dedup re-loaded predicate
 // operands that made jumpthread's arm blocks non-pure, leaving
 // `filter(pred)` range-check diamonds folded only now that they're
@@ -6837,6 +6848,13 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         .creates_all(),
         step("lowbit", "lowbit", Gate::Env("PLIRON_LOWBIT"), s_lowbit)
             .needs(shape::LOOPS | shape::DIVREM),
+        step(
+            "popcntloop",
+            "popcntloop",
+            Gate::OptIn("PLIRON_POPCNT_LOOP"),
+            s_popcntloop,
+        )
+        .needs(shape::LOOPS),
         // `rangefold` ahead of `ifconv2` (opt-in): `char::is_alphabetic`'s
         // `'a'..='z' | 'A'..='Z'` is still the four-branch chain with one
         // hit and one miss edge here; `ifconv2` turns the second interval
