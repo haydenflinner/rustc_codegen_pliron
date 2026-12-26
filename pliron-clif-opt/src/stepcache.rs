@@ -2195,6 +2195,7 @@ pub const VENDOR_KNOBS: &[&str] = &[
     "PLIRON_X64_CONST_EDGE",
     "PLIRON_X64_EXIT_CONST",
     "PLIRON_X64_MULHILO",
+    "PLIRON_XORSEL",
     "PLIRON_XREDUCE",
 ];
 

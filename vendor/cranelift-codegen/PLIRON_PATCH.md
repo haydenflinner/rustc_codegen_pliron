@@ -5938,6 +5938,16 @@ would shift into the result. Dispatching from the base cases guarantees
 5 -> 4 (-1), `hd_avg_ceil_u64` 5 -> 4 (-1) — all 5 at LLVM parity;
 `appbench-ext` `lz4_roundtrip` 1.087x -> 1.086x, `chacha_arx` 1.012x -> 1.012x.
 
+## Branchless XOR-mask select (2026-12-26, `PLIRON_XORSEL`)
+
+`opts/pliron.isle` (`pliron_bool_mask_cond`, 8 symmetric `bxor`/`band` rules),
+`opts.rs` (`pliron_xorsel_on`). Folds HD §2-12's `y ^ ((x ^ y) & -cond)` to
+`select(cond, x, y)` for scalar integer types (`i8..=i64`) when `cond` is a
+0/1 `icmp` (`ineg(uextend(icmp))`, `ineg(icmp)` for `i8`, or `bmask(icmp)`).
+Existing `selects.isle` rules then immediately collapse `hd_min_hack` and
+`hd_max_hack_u64` to `smin`/`umax`. Keyed in `stepcache.rs::VENDOR_KNOBS`.
+Test `pliron-clif-opt/tests/xorsel.rs`. Opt-in (`PLIRON_XORSEL=1`).
+
 ### `PLIRON_ELABKEEP_EXACT`: `ELABKEEP`'s operand rule by loops, not blocks
 
 `egraph/elaborate.rs` (`UseBlocks`, `elab_keep_exact_on`), `egraph/mod.rs`
