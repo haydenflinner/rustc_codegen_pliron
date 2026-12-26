@@ -6219,3 +6219,16 @@ GVN hits bump `orig_use_count[orig_result]` to at least `2`. Test
 `1.2601x -> 1.0777x` (`-39.65M` insns), 9/9 popular crates flat or better
 (`csv` `-0.55%`, `zstd` `-0.25%`), checksums equal, smoke+std 8,581 fns 0 bad
 under `PLIRON_VERIFY=full`.
+
+### `PLIRON_BITMUX`: fold bitwise mux `(c & x) ^ (~c & y)` / `(c & x) | (~c & y)`
+
+`opts/pliron.isle` (`pliron_bitmux_on`, 16 scalar mux rules, 8 `ty_vec128`
+`bxor`->`bitselect` rules, and 3 missing operand orders of `(z & x) ^ (z & y) -> z & (x ^ y)`),
+`opts.rs` (`pliron_bitmux_on`). Upstream `bitops.isle:694` rewrites
+`(~c & y) ^ z -> (c & y) ^ (z ^ y)` at equal egraph cost (12 vs 12), turning
+3-insn bitwise muxes like SHA-256/SHA-512 `ch(e, f, g) = (e & f) ^ (~e & g)`
+into 4 machine instructions (`and, and, eor, eor`) on 71/80 SHA-512 rounds.
+Under `PLIRON_BITMUX=1` (opt-in, keyed in `stepcache.rs::VENDOR_KNOBS`),
+scalar bitwise muxes fold non-subsumingly to `((x ^ y) & c) ^ y` (3 ops,
+cost 9 < 12, 1 fewer live temp register on every target), and 128-bit vector
+`bxor` muxes fold to `bitselect` (1 `bsl`). Test `pliron-clif-opt/tests/bitmux.rs`.
