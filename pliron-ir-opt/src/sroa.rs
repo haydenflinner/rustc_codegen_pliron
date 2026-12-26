@@ -319,6 +319,18 @@ thread_local! {
     static TEST_PINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// `Some(on)` overrides the environment, `None` reads it (tests).
     static TEST_PERSLICE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// `Some(on)` overrides the environment, `None` reads it (tests).
+    static TEST_CALLREAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `PLIRON_SROA_CALLREAD` (opt-in): do not mark a pinned slice `syncable`
+/// when no access in the function directly reads it — promoting a store-only
+/// call-pinned slice moves initialization stores into per-call writebacks,
+/// adds post-call reloads, and extends live ranges across loops.
+fn sroa_callread() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| crate::env_is("PLIRON_SROA_CALLREAD", "1"));
+    TEST_CALLREAD.with(|c| c.get()).unwrap_or(*ON)
 }
 
 /// `PLIRON_SROA_PERSLICE=1` (opt-in): per-slice passthrough discrimination —
@@ -1647,9 +1659,53 @@ fn split(
     {
         bad.iter_mut().for_each(|b| *b = true);
     }
-    let syncable: Vec<bool> = (0..sl.len())
+    let mut syncable: Vec<bool> = (0..sl.len())
         .map(|i| sl[i].pinned && covered[i] && !bad[i])
         .collect();
+    // `PLIRON_SROA_CALLREAD`: a pinned slice with zero direct reads in the
+    // function (only stores/copies-in/memsets plus nonretaining calls) gains
+    // nothing from `syncable` promotion: promoting deletes once-per-entry
+    // initialization stores and replaces them with writebacks before every
+    // call, post-call reloads, and long-lived SSA values carried across
+    // loops (e.g. a Rust `FnMut` closure environment of `&mut` captures in
+    // `pulldown_cmark::FirstPass::parse_line`).
+    if sroa_callread() && syncable.iter().any(|&x| x) {
+        let mut has_read = vec![false; sl.len()];
+        for x in &acc {
+            let (xoff, xn) = match x.kind {
+                Kind::Load => (
+                    x.off,
+                    access_ty(ctx, x).map(|t| size_align(ctx, t).0).unwrap_or(size),
+                ),
+                Kind::Copy { dst: false, n } => (x.off, n),
+                Kind::Escape { .. } => (0, size),
+                // A sub-slice store rewrites as a read-modify-write.
+                Kind::Store => {
+                    let n = access_ty(ctx, x).map(|t| size_align(ctx, t).0).unwrap_or(size);
+                    for (i, s) in sl.iter().enumerate() {
+                        if x.off < s.off + s.size
+                            && s.off < x.off + n
+                            && (x.off != s.off || n != s.size)
+                        {
+                            has_read[i] = true;
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            for (i, s) in sl.iter().enumerate() {
+                if xoff < s.off + s.size && s.off < xoff + xn {
+                    has_read[i] = true;
+                }
+            }
+        }
+        for i in 0..sl.len() {
+            if !has_read[i] {
+                syncable[i] = false;
+            }
+        }
+    }
     // `PLIRON_SROA_PINWHOLE` (default on since 2026-11-13; `=0` off): an aggregate a call fills in and
     // the function then moves whole stays whole. Every slice is pinned
     // under a syncable call operand (an `sret` temporary), some `memcpy`
@@ -4006,5 +4062,103 @@ builtin.module @m {
         // Power-of-two i64 behavior is unchanged regardless of subint_npot.
         assert!(subint_fits(&ctx, i64t, 0, 8, i8t, 7, 1, false));
         assert!(subint_fits(&ctx, i64t, 0, 8, i8t, 7, 1, true));
+    }
+
+    /// `PLIRON_SROA_CALLREAD`: a pinned slice with zero direct reads stays
+    /// memory-resident in `pin_a` instead of promoting with per-call
+    /// writebacks and reloads; a sibling pinned slice that IS directly read
+    /// still promotes.
+    #[test]
+    fn sroa_callread_skips_store_only_pin() {
+        let run_case = |callread: bool, with_load: bool| -> (usize, usize) {
+            let load_ir = if with_load {
+                "    r = llvm.load p : builtin.integer i64;\n    llvm.return r\n"
+            } else {
+                "    llvm.return c0\n"
+            };
+            // Call inside a loop so `p` is live across iterations (`Kind::Pin`,
+            // not a last-use `Kind::Escape` copy).
+            let input = format!(
+                "builtin.module @m {{\n^block_0_0():\n  llvm.func @t: llvm.func <builtin.integer i64 (builtin.integer i1) variadic = false> [] {{\n  ^entry(cond : builtin.integer i1):\n    one = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;\n    p = llvm.alloca [builtin.integer i8 x one] : llvm.ptr (0);\n    off8 = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;\n    p8 = llvm.gep <builtin.integer i8> (p, off8)[OperandIdx(1)] : llvm.ptr (0);\n    c0 = llvm.constant <builtin.integer <11: i64>> : builtin.integer i64;\n    c1 = llvm.constant <builtin.integer <22: i64>> : builtin.integer i64;\n    llvm.store *p <- c0;\n    llvm.store *p8 <- c1;\n    llvm.br ^loop()\n  ^loop():\n    c = llvm.call @ext (p) : llvm.func <llvm.void (llvm.ptr (0)) variadic = false>;\n    llvm.cond_br if cond ^loop() else ^exit()\n  ^exit():\n{load_ir}  }}\n}}\n"
+            );
+            let ctx = &mut Context::new();
+            let st = &mut State::default();
+            let op = parse_from_str(spaced(Operation::top_level_parser()), ctx, &input)
+                .expect("parse");
+            let mop = Operation::get_op::<ModuleOp>(op, ctx).unwrap();
+            let f = blocks(ctx, mop.get_operation())
+                .into_iter()
+                .flat_map(|b| ops(ctx, b))
+                .find(|&o| Operation::is_op::<FuncOp>(o, ctx))
+                .unwrap();
+            let mut alloca_op = None;
+            let mut call_ops = Vec::new();
+            for b in blocks(ctx, f) {
+                for o in ops(ctx, b) {
+                    if Operation::is_op::<AllocaOp>(o, ctx) {
+                        st.allocas.insert(o.deref(ctx).get_result(ctx, 0), (16, 8));
+                        alloca_op = Some(o);
+                    }
+                    if Operation::is_op::<GetElementPtrOp>(o, ctx) {
+                        st.consts.insert(o.deref(ctx).get_operand(ctx, 1), ConstVal::Bits(8));
+                    }
+                    if Operation::get_op::<CallOp>(o, ctx).is_some() {
+                        call_ops.push(o);
+                    }
+                }
+            }
+            let fty = FuncType::get(
+                ctx,
+                VoidType::get(ctx).into(),
+                vec![PointerType::get(ctx, 0).into()],
+                false,
+            );
+            st.ident_to_sym.insert("ext".to_string(), "ext".to_string());
+            st.nocapture.insert("ext".to_string(), [0].into_iter().collect());
+            for call_op in call_ops {
+                st.calls.insert(
+                    call_op,
+                    crate::state::CallInfo {
+                        fn_ty: fty.into(),
+                        exts: crate::state::Exts::default(),
+                        foreign: false,
+                        cc: None,
+                        tail: false,
+                        nocap: None,
+                        sret_nocap: false,
+                        arg_extent: Some(vec![(16, 8)].into_boxed_slice()),
+                        arg_noalias: None,
+                        arg_byval_ro: None,
+                        arg_ro: None,
+                        bb: false,
+                        callee: Some("ext".to_string()),
+                        noret: false,
+                    },
+                );
+            }
+            let (mut made, mut dirty, mut ld) = (Vec::new(), false, SplitDom::default());
+            TEST_CALLREAD.with(|c| c.set(Some(callread)));
+            assert!(split(ctx, st, alloca_op.unwrap(), &mut made, &mut dirty, &mut ld));
+            TEST_CALLREAD.with(|c| c.set(None));
+            let loads = blocks(ctx, f)
+                .into_iter()
+                .flat_map(|b| ops(ctx, b))
+                .filter(|&o| Operation::is_op::<LoadOp>(o, ctx))
+                .count();
+            (st.promoted.len(), loads)
+        };
+
+        // Store-only pinned alloca: off promotes both slices (with 4 sync loads);
+        // on promotes 0 slices and emits 0 loads.
+        let (prom_off, loads_off) = run_case(false, false);
+        assert_eq!(prom_off, 2, "without CALLREAD both store-only slices promote");
+        assert!(loads_off >= 4, "without CALLREAD sync inserts writeback+reload loads");
+        let (prom_on, loads_on) = run_case(true, false);
+        assert_eq!(prom_on, 0, "with CALLREAD store-only slices stay in pin_a");
+        assert_eq!(loads_on, 0, "with CALLREAD zero sync loads are emitted");
+
+        // Mixed alloca (field 0 read, field 1 store-only): only field 0 promotes.
+        let (prom_mixed, _) = run_case(true, true);
+        assert_eq!(prom_mixed, 1, "only the directly-read slice promotes");
     }
 }

@@ -5007,6 +5007,20 @@ fn s_loadfwd2(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+/// Post-`egraph2` load forwarding (`PLIRON_LOADFWD3`): forwards duplicate
+/// loads exposed once `egraph2` GVN-merges addresses. Under
+/// `PLIRON_LOADFWD3_NOPRE=1` (opt-in), disables the redundant 3rd `LOADPRE`
+/// hoisting pass so post-`egraph2` forwarding keeps duplicate-load wins
+/// without hoisting loads across blocks/loops (which breaks x86-64 RMW
+/// `inc [mem]` in `csv::Writer::delimiter` and raises spills).
+fn s_loadfwd3(p: &mut Pipe, an: &mut Analysis) -> usize {
+    if pliron_cfg::env_is("PLIRON_LOADFWD3_NOPRE", "1") {
+        loadfwd::without_pre(|| s_loadfwd2(p, an))
+    } else {
+        s_loadfwd2(p, an)
+    }
+}
+
 /// Does `func` store a vector into an explicit stack slot and later load
 /// a vector from the same slot? This is the memory round-trip LLVM's
 /// memcpyopt removes in the NEON memchr fast paths: the early loadfwd
@@ -7984,12 +7998,14 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
         },
-        // `PLIRON_LOADFWD3` (opt-in): post-`egraph2` load forwarding. `egraph2`
-        // GVN-merges address expressions that were distinct before `slotprom`/
-        // `jumpthread` (e.g. `lol_html` `tag_name_state` / `tag_open_state`
-        // `load.i8 v29` + `uload8.i64 v29`), exposing duplicate byte reloads
-        // that earlier `loadfwd`/`loadfwd2` could not match.
-        step("loadfwd3", "loadfwd2", Gate::OptIn("PLIRON_LOADFWD3"), s_loadfwd2)
+        // `PLIRON_LOADFWD3`: post-`egraph2` load forwarding (default on via
+        // `DEFAULT_ON`, `=0` off; `PLIRON_LOADFWD3_NOPRE=1` skips the 3rd
+        // `LOADPRE` hoisting pass). `egraph2` GVN-merges address expressions
+        // that were distinct before `slotprom`/`jumpthread` (e.g. `lol_html`
+        // `tag_name_state` / `tag_open_state` `load.i8 v29` + `uload8.i64 v29`),
+        // exposing duplicate byte reloads that earlier `loadfwd`/`loadfwd2`
+        // could not match.
+        step("loadfwd3", "loadfwd2", Gate::OptIn("PLIRON_LOADFWD3"), s_loadfwd3)
             .needs(shape::LOAD),
         // Dual of `unreach::phicmp`: reconstruct `icmp cc, lhs, p_m (+ off)`
         // directly before `brif` uses when an `i8` block param receives

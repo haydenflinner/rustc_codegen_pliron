@@ -2736,6 +2736,20 @@ pub fn scoped_prerun<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Run `f` (`loadfwd::run_deref`) with the load-PRE hoisting phase disabled,
+/// performing only availability-based forwarding (`PLIRON_LOADFWD3_NOPRE=1`).
+pub fn without_pre<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NO_PRE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = NO_PRE.with(|c| c.replace(true));
+    let _r = Reset(prev);
+    f()
+}
+
 /// The scoped-noalias candidates of a freshly lowered function: each
 /// `scoped_na` value that is a non-entry block param, with its block's
 /// lowering-time region. Taken before any pass runs — later `scoped_na`

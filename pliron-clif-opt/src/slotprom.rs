@@ -714,6 +714,7 @@ fn run_lt_inner(
     // A byte range partially overlapped by another access stays on memory
     // (its bytes are still read/written through the slot), as do ranges
     // touched by narrow ops or with mixed types.
+    let callread = pliron_cfg::env_is("PLIRON_SLOTPROM_CALLREAD", "1");
     let mut fields: Vec<Field> = Vec::new();
     let mut slot_accs: FxHashMap<StackSlot, usize> = FxHashMap::default();
     for (slot, list) in &accs {
@@ -761,12 +762,30 @@ fn run_lt_inner(
                 good = false;
             }
             if good && let Some(ty) = ty {
-                fields.push(Field {
+                let f = Field {
                     slot: *slot,
                     off,
                     bytes,
                     ty,
-                });
+                };
+                // `PLIRON_SLOTPROM_CALLREAD`: a store-only field (zero direct
+                // loads in the function) reached by a bounded (`nocap`) call
+                // gains nothing from promotion — promoting only sinks entry
+                // initialization stores into writebacks before every call,
+                // adds post-call reloads, and pins field values in registers
+                // across loops (e.g. a Rust `FnMut` closure environment).
+                if callread {
+                    let has_load = list
+                        .iter()
+                        .any(|a| a.load && a.off < off + bytes && off < a.off + a.bytes);
+                    let call_reached = sync_calls.get(slot).is_some_and(|cs| {
+                        cs.iter().any(|&(_, coff, ext)| covers(&f, coff, ext))
+                    });
+                    if !has_load && call_reached {
+                        continue;
+                    }
+                }
+                fields.push(f);
             }
         }
     }
