@@ -100,6 +100,7 @@ pub mod loopdel;
 pub mod loopversion;
 pub mod loopidiom;
 pub mod lowbit;
+pub mod ctzclzloop;
 pub mod popcntloop;
 pub mod popcntswar;
 pub mod loopplace;

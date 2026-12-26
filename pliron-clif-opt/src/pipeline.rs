@@ -3668,6 +3668,16 @@ fn s_popcntswar(p: &mut Pipe, _an: &mut Analysis) -> usize {
     k
 }
 
+// Hacker's Delight §5-3 / §5-4 `clz`/`ctz` loop idioms -> `clz`/`ctz` when
+// nonzero (and initial bit-0/MSB guard for rotated forms) is proven on entry.
+fn s_ctzclzloop(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = ctzclzloop::run(&mut p.clctx.func, an);
+    if k > 0 && p.dump {
+        p.dump("ctzclzloop");
+    }
+    k
+}
+
 // A second ifconv round: loadfwd/egraph dedup re-loaded predicate
 // operands that made jumpthread's arm blocks non-pure, leaving
 // `filter(pred)` range-check diamonds folded only now that they're
@@ -6828,6 +6838,15 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             alloc_site: std::sync::OnceLock::new(),
         },
         // `prev` seed materialization emits loads.
+        // Run before `indvars`/`licm`, which otherwise pipeline `x << 1` in
+        // `clz` loops into chained `imul 2` block params.
+        step(
+            "ctzclzloop",
+            "ctzclzloop",
+            Gate::OptIn("PLIRON_CTZCLZ_LOOP"),
+            s_ctzclzloop,
+        )
+        .needs(shape::LOOPS),
         cstep("indvars", "indvars", Gate::Flag(FlagId::Indvars), s_indvars)
             .needs(shape::LOOPS)
             .creates_all(),
