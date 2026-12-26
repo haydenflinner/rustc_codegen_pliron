@@ -940,10 +940,19 @@ impl<'a> EgraphPass<'a> {
                         lp = self.loop_analysis.loop_parent(l);
                     }
                 }
+                // PLIRON_ELABKEEP_EXACT: the innermost loop of this block,
+                // by its header (nothing outside every loop).
+                let hdr = if elaborate::elab_keep_exact_on() {
+                    self.loop_analysis
+                        .innermost_loop(block)
+                        .map(|l| self.loop_analysis.loop_header(l))
+                } else {
+                    None
+                };
                 for inst in self.func.layout.block_insts(block) {
                     for v in self.func.dfg.inst_values(inst) {
                         let v = self.func.dfg.resolve_aliases(v);
-                        self.use_blocks[v].add(block);
+                        self.use_blocks[v].add(block, hdr);
                     }
                 }
             }

@@ -1159,6 +1159,19 @@ time, memory, code size, stack frames) in ~20 min and writes
   rematerialized base folds there: `[rsp + i*8 + off]`). Test
   `aarch64_remat_saddr_idx.rs`; `docs/history/2026-12-25-tokio-undefmemset.md`
   §16.
+- `PLIRON_ELABKEEP_EXACT` (vendored elaborator, opt-in, 2026-12-25) —
+  `ELABKEEP`'s operand rule (keep a pipeline hoist unless every operand is
+  used in the loop anyway) reads the loops of an operand's uses instead of
+  its first three use blocks: past three blocks a value counted as used in
+  every loop, so a function argument read all over the function had licm's
+  hoisted `load readonly can_move` of it, and sums of it, sunk back into the
+  loop by the late egraph and the compile path (memchr's Rabin-Karp loop:
+  `self.hash_2pow` reloaded and `hend - nlen` rebuilt per byte, 13 -> 10
+  instructions). Outermost loops only: kept out of an inner loop a value
+  runs per outer trip (regex's one-trip varint loop: `exec_byte` +6% with
+  every loop). arrow exact 1.2984x -> 1.2667x; the other popular crates
+  equal, held-out within 6k. Test `aarch64_elabkeep_exact.rs`;
+  `docs/history/2026-12-25-arrow-attrib.md`.
 - `PLIRON_IDIOM_PASSTHRU`, `PLIRON_INLINE_LEAN_WARM` (default on for an
   aarch64 build since 2026-12-25 as `_A64`; `=0` off, `=1` any target) and
   `PLIRON_INLINE_LEAN_A64=<k>` (`PLIRON_INLINE_LEAN` on aarch64 when that is

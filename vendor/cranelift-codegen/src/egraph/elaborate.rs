@@ -326,17 +326,50 @@ pub(crate) fn const_cost(func: &Function, inst: Inst) -> usize {
     }
 }
 
+/// PLIRON (`PLIRON_ELABKEEP_EXACT`, opt-in): `ELABKEEP`'s operand rule
+/// ("the operand is used in the loop anyway, so the hoist saves no
+/// register") asks about the loops of a value's uses, not its blocks.
+/// `UseBlocks` keeps three blocks and then counts as used everywhere, so
+/// a function argument read in four blocks outside every loop was
+/// "used" in each loop, and the late egraph sank every hoisted load or
+/// sum of it back into the loop body (memchr's Rabin-Karp loop reloaded
+/// `self.hash_2pow` and recomputed `hend - nlen` per byte). Under the knob
+/// each value also records the headers of the innermost loops its uses
+/// sit in (blocks outside any loop record nothing), up to `LOOPS_CAP`,
+/// and `none_in` answers from those for an outermost loop (an inner loop
+/// keeps the old answer).
+pub(crate) fn elab_keep_exact_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_EXACT").as_deref() == Ok("1"))
+}
+
+const LOOPS_CAP: usize = 4;
+
 /// PLIRON (`PLIRON_ELABKEEP`): the blocks that use a value in the
-/// function the egraph pass was given, up to three.
+/// function the egraph pass was given, up to three; under
+/// `PLIRON_ELABKEEP_EXACT` also the headers of the innermost loops of
+/// those uses, up to `LOOPS_CAP` (`ln > LOOPS_CAP`: more).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct UseBlocks {
     n: u8,
     b: [u32; 3],
+    ln: u8,
+    lh: [u32; LOOPS_CAP],
 }
 
 impl UseBlocks {
-    pub(crate) fn add(&mut self, block: Block) {
+    pub(crate) fn add(&mut self, block: Block, loop_header: Option<Block>) {
         use cranelift_entity::EntityRef;
+        if let Some(h) = loop_header {
+            let x = h.index() as u32;
+            let n = self.ln as usize;
+            if n <= LOOPS_CAP && !self.lh[..n.min(LOOPS_CAP)].contains(&x) {
+                if n < LOOPS_CAP {
+                    self.lh[n] = x;
+                }
+                self.ln += 1;
+            }
+        }
         let x = block.index() as u32;
         let n = self.n as usize;
         if n > 3 || self.b[..n].contains(&x) {
@@ -351,6 +384,17 @@ impl UseBlocks {
     /// Known to have no use in loop `lp`.
     fn none_in(&self, la: &LoopAnalysis, lp: Loop) -> bool {
         use cranelift_entity::EntityRef;
+        // Only for an outermost loop: a value kept out of it runs once per
+        // call. Kept out of an inner loop it runs once per outer trip, and
+        // that pays only if the inner loop makes more than one (regex's
+        // varint loop, one trip a byte: the bound its multi-byte path reads
+        // was `exec_byte` +6%).
+        if elab_keep_exact_on() && la.loop_parent(lp).is_none() {
+            // A use in loop `inner` is a use in `lp` exactly when `inner`
+            // nests in `lp`, i.e. when `inner`'s header is in `lp`.
+            return self.ln as usize <= LOOPS_CAP
+                && self.lh[..self.ln as usize].iter().all(|&h| !la.is_in_loop(Block::new(h as usize), lp));
+        }
         self.n <= 3 && self.b[..self.n as usize].iter().all(|&x| !la.is_in_loop(Block::new(x as usize), lp))
     }
 }

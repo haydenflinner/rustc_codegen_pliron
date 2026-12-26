@@ -5920,3 +5920,21 @@ ZF. Single-use `band` values stay on `is_nonzero_band` (`test`/`bt`). Test `plir
 baseline 201.56 -> 145.69 (-55.87), x86-64-v3 173.63 -> 89.81 (-83.82);
 `appbench-ext` `lz4_roundtrip` 1.062588x -> 1.062560x, `chacha_arx`
 0.980048x -> 0.979965x; `std` corpus 5,427 fns 0 bad.
+
+### `PLIRON_ELABKEEP_EXACT`: `ELABKEEP`'s operand rule by loops, not blocks
+
+`egraph/elaborate.rs` (`UseBlocks`, `elab_keep_exact_on`), `egraph/mod.rs`
+(`remove_pure_and_optimize`). `ELABKEEP` keeps a pure instruction out of a
+loop the incoming function had it outside of unless every operand is used in
+that loop anyway. `UseBlocks` keeps three use blocks and then counts a value
+as used everywhere, so a function argument read in four or more blocks
+outside every loop was "used" in every loop: the late pipeline egraph and the
+compile path sank licm's hoisted `load readonly can_move` of it, and sums of
+it, back into the loop body. Under the knob each value also records the
+headers of the innermost loops of its uses (up to four; blocks outside every
+loop record nothing), and `none_in` answers from them, for an outermost loop
+only (kept out of an inner loop a value runs once per outer trip: regex's
+one-trip varint loop, `exec_byte` +6% with every loop). memchr's Rabin-Karp
+search loop (`searcher_kind_neon`): 13 -> 10 instructions a byte, arrow exact
+1.2984x -> 1.2667x; the other seven popular crates equal to the instruction,
+held-out within 6k. Test `pliron-clif-opt/tests/aarch64_elabkeep_exact.rs`.
