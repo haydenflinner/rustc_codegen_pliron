@@ -808,10 +808,10 @@ column; instructions take the minimum over rounds.
 | crate | instr | cycles | exact (callgrind) |
 |---|---:|---:|---:|
 | ripgrep | 1.032x (**0.963x**††) | 0.991x (**0.985x**††) | 1.093x (**0.993x**††, **-3.05M**‡‡) |
-| rayon (1 worker) | 1.102x | 1.043x | 1.103x (**1.102x**‡‡) |
+| rayon (1 worker) | 1.102x (**1.071x**☆) | 1.043x | 1.103x (1.102x‡‡, **1.0705x**☆) |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
-| ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x (1.130x at `e3c71e43`, 1.125x♭, 1.121x♭, 1.123x♭, **1.123x**‡‡) |
-| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶, 0.963x‖, **0.950x**‡‡) |
+| ruzstd (zstd slot) | 1.127x (**0.965x**☆) | 1.076x (**0.960x**☆) | 1.137x (1.130x at `e3c71e43`, 1.125x♭, 1.121x♭, 1.123x♭, 1.123x‡‡, **0.9774x**☆) |
+| image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶, **0.920x**☆) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, 0.976x‡, **0.943x**☆, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶, 0.963x‖, 0.950x‡‡, **0.9171x**☆) |
 | arrow (polars slot) | 1.355x (1.132x⋄, **1.058x**❖) | 1.010x (0.942x⋄, **0.905x**❖) | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, 1.267x‖, 1.175x⋄, 1.095x⋄, 1.091x‡‡, **1.0325x**❖) |
 | csv | 1.093x | 0.984x | 1.097x (**1.036x**‡‡) |
 | sha2 | 1.511x (**1.013x**★) | 1.016x (1.021x★, wall **0.970x**★) | 1.250x (**0.9849x**★) |
@@ -878,6 +878,19 @@ smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`). `blake3` re-measured at
 insns); 4-lane NEON DAG SLP cut insns `-48%` (`900 -> 470`) but regressed
 Apple Silicon wall time `2.20x` (latency-bound 98-op serial chain) and was
 reverted.
+
+☆ 2026-12-26 (`docs/history/2026-12-26-zstd.md`): `zstd` (`ruzstd`) exact
+callgrind `1.1219x -> 0.9774x` (`327.26M -> 285.10M` vs LLVM `291.70M`,
+`-42.16M` insns, **`-6.60M` below LLVM**; macOS `run.py` `1.1211x -> 0.9645x`
+instr, `1.0986x -> 0.9603x` cycles), `rayon` exact `1.0996x -> 1.0705x`
+(`75.50M -> 73.51M`, `-1.99M`, `-29%` of gap), and `image` exact
+`0.950x -> 0.9171x` (`221.95M` vs LLVM `242.02M`, **`-20.07M` below LLVM**;
+macOS `0.9202x` instr, `0.9430x` cycles), with `PLIRON_INLINE_COLDONCE_LOOP`,
+`PLIRON_SHIFT_NEG`, `PLIRON_A64_MASKBIC`, `PLIRON_UEXT32_ALU`,
+`PLIRON_A64_DIV_NONZERO`, and `PLIRON_PREIDX` (all default on, `=0` off;
+7/7 held-out benchmarks flat or better with `rust-html-rewriter` `-420k`,
+10/10 popular crates flat or better, checksums equal, smoke+std 8,581 fns
+0 bad under `PLIRON_VERIFY=full`).
 
 \* 2026-12-25 (`docs/history/2026-12-25-image-nfold.md`): that tap loop
 never runs 8 wide on this workload; ours was not counted (the
