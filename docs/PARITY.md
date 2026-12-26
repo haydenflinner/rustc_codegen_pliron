@@ -815,7 +815,7 @@ column; instructions take the minimum over rounds.
 | arrow (polars slot) | 1.355x (**1.132x**⋄) | 1.010x (**0.942x**⋄) | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, 1.267x‖, 1.175x⋄, **1.095x**⋄) |
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
-| httparse | 1.173x | 0.943x | 1.187x |
+| httparse | 1.173x (**1.016x**✦) | 0.943x (**0.768x**✦) | 1.187x (**1.028x**✦) |
 | tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, 1.0989x♭, 1.0896x♭, **1.0809x**♭) |
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
@@ -1033,6 +1033,24 @@ size-diff fns and 10/10 checksums equal; `smoke`+`std` 8,581 fns 0 bad under
 `Sum`'s unrolled 32-iter inner loop +3.5M, `memchr` Rabin-Karp +3.1M,
 `take_native` +1.8M each, `count_ones` +1.7M, `cast i64->f64` +1.6M,
 `filter_bits_compress` +1.4M; no single genus dominates).
+
+✦ 2026-12-26 (`docs/history/2026-12-26-httparse.md`): five general compiler
+genera closed 85.2% of httparse's exact gap (**1.1914x -> 1.0283x**, 119.62M ->
+103.24M vs LLVM 100.40M; macOS **1.0163x** instr, **0.7680x** cycles,
+**0.7818x** wall), all landed opt-in with must-fail-off tests then flipped
+default-on: (1) `PLIRON_SELSET_NEG` — De Morgan dual in `selset` for negated
+`select c, 0, rest` / `band` / `icmp ne` chains (-3.08M); (2)
+`PLIRON_CLIF_CONSTLOAD_VEC` — fold 128-bit vector loads from constant globals
+to `vconst` (-1.28M in `main`, sha2 -0.9%); (3) `PLIRON_ELABKEEP_VCONST`
+(vendored egraph) — keep hoisted `vconst` out of call-free loops while stopping
+at `call_loops` (-5.66M); (4) `PLIRON_BUMPHOIST_ADD` (vendored `bump_hoist`) —
+fold constant-offset `iadd`/`isub` uses directly onto hoisted post-index bumps
+(-1.92M); (5) `PLIRON_MERGETHREAD_BACKEDGE` — specialize constant-decided loop
+back-edges through small storing merges without SSA repair and fold the
+remaining exit merge's `brif` to `jump` (-4.44M). 10/10 popular crates flat or
+better, checksums equal, `smoke`+`std` 8,581 fns 0 bad under
+`PLIRON_VERIFY=full`. Remaining +2.84M is largely `TOKEN_MAP`/`HEADER_VALUE_MAP`
+GOT loads deliberately capped by `PLIRON_ELABKEEP_SYMLIM=256`.
 
 image at the same close: exact **0.9626x** (232.97M against 242.02M, the
 same with `PLIRON_ELABKEEP_EXACT=0`). It was 0.942x at ¶ and 0.9511x after
