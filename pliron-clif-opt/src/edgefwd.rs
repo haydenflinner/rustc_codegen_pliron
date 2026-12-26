@@ -76,11 +76,54 @@ fn inline_trap_tails(func: &mut Function) -> usize {
     n
 }
 
+/// `true` when `v` is defined by a constant-materialising instruction
+/// (`iconst`, `f32const`, `f64const`).
+fn is_const_def(func: &Function, v: Value) -> bool {
+    let v = func.dfg.resolve_aliases(v);
+    let ValueDef::Result(i, _) = func.dfg.value_def(v) else {
+        return false;
+    };
+    matches!(
+        func.dfg.insts[i].opcode(),
+        Opcode::Iconst | Opcode::F32const | Opcode::F64const
+    )
+}
+
+/// `PLIRON_EDGEFWD_BRIFCONST=1`: whether redirecting `pinst` (edge `di`) past
+/// forwarder `b` to `t` would place a new constant block argument on a `Brif`
+/// critical edge. On a multi-predecessor target, Cranelift/regalloc2 emits the
+/// edge's `mov reg, #imm` in the predecessor *before* the conditional branch,
+/// charging every untaken fallthrough path.
+fn brif_crit_const(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    b: Block,
+    t: Block,
+    pinst: Inst,
+    b_pred_count: usize,
+    params: &[Value],
+    targs: &[Value],
+) -> bool {
+    let InstructionData::Brif { arg, .. } = func.dfg.insts[pinst] else {
+        return false;
+    };
+    // Single-predecessor targets receive edge moves inside `t`, not in `pb`.
+    let t_multi = b_pred_count > 1 || cfg.pred_iter(t).take(2).count() > 1;
+    if !t_multi {
+        return false;
+    }
+    let cond = func.dfg.resolve_aliases(arg);
+    let _ = b;
+    targs.iter().any(|&v| {
+        !params.contains(&v) && v != cond && is_const_def(func, v)
+    })
+}
+
 /// One retargeting round: returns edges retargeted. Mirrors
 /// `bypass_forwarders`' criteria for what counts as a forwarder — an empty
 /// or pure, locally-consumed body ending in `jump` — but accepts any
 /// predecessor terminator.
-fn bypass_round(func: &mut Function, cfg: &ControlFlowGraph) -> usize {
+fn bypass_round(func: &mut Function, cfg: &ControlFlowGraph, guard_brifconst: bool) -> usize {
     let domtree = DominatorTree::with_function(func, cfg);
     let entry = func.layout.entry_block();
     let blocks: Vec<Block> = func.layout.blocks().collect();
@@ -169,8 +212,14 @@ fn bypass_round(func: &mut Function, cfg: &ControlFlowGraph) -> usize {
         }
         let params = func.dfg.block_params(b).to_vec();
         let preds: Vec<(Block, Inst)> = cfg.pred_iter(b).map(|p| (p.block, p.inst)).collect();
+        let b_pred_count = preds.len();
         for (pb, pinst) in preds {
             if pb == b {
+                continue;
+            }
+            if guard_brifconst
+                && brif_crit_const(func, cfg, b, t, pinst, b_pred_count, &params, &targs)
+            {
                 continue;
             }
             // Unlike bypass_forwarders there is no opcode whitelist: any
@@ -256,7 +305,12 @@ fn same_value(func: &Function, a: Value, b: Value) -> bool {
 /// incoming edges), but the body is pure — clone it into each predecessor
 /// and retarget. This is the residual shape left after `bypass_round`
 /// (shared `-1`/`8` constants fed to merged error-path blocks).
-fn remat_round(func: &mut Function, cfg: &ControlFlowGraph, renames: &mut Vec<(Value, Value, bool)>) -> usize {
+fn remat_round(
+    func: &mut Function,
+    cfg: &ControlFlowGraph,
+    renames: &mut Vec<(Value, Value, bool)>,
+    guard_brifconst: bool,
+) -> usize {
     const MAX_BODY: usize = 4;
     let domtree = DominatorTree::with_function(func, cfg);
     let entry = func.layout.entry_block();
@@ -368,11 +422,17 @@ fn remat_round(func: &mut Function, cfg: &ControlFlowGraph, renames: &mut Vec<(V
         // and the narrower guard was instruction-neutral on the heldout
         // portfolio.
         let guard_backedge = pliron_cfg::env_is("PLIRON_EDGEFWD_BACKEDGE_GUARD", "1");
+        let b_pred_count = preds.len();
         for (pb, pinst) in preds {
             if pb == b {
                 continue;
             }
             if guard_backedge && domtree.block_dominates(t, pb) {
+                continue;
+            }
+            if guard_brifconst
+                && brif_crit_const(func, cfg, b, t, pinst, b_pred_count, &params, &targs)
+            {
                 continue;
             }
             let dests: Vec<BlockCall> = func.dfg.insts[pinst]
@@ -573,10 +633,24 @@ fn remat_round(func: &mut Function, cfg: &ControlFlowGraph, renames: &mut Vec<(V
 /// predecessors. Runs to a fixpoint so forwarder chains collapse end to end.
 /// Returns edges retargeted plus traps inlined.
 pub fn run(func: &mut Function, renames: &mut Vec<(Value, Value, bool)>) -> usize {
+    run_with(
+        func,
+        renames,
+        pliron_cfg::env_is("PLIRON_EDGEFWD_BRIFCONST", "1"),
+    )
+}
+
+/// Same as [`run`] with an explicit `guard_brifconst` flag (used by tests).
+pub fn run_with(
+    func: &mut Function,
+    renames: &mut Vec<(Value, Value, bool)>,
+    guard_brifconst: bool,
+) -> usize {
     let mut total = inline_trap_tails(func);
     for _ in 0..16 {
         let cfg = ControlFlowGraph::with_function(func);
-        let n = bypass_round(func, &cfg) + remat_round(func, &cfg, renames);
+        let n = bypass_round(func, &cfg, guard_brifconst)
+            + remat_round(func, &cfg, renames, guard_brifconst);
         total += n;
         let removed = remove_unreachable_blocks(func);
         if n == 0 && removed == 0 {
@@ -590,4 +664,166 @@ pub fn run(func: &mut Function, renames: &mut Vec<(Value, Value, bool)>) -> usiz
     // sink and the `callq; jmp ud2` stays — the transform only added ~1.2k
     // `ud2` instructions in regex-syntax for ~187 removed jumps.
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cranelift_reader::parse_functions;
+
+    fn run_with_brifconst(src: &str, on: bool) -> (usize, Function) {
+        let mut f = parse_functions(src).unwrap().remove(0);
+        let n = run_with(&mut f, &mut Vec::new(), on);
+        (n, f)
+    }
+
+    #[test]
+    fn brif_crit_const_keeps_arm_forwarder_and_bypasses_jump() {
+        // Two `brif` compares jump to `block2` / `block3`, which pass distinct
+        // constant tags into multi-pred `block4(i8)`. A `jump` predecessor to
+        // `block2` is still bypassed because its edge always executes.
+        let src = "\
+function %f(i32, i32) -> i8 {
+block0(v0: i32, v1: i32):
+    v10 = iconst.i8 1
+    v11 = iconst.i8 2
+    v12 = iconst.i8 7
+    v2 = icmp eq v0, v1
+    brif v2, block2, block1
+
+block1:
+    v3 = icmp slt v0, v1
+    brif v3, block3, block5
+
+block5:
+    v4 = icmp eq v1, v0
+    brif v4, block4(v12), block6
+
+block6:
+    v5 = icmp eq v0, v1
+    brif v5, block7, block2
+
+block7:
+    return v12
+
+block2:
+    jump block4(v10)
+
+block3:
+    jump block4(v11)
+
+block4(v20: i8):
+    return v20
+}";
+        // Without the guard, `edgefwd` bypasses both `brif` arms into
+        // `block4(iconst)`, forcing critical-edge constant moves before `b.eq`.
+        let (n_off, f_off) = run_with_brifconst(src, false);
+        assert!(n_off >= 3, "expected bypasses without guard, got {n_off}");
+        let off_s = f_off.to_string();
+        assert!(
+            off_s.contains("brif v2, block4("),
+            "expected brif bypassed without guard:\n{off_s}"
+        );
+
+        // With the guard, the `brif` edges keep their arm forwarders while the
+        // empty `block6` jump (`jump block2`) is NOT what we need to test here;
+        // add a separate `jump` function below for the unconditional case.
+        let (_n_on, f_on) = run_with_brifconst(src, true);
+        let on_s = f_on.to_string();
+        assert!(
+            on_s.contains("brif v2, block2, block1"),
+            "brif edge should stay on forwarder block2:\n{on_s}"
+        );
+        assert!(
+            on_s.contains("brif v3, block3, block5"),
+            "brif edge should stay on forwarder block3:\n{on_s}"
+        );
+        assert!(
+            !on_s.contains("brif v2, block4(") && !on_s.contains("brif v3, block4("),
+            "no brif should carry a forwarded constant to block4:\n{on_s}"
+        );
+
+        // An unconditional `jump` predecessor to `block2` still bypasses
+        // directly to `block4(v10)` because its edge always executes.
+        let src_jmp = "\
+function %j(i32, i32) -> i8 {
+block0(v0: i32, v1: i32):
+    v10 = iconst.i8 1
+    v11 = iconst.i8 2
+    v2 = icmp eq v0, v1
+    brif v2, block2, block1
+
+block1:
+    jump block3
+
+block2:
+    jump block4(v10)
+
+block3:
+    jump block4(v11)
+
+block4(v20: i8):
+    return v20
+}";
+        let (nj, fj) = run_with_brifconst(src_jmp, true);
+        assert_eq!(nj, 2, "block1's empty jump bypassed for both edges:\n{fj}");
+        let js = fj.to_string();
+        assert!(
+            js.contains("brif v2, block2, block3"),
+            "brif skips empty block1 but keeps const forwarders block2/block3:\n{js}"
+        );
+        assert!(
+            !js.contains("brif v2, block4("),
+            "no constant arg placed on brif critical edge:\n{js}"
+        );
+    }
+
+    #[test]
+    fn brif_crit_const_remat_guarded_and_single_pred_allowed() {
+        // `block2` materialises `iconst 5` locally and jumps to multi-pred
+        // `block4`; `remat_round` must not clone `iconst 5` before the `brif`.
+        let src_multi = "\
+function %f(i32, i32) -> i8 {
+block0(v0: i32, v1: i32):
+    v10 = iconst.i8 9
+    v2 = icmp eq v0, v1
+    brif v2, block2, block3
+
+block2:
+    v5 = iconst.i8 5
+    jump block4(v5)
+
+block3:
+    jump block4(v10)
+
+block4(v20: i8):
+    return v20
+}";
+        let (n_off, _) = run_with_brifconst(src_multi, false);
+        assert!(n_off >= 1, "expected remat/bypass without guard");
+        let (n_on, f_on) = run_with_brifconst(src_multi, true);
+        assert_eq!(n_on, 0, "expected both brif edges kept on forwarders:\n{f_on}");
+
+        // Single-predecessor target: not a critical edge, so bypassing is safe.
+        let src_single = "\
+function %g(i32, i32) -> i8 {
+block0(v0: i32, v1: i32):
+    v10 = iconst.i8 5
+    v2 = icmp eq v0, v1
+    brif v2, block2, block3
+
+block2:
+    jump block4(v10)
+
+block3:
+    v11 = iconst.i8 0
+    return v11
+
+block4(v20: i8):
+    return v20
+}";
+        let (n_on, f_on) = run_with_brifconst(src_single, true);
+        assert_eq!(n_on, 1, "single-pred target should still bypass:\n{f_on}");
+        assert!(f_on.to_string().contains("brif v2, block4("));
+    }
 }
