@@ -1,5 +1,5 @@
 //! Hacker's Delight §5-1 Kernighan population-count loop idiom
-//! (`PLIRON_POPCNT_LOOP=1` enables, opt-in; `=0` disables once default-on).
+//! (default on since 2026-12-25; `PLIRON_POPCNT_LOOP=0` disables).
 //!
 //! ```text
 //! let mut c = c0;

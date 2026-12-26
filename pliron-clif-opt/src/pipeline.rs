@@ -6851,7 +6851,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         step(
             "popcntloop",
             "popcntloop",
-            Gate::OptIn("PLIRON_POPCNT_LOOP"),
+            Gate::Env("PLIRON_POPCNT_LOOP"),
             s_popcntloop,
         )
         .needs(shape::LOOPS),

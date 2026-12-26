@@ -55,6 +55,15 @@ pub const DEFAULT_ON: &[&str] = &[
     // normal and `CGUCACHE_CHECK=1` passes, syn editsweep 14/14 byte-identical.
     // Off switch: `PLIRON_XDEDUP=0`.
     "PLIRON_XDEDUP",
+    // 2026-12-25 (HD §5-1): recognize Kernighan's population-count loop
+    // `while x != 0 { x &= x - 1; c += 1 }` -> `c0 + cast(popcnt(x0))`,
+    // keeping a zero-trip `select(x0 == 0, c0 + 1, ...)` guard on unguarded
+    // rotated loops. Disjoint from `lowbit` (which requires `urem`/`srem`)
+    // and runs before x64 isel's `PLIRON_X64_ANDZF`. hd_popcnt_kernighan:
+    // aarch64 117.8 -> 5.0 (-112.8, parity), x86-64 baseline 145.7 -> 19.0
+    // (-126.7, beats LLVM 143.7), x86-64-v3 89.8 -> 1.0 (-88.8, parity);
+    // std corpus 5,427 fns 0 bad. Off switch: `PLIRON_POPCNT_LOOP=0`.
+    "PLIRON_POPCNT_LOOP",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`
