@@ -3892,7 +3892,14 @@ fn s_loopvec(p: &mut Pipe, an: &mut Analysis) -> usize {
 }
 
 fn s_slp(p: &mut Pipe, an: &mut Analysis) -> usize {
-    let k = slp::run(&mut p.clctx.func, an, p.noalias, p.simd, p.target.is_x64());
+    let k = slp::run_with(
+        &mut p.clctx.func,
+        an,
+        p.noalias,
+        p.simd,
+        p.target.is_x64(),
+        p.cmp64,
+    );
     p.dump("slp");
     k
 }

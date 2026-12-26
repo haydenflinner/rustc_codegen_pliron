@@ -253,6 +253,46 @@ enum Pack {
         off: i64,
         flags: MemFlagsData,
     },
+    /// `PLIRON_SLP_ACC_SEL`: reference to the loop-carried vector accumulator
+    /// header param `pv` (matches `[p_0, ..., p_{N-1}]` in `acc_plan`).
+    AccParam,
+    /// `PLIRON_SLP_ACC_SEL`: `select(cond, t, f)` -> `bitselect(cond_mask, t, f)`.
+    /// `cond` produces a lane-width integer mask (`vt.as_int()`).
+    Select {
+        cond: Box<Pack>,
+        t: Box<Pack>,
+        f: Box<Pack>,
+    },
+    /// `PLIRON_SLP_ACC_SEL`: same-width lane-wise `bitcast` (`f64<->i64`, `f32<->i32`).
+    Bitcast {
+        src_vt: Type,
+        flags: MemFlagsData,
+        inner: Box<Pack>,
+    },
+    /// `PLIRON_SLP_ACC_SEL`: integer lane compare producing a mask of type `vt`.
+    Icmp {
+        cond: cranelift_codegen::ir::condcodes::IntCC,
+        op_vt: Type,
+        a: Box<Pack>,
+        b: Box<Pack>,
+    },
+    /// `PLIRON_SLP_ACC_SEL`: floating-point lane compare producing a mask of type `vt`.
+    Fcmp {
+        cond: cranelift_codegen::ir::condcodes::FloatCC,
+        op_vt: Type,
+        a: Box<Pack>,
+        b: Box<Pack>,
+    },
+    /// `PLIRON_SLP_ACC_SEL`: extend one scalar `val` (`uextend`/`sextend`) to
+    /// `vt.lane_type()` and splat across all lanes.
+    ExtSplat {
+        val: Value,
+        signed: bool,
+    },
+    /// `PLIRON_SLP_ACC_SEL`: memoized DAG node definition (emitted once, reused via `Ref`).
+    Def(usize, Box<Pack>),
+    /// `PLIRON_SLP_ACC_SEL`: reuse of an earlier `Def(id, ..)` in emission order.
+    Ref(usize),
 }
 
 /// Sentinel for insts outside the scanned block.
@@ -389,6 +429,16 @@ struct Ctx<'a> {
     /// stack slots disjoint from pointer parameters in `analyze`.
     na: &'a FxHashSet<Value>,
     ps_iso: &'a mut Option<(VMap<Value>, FxHashSet<crate::loadfwd::Root>)>,
+    /// `PLIRON_SLP_ACC_SEL`: loop-carried accumulator params `[p_0, ..., p_{N-1}]`
+    /// matched only as `Pack::AccParam` (never captured as scalar leaves).
+    acc_params: Option<&'a [Value]>,
+    /// True when 64-bit vector `icmp` is cheap (AArch64 or x86-64 with SSE4.2+).
+    cmp64: bool,
+    /// Set when `Pack::AccParam` matched at least once while packing.
+    used_acc_param: bool,
+    /// Linear DAG memo `(column_vals, vt, id)` for `acc_sel` so shared loads /
+    /// bitcasts / ops pack and emit once.
+    memo: Option<Vec<(SmallVec<[Value; 4]>, Type, usize)>>,
 }
 
 impl Ctx<'_> {
@@ -406,6 +456,9 @@ impl Ctx<'_> {
 
     /// `v` is available at instruction position `at` in `self.block`.
     fn avail_at(&self, v: Value, at: usize) -> bool {
+        if self.acc_params.is_some_and(|ps| ps.contains(&v)) {
+            return false;
+        }
         // PLIRON: pending candidates can outlive insts the scan itself
         // deleted — a tombstoned def is simply unavailable.
         let Some(def) = self.func.dfg.try_value_def(v) else {
@@ -432,13 +485,24 @@ impl Ctx<'_> {
     /// Try to pack the N lane values of one operand position (or the
     /// top-level stored values).
     fn pack(&mut self, vals: &[Value], depth: usize) -> Option<Pack> {
-        if depth > MAX_DEPTH {
+        let max_depth = if self.acc_params.is_some() {
+            32
+        } else {
+            MAX_DEPTH
+        };
+        if depth > max_depth {
             return None;
         }
         let vals: Vec<Value> = vals
             .iter()
             .map(|&v| self.func.dfg.resolve_aliases(v))
             .collect();
+        if let Some(ps) = self.acc_params
+            && vals.as_slice() == ps
+        {
+            self.used_acc_param = true;
+            return Some(Pack::AccParam);
+        }
         // All lanes identical → splat (any dominating scalar def); checked
         // ahead of `pack_vconst` so uniform `splat(const)` stays visible to
         // `splink` and avoids a `.rodata` literal load for `splat(0)`.
@@ -450,47 +514,78 @@ impl Ctx<'_> {
         if let Some(bytes) = pack_vconst(self.func, &vals) {
             return Some(Pack::VConst(bytes));
         }
-        // Failed packs must not leak `tloads`/`tree` entries — a stale
+        let vt_opt = {
+            let t0 = self.func.dfg.value_type(vals[0]);
+            (vals.iter().all(|&v| self.func.dfg.value_type(v) == t0))
+                .then(|| t0.by(vals.len() as u32))
+                .flatten()
+        };
+        if let (Some(memo), Some(vt)) = (&self.memo, vt_opt)
+            && let Some(&(_, _, id)) = memo
+                .iter()
+                .find(|(k, t, _)| *t == vt && k.as_slice() == vals.as_slice())
+        {
+            return Some(Pack::Ref(id));
+        }
+        // Failed packs must not leak `tloads`/`tree`/`memo` entries — a stale
         // load would be treated as re-emitted when it isn't.
-        let snap = (self.tloads.len(), self.tree.clone(), self.min_load);
+        let snap = (
+            self.tloads.len(),
+            self.tree.clone(),
+            self.min_load,
+            self.used_acc_param,
+            self.memo.as_ref().map_or(0, Vec::len),
+        );
+        let reset = |s: &mut Self| {
+            s.tloads.truncate(snap.0);
+            s.tree = snap.1.clone();
+            s.min_load = snap.2;
+            s.used_acc_param = snap.3;
+            if let Some(m) = s.memo.as_mut() {
+                m.truncate(snap.4);
+            }
+        };
         let r = self
             .pack_loads(&vals)
             .or_else(|| {
-                self.tloads.truncate(snap.0);
-                self.tree = snap.1.clone();
-                self.min_load = snap.2;
+                reset(self);
                 self.pack_stride4_u8_to_u16(&vals)
             })
             .or_else(|| {
-                self.tloads.truncate(snap.0);
-                self.tree = snap.1.clone();
-                self.min_load = snap.2;
+                reset(self);
                 self.pack_u32byte_to_u16x8(&vals)
             })
             .or_else(|| {
-                self.tloads.truncate(snap.0);
-                self.tree = snap.1.clone();
-                self.min_load = snap.2;
+                reset(self);
                 self.pack_fcvt_u32x4_to_u16x8(&vals)
             })
             .or_else(|| {
-                self.tloads.truncate(snap.0);
-                self.tree = snap.1.clone();
-                self.min_load = snap.2;
+                reset(self);
                 self.pack_word_bytes_f32(&vals)
             })
             .or_else(|| {
-                self.tloads.truncate(snap.0);
-                self.tree = snap.1.clone();
-                self.min_load = snap.2;
+                reset(self);
+                self.pack_bitcast(&vals, depth)
+            })
+            .or_else(|| {
+                reset(self);
+                self.pack_select(&vals, depth)
+            })
+            .or_else(|| {
+                reset(self);
                 self.pack_ops(&vals, depth)
             });
-        if r.is_some() {
-            return r;
+        if let Some(pk) = r {
+            if let (Some(memo), Some(vt)) = (&mut self.memo, vt_opt)
+                && memo.len() < 64
+            {
+                let id = memo.len();
+                memo.push((SmallVec::from_slice(&vals), vt, id));
+                return Some(Pack::Def(id, Box::new(pk)));
+            }
+            return Some(pk);
         }
-        self.tloads.truncate(snap.0);
-        self.tree = snap.1;
-        self.min_load = snap.2;
+        reset(self);
         // Gather arbitrary dominating scalars into a vector leaf when deeper
         // inside an arithmetic tree (e.g. stride-4 pixel channel extracts
         // feeding multi-op `u16x8` blending in `source_over_rgba`). Profitability
@@ -1575,6 +1670,485 @@ impl Ctx<'_> {
             row: usize::MAX,
         })
     }
+
+    /// `PLIRON_SLP_ACC_SEL`: lane-wise same-width `bitcast` (`f64<->i64`, `f32<->i32`).
+    fn pack_bitcast(&mut self, vals: &[Value], depth: usize) -> Option<Pack> {
+        if self.acc_params.is_none() {
+            return None;
+        }
+        let dst_ty = self.func.dfg.value_type(vals[0]);
+        if dst_ty.is_vector() || !matches!(dst_ty.bytes(), 4 | 8) {
+            return None;
+        }
+        let mut insts = SmallVec::<[Inst; 4]>::new();
+        let mut args = Vec::with_capacity(vals.len());
+        let mut src_ty = None;
+        let mut flags_opt = None;
+        for &v in vals {
+            if self.func.dfg.value_type(v) != dst_ty {
+                return None;
+            }
+            let (inst, _) = self.inst_in_block(v)?;
+            let InstructionData::LoadNoOffset {
+                opcode: Opcode::Bitcast,
+                arg,
+                flags,
+            } = self.func.dfg.insts[inst]
+            else {
+                return None;
+            };
+            let fl = self.func.dfg.mem_flags[flags];
+            if fl.explicit_endianness() == Some(cranelift_codegen::ir::Endianness::Big) {
+                return None;
+            }
+            let a = self.func.dfg.resolve_aliases(arg);
+            let st = self.func.dfg.value_type(a);
+            if st.is_vector() || st.bytes() != dst_ty.bytes() {
+                return None;
+            }
+            match (src_ty, flags_opt) {
+                (None, None) => {
+                    src_ty = Some(st);
+                    flags_opt = Some(fl);
+                }
+                (Some(st0), Some(fl0)) if st0 == st && fl0 == fl => {}
+                _ => return None,
+            }
+            insts.push(inst);
+            args.push(a);
+        }
+        let src_vt = src_ty?.by(vals.len() as u32)?;
+        let inner = self.pack(&args, depth + 1)?;
+        self.tree.extend(insts);
+        Some(Pack::Bitcast {
+            src_vt,
+            flags: flags_opt?,
+            inner: Box::new(inner),
+        })
+    }
+
+    /// `PLIRON_SLP_ACC_SEL`: lane-wise `select(cond, t, f)` -> vector `bitselect`.
+    fn pack_select(&mut self, vals: &[Value], depth: usize) -> Option<Pack> {
+        if self.acc_params.is_none() {
+            return None;
+        }
+        let ty = self.func.dfg.value_type(vals[0]);
+        if ty.is_vector() || !(ty.is_int() || ty.is_float()) || !matches!(ty.bytes(), 4 | 8) {
+            return None;
+        }
+        let mask_vt = ty.as_int().by(vals.len() as u32)?;
+        let mut insts = SmallVec::<[Inst; 4]>::new();
+        let mut cs = Vec::with_capacity(vals.len());
+        let mut ts = Vec::with_capacity(vals.len());
+        let mut fs = Vec::with_capacity(vals.len());
+        for &v in vals {
+            if self.func.dfg.value_type(v) != ty {
+                return None;
+            }
+            let (inst, _) = self.inst_in_block(v)?;
+            let InstructionData::Ternary {
+                opcode: Opcode::Select,
+                args: [c, t, f],
+            } = self.func.dfg.insts[inst]
+            else {
+                return None;
+            };
+            insts.push(inst);
+            cs.push(self.func.dfg.resolve_aliases(c));
+            ts.push(self.func.dfg.resolve_aliases(t));
+            fs.push(self.func.dfg.resolve_aliases(f));
+        }
+        let cond = self.pack_mask(&cs, mask_vt, true, depth + 1)?;
+        let t = self.pack(&ts, depth + 1)?;
+        let f = self.pack(&fs, depth + 1)?;
+        self.tree.extend(insts);
+        Some(Pack::Select {
+            cond: Box::new(cond),
+            t: Box::new(t),
+            f: Box::new(f),
+        })
+    }
+
+    /// `PLIRON_SLP_ACC_SEL`: pack scalar `i8` boolean lanes into a lane-width
+    /// all-0/all-1 vector mask of type `mask_vt`.
+    /// When `top_select` is false, leaves must be `{0, 1}`-valued (`icmp`/`fcmp`)
+    /// so bitwise `band`/`bor`/`bxor` on scalar `i8` matches vector mask ops
+    /// identically for every input.
+    fn pack_mask(
+        &mut self,
+        vals: &[Value],
+        mask_vt: Type,
+        top_select: bool,
+        depth: usize,
+    ) -> Option<Pack> {
+        if depth > 32 {
+            return None;
+        }
+        let vals: Vec<Value> = vals
+            .iter()
+            .map(|&v| self.func.dfg.resolve_aliases(v))
+            .collect();
+        let mask_elem = mask_vt.lane_type();
+        // Uniform scalar condition directly feeding `select(c, t, f)`:
+        // `uextend(c) != 0` matches `select`'s `c != 0` semantics for all ints.
+        if top_select
+            && vals.iter().all(|&v| v == vals[0])
+            && self.avail(vals[0])
+            && self.func.dfg.value_type(vals[0]).is_int()
+            && !self.func.dfg.value_type(vals[0]).is_vector()
+            && self.func.dfg.value_type(vals[0]).bits() <= mask_elem.bits()
+            && (mask_elem.bits() != 64 || self.cmp64)
+        {
+            let zeros = vec![0u8; mask_vt.bytes() as usize];
+            let a = if self.func.dfg.value_type(vals[0]) == mask_elem {
+                Pack::Splat(vals[0])
+            } else {
+                Pack::ExtSplat {
+                    val: vals[0],
+                    signed: false,
+                }
+            };
+            return Some(Pack::Icmp {
+                cond: cranelift_codegen::ir::condcodes::IntCC::NotEqual,
+                op_vt: mask_vt,
+                a: Box::new(a),
+                b: Box::new(Pack::VConst(zeros)),
+            });
+        }
+        let mut insts = SmallVec::<[Inst; 4]>::new();
+        let all_in_blk = vals.iter().all(|&v| {
+            if let Some((inst, _)) = self.inst_in_block(v) {
+                insts.push(inst);
+                true
+            } else {
+                false
+            }
+        });
+        // Direct non-boolean integer condition feeding `select(c, t, f)` (e.g.
+        // `egraph` simplified `select(icmp ne (band x, m), 0, t, f)` into
+        // `select(band x, m, t, f)`). Also peels `icmp ne x, 0` on individual
+        // lanes when one lane was simplified and another wasn't.
+        let try_nonzero_int = |s: &mut Self| -> Option<Pack> {
+            use cranelift_codegen::ir::condcodes::IntCC;
+            if !top_select || (mask_elem.bits() == 64 && !s.cmp64) {
+                return None;
+            }
+            let mut peeled = Vec::with_capacity(vals.len());
+            let mut peel_insts = SmallVec::<[Inst; 4]>::new();
+            for &v in &vals {
+                if let Some((inst, _)) = s.inst_in_block(v)
+                    && let InstructionData::IntCompare {
+                        opcode: Opcode::Icmp,
+                        cond: IntCC::NotEqual,
+                        args: [a, b],
+                    } = s.func.dfg.insts[inst]
+                {
+                    if const_int(s.func, b, 4) == Some(0) {
+                        peeled.push(s.func.dfg.resolve_aliases(a));
+                        peel_insts.push(inst);
+                        continue;
+                    } else if const_int(s.func, a, 4) == Some(0) {
+                        peeled.push(s.func.dfg.resolve_aliases(b));
+                        peel_insts.push(inst);
+                        continue;
+                    }
+                }
+                peeled.push(v);
+            }
+            let c_ty = s.func.dfg.value_type(peeled[0]);
+            if !c_ty.is_int()
+                || c_ty.is_vector()
+                || c_ty.bits() > mask_elem.bits()
+                || !peeled.iter().all(|&v| s.func.dfg.value_type(v) == c_ty)
+            {
+                return None;
+            }
+            let pa = if c_ty == mask_elem {
+                s.pack(&peeled, depth + 1)?
+            } else {
+                s.pack_widen_int(&peeled, c_ty, mask_elem, false, depth + 1)?
+            };
+            s.tree.extend(peel_insts);
+            let zeros = vec![0u8; mask_vt.bytes() as usize];
+            Some(Pack::Icmp {
+                cond: IntCC::NotEqual,
+                op_vt: mask_vt,
+                a: Box::new(pa),
+                b: Box::new(Pack::VConst(zeros)),
+            })
+        };
+        if !all_in_blk {
+            return try_nonzero_int(self);
+        }
+        let op0 = self.func.dfg.insts[insts[0]].opcode();
+        if !insts
+            .iter()
+            .all(|&i| self.func.dfg.insts[i].opcode() == op0)
+        {
+            return try_nonzero_int(self);
+        }
+        match op0 {
+            Opcode::Band | Opcode::Bor | Opcode::Bxor => {
+                // If operands are wider than `i8` (e.g. `select(band.i32 x, m, t, f)`),
+                // this is an integer-nonzero condition, NOT a `{0,1}` mask combinator.
+                let ty0 = self.func.dfg.value_type(vals[0]);
+                if ty0 != cranelift_codegen::ir::types::I8 {
+                    return try_nonzero_int(self);
+                }
+                let mut a_col = Vec::with_capacity(vals.len());
+                let mut b_col = Vec::with_capacity(vals.len());
+                for &i in &insts {
+                    let InstructionData::Binary { args: [a, b], .. } = self.func.dfg.insts[i]
+                    else {
+                        return None;
+                    };
+                    a_col.push(self.func.dfg.resolve_aliases(a));
+                    b_col.push(self.func.dfg.resolve_aliases(b));
+                }
+                // `bxor(mask, 1)` on `{0, 1}` booleans is `bnot(mask)` on all-0/all-1 masks.
+                if op0 == Opcode::Bxor {
+                    if b_col.iter().all(|&v| const_int(self.func, v, 4) == Some(1)) {
+                        let pa = self.pack_mask(&a_col, mask_vt, false, depth + 1)?;
+                        self.tree.extend(insts);
+                        return Some(Pack::Op {
+                            op: Opcode::Bnot,
+                            args: vec![pa],
+                            row: usize::MAX,
+                        });
+                    }
+                    if a_col.iter().all(|&v| const_int(self.func, v, 4) == Some(1)) {
+                        let pb = self.pack_mask(&b_col, mask_vt, false, depth + 1)?;
+                        self.tree.extend(insts);
+                        return Some(Pack::Op {
+                            op: Opcode::Bnot,
+                            args: vec![pb],
+                            row: usize::MAX,
+                        });
+                    }
+                }
+                let pa = self.pack_mask(&a_col, mask_vt, false, depth + 1)?;
+                let pb = self.pack_mask(&b_col, mask_vt, false, depth + 1)?;
+                self.tree.extend(insts);
+                Some(Pack::Op {
+                    op: op0,
+                    args: vec![pa, pb],
+                    row: usize::MAX,
+                })
+            }
+            Opcode::Icmp => {
+                use cranelift_codegen::ir::condcodes::IntCC;
+                if mask_elem.bits() == 64 && !self.cmp64 {
+                    return None;
+                }
+                let InstructionData::IntCompare { cond: cond0, args: args0, .. } =
+                    self.func.dfg.insts[insts[0]]
+                else {
+                    return None;
+                };
+                let op_ty = self.func.dfg.value_type(args0[0]);
+                if !op_ty.is_int() || op_ty.is_vector() || op_ty.bits() > mask_elem.bits() {
+                    return None;
+                }
+                let mut a_col = Vec::with_capacity(vals.len());
+                let mut b_col = Vec::with_capacity(vals.len());
+                for &i in &insts {
+                    let InstructionData::IntCompare { cond, args: [a, b], .. } =
+                        self.func.dfg.insts[i]
+                    else {
+                        return None;
+                    };
+                    if cond != cond0 || self.func.dfg.value_type(a) != op_ty {
+                        return None;
+                    }
+                    a_col.push(self.func.dfg.resolve_aliases(a));
+                    b_col.push(self.func.dfg.resolve_aliases(b));
+                }
+                let (pa, pb) = if op_ty == mask_elem {
+                    (
+                        self.pack(&a_col, depth + 1)?,
+                        self.pack(&b_col, depth + 1)?,
+                    )
+                } else {
+                    let signed = matches!(
+                        cond0,
+                        IntCC::SignedLessThan
+                            | IntCC::SignedLessThanOrEqual
+                            | IntCC::SignedGreaterThan
+                            | IntCC::SignedGreaterThanOrEqual
+                    );
+                    (
+                        self.pack_widen_int(&a_col, op_ty, mask_elem, signed, depth + 1)?,
+                        self.pack_widen_int(&b_col, op_ty, mask_elem, signed, depth + 1)?,
+                    )
+                };
+                self.tree.extend(insts);
+                Some(Pack::Icmp {
+                    cond: cond0,
+                    op_vt: mask_vt,
+                    a: Box::new(pa),
+                    b: Box::new(pb),
+                })
+            }
+            Opcode::Fcmp => {
+                let InstructionData::FloatCompare { cond: cond0, args: args0, .. } =
+                    self.func.dfg.insts[insts[0]]
+                else {
+                    return None;
+                };
+                let op_ty = self.func.dfg.value_type(args0[0]);
+                if !op_ty.is_float() || op_ty.is_vector() || op_ty.bits() != mask_elem.bits() {
+                    return None;
+                }
+                let op_vt = op_ty.by(vals.len() as u32)?;
+                let mut a_col = Vec::with_capacity(vals.len());
+                let mut b_col = Vec::with_capacity(vals.len());
+                for &i in &insts {
+                    let InstructionData::FloatCompare { cond, args: [a, b], .. } =
+                        self.func.dfg.insts[i]
+                    else {
+                        return None;
+                    };
+                    if cond != cond0 || self.func.dfg.value_type(a) != op_ty {
+                        return None;
+                    }
+                    a_col.push(self.func.dfg.resolve_aliases(a));
+                    b_col.push(self.func.dfg.resolve_aliases(b));
+                }
+                let pa = self.pack(&a_col, depth + 1)?;
+                let pb = self.pack(&b_col, depth + 1)?;
+                self.tree.extend(insts);
+                Some(Pack::Fcmp {
+                    cond: cond0,
+                    op_vt,
+                    a: Box::new(pa),
+                    b: Box::new(pb),
+                })
+            }
+            _ => try_nonzero_int(self),
+        }
+    }
+
+    /// `PLIRON_SLP_ACC_SEL`: lift narrow integer compare operands (`src_ty`,
+    /// e.g. `i32`) to wider lane type (`dst_ty`, e.g. `i64`) via zero- or
+    /// sign-extension so narrow bitmap tests `(ireduce.i32(mask) & (1<<k)) != 0`
+    /// vectorize cleanly into `i64x2` masks.
+    fn pack_widen_int(
+        &mut self,
+        vals: &[Value],
+        src_ty: Type,
+        dst_ty: Type,
+        signed: bool,
+        depth: usize,
+    ) -> Option<Pack> {
+        if depth > 32 || src_ty.bits() >= dst_ty.bits() {
+            return None;
+        }
+        let vals: Vec<Value> = vals
+            .iter()
+            .map(|&v| self.func.dfg.resolve_aliases(v))
+            .collect();
+        let dst_esz = dst_ty.bytes() as usize;
+        // All compile-time constants -> extend each lane to `dst_ty` into `VConst`.
+        let mut const_bytes = Vec::with_capacity(dst_esz * vals.len());
+        let mut all_const = true;
+        for &v in &vals {
+            let Some(raw) = const_int(self.func, v, 4) else {
+                all_const = false;
+                break;
+            };
+            let ext = if signed {
+                let sh = 64 - src_ty.bits();
+                ((raw << sh) as i64 >> sh) as u64
+            } else {
+                raw
+            };
+            const_bytes.extend_from_slice(&ext.to_le_bytes()[..dst_esz]);
+        }
+        if all_const {
+            return Some(Pack::VConst(const_bytes));
+        }
+        // Uniform dominating scalar -> extend once and splat.
+        if vals.iter().all(|&v| v == vals[0]) && self.avail(vals[0]) {
+            return Some(Pack::ExtSplat {
+                val: vals[0],
+                signed,
+            });
+        }
+        // Unsigned bitwise ops distribute over zero-extension:
+        // `zext(a op b) == zext(a) op zext(b)`.
+        if signed {
+            return None;
+        }
+        let mut insts = SmallVec::<[Inst; 4]>::new();
+        for &v in &vals {
+            let (inst, _) = self.inst_in_block(v)?;
+            insts.push(inst);
+        }
+        let op0 = self.func.dfg.insts[insts[0]].opcode();
+        if !matches!(op0, Opcode::Band | Opcode::Bor | Opcode::Bxor)
+            || !insts.iter().all(|&i| self.func.dfg.insts[i].opcode() == op0)
+        {
+            return None;
+        }
+        let mut a_col = Vec::with_capacity(vals.len());
+        let mut b_col = Vec::with_capacity(vals.len());
+        for &i in &insts {
+            let InstructionData::Binary { args: [a, b], .. } = self.func.dfg.insts[i] else {
+                return None;
+            };
+            a_col.push(self.func.dfg.resolve_aliases(a));
+            b_col.push(self.func.dfg.resolve_aliases(b));
+        }
+        // `zext.dst_ty(ireduce.src_ty(wide) & c_k) == wide & zext(c_k)` because
+        // `zext(c_k)` has all bits `>= src_ty.bits()` equal to zero.
+        if op0 == Opcode::Band {
+            let try_unreduce = |s: &mut Self, x_col: &[Value], c_col: &[Value]| -> Option<Pack> {
+                let mut cb = Vec::with_capacity(dst_esz * c_col.len());
+                for &v in c_col {
+                    let raw = const_int(s.func, v, 4)?;
+                    cb.extend_from_slice(&raw.to_le_bytes()[..dst_esz]);
+                }
+                let mut wides = Vec::with_capacity(x_col.len());
+                for &x in x_col {
+                    let ValueDef::Result(ri, 0) = s.func.dfg.try_resolved_value_def(x)? else {
+                        return None;
+                    };
+                    let InstructionData::Unary {
+                        opcode: Opcode::Ireduce,
+                        arg: wide,
+                    } = s.func.dfg.insts[ri]
+                    else {
+                        return None;
+                    };
+                    let w = s.func.dfg.resolve_aliases(wide);
+                    if s.func.dfg.value_type(w) != dst_ty {
+                        return None;
+                    }
+                    wides.push(w);
+                }
+                let px = s.pack(&wides, depth + 1)?;
+                Some(Pack::Op {
+                    op: Opcode::Band,
+                    args: vec![px, Pack::VConst(cb)],
+                    row: usize::MAX,
+                })
+            };
+            if let Some(pk) = try_unreduce(self, &a_col, &b_col)
+                .or_else(|| try_unreduce(self, &b_col, &a_col))
+            {
+                self.tree.extend(insts);
+                return Some(pk);
+            }
+        }
+        let pa = self.pack_widen_int(&a_col, src_ty, dst_ty, false, depth + 1)?;
+        let pb = self.pack_widen_int(&b_col, src_ty, dst_ty, false, depth + 1)?;
+        self.tree.extend(insts);
+        Some(Pack::Op {
+            op: op0,
+            args: vec![pa, pb],
+            row: usize::MAX,
+        })
+    }
 }
 
 /// Split `ptr` into `(base, const_off)` — walks short `iadd(ptr, iconst)`
@@ -1964,6 +2538,19 @@ fn pack_ops_gathers(p: &Pack) -> (usize, usize) {
             (ops, gathers)
         }
         Pack::Store2 { data, .. } => pack_ops_gathers(data),
+        Pack::Def(_, inner) | Pack::Bitcast { inner, .. } => pack_ops_gathers(inner),
+        Pack::Icmp { a, b, .. } | Pack::Fcmp { a, b, .. } => {
+            let (oa, ga) = pack_ops_gathers(a);
+            let (ob, gb) = pack_ops_gathers(b);
+            (1 + oa + ob, ga + gb)
+        }
+        Pack::Select { cond, t, f } => {
+            let (oc, gc) = pack_ops_gathers(cond);
+            let (ot, gt) = pack_ops_gathers(t);
+            let (of, gf) = pack_ops_gathers(f);
+            (1 + oc + ot + of, gc + gt + gf)
+        }
+        Pack::AccParam | Pack::Ref(_) | Pack::ExtSplat { .. } => (0, 0),
         _ => (0, 0),
     }
 }
@@ -1971,8 +2558,110 @@ fn pack_ops_gathers(p: &Pack) -> (usize, usize) {
 /// Emit a packed operand tree at the cursor; returns the vector value.
 /// `rows`, when given, records the emitted vector for each `Pack::Op` whose
 /// `row` index is valid (xpack extracts lane values from these).
-fn emit_pack(pos: &mut FuncCursor, vt: Type, p: &Pack, mut rows: Option<&mut Vec<Value>>) -> Value {
+fn emit_pack(pos: &mut FuncCursor, vt: Type, p: &Pack, rows: Option<&mut Vec<Value>>) -> Value {
+    emit_pack_inner(pos, vt, p, rows, None, &mut None)
+}
+
+fn emit_pack_inner(
+    pos: &mut FuncCursor,
+    vt: Type,
+    p: &Pack,
+    mut rows: Option<&mut Vec<Value>>,
+    acc_pv: Option<Value>,
+    memo: &mut Option<Vec<Option<Value>>>,
+) -> Value {
     match p {
+        Pack::AccParam => acc_pv.expect("AccParam outside acc_apply"),
+        Pack::Ref(id) => memo
+            .as_ref()
+            .expect("Pack::Ref without memo")[*id]
+            .expect("Pack::Def must precede Pack::Ref"),
+        Pack::Def(id, inner) => {
+            let v = emit_pack_inner(pos, vt, inner, rows, acc_pv, memo);
+            if let Some(m) = memo.as_mut() {
+                if *id >= m.len() {
+                    m.resize(*id + 1, None);
+                }
+                m[*id] = Some(v);
+            }
+            v
+        }
+        Pack::ExtSplat { val, signed } => {
+            let lane_ty = vt.lane_type();
+            let ext = if *signed {
+                pos.ins().sextend(lane_ty, *val)
+            } else {
+                pos.ins().uextend(lane_ty, *val)
+            };
+            pos.ins().splat(vt, ext)
+        }
+        Pack::Bitcast {
+            src_vt,
+            flags,
+            inner,
+        } => {
+            let v = emit_pack_inner(pos, *src_vt, inner, rows, acc_pv, memo);
+            pos.ins().bitcast(vt, *flags, v)
+        }
+        Pack::Icmp { cond, op_vt, a, b } => {
+            let va = emit_pack_inner(pos, *op_vt, a, rows.as_deref_mut(), acc_pv, memo);
+            let vb = emit_pack_inner(pos, *op_vt, b, rows, acc_pv, memo);
+            if *cond == cranelift_codegen::ir::condcodes::IntCC::NotEqual {
+                // Expose `bnot(icmp eq)` so ISLE's `(band x (bnot y))` matches
+                // NEON `bic` / SSE `pandn` instead of `cmeq; mvn; and`.
+                let eq = pos
+                    .ins()
+                    .icmp(cranelift_codegen::ir::condcodes::IntCC::Equal, va, vb);
+                pos.ins().bnot(eq)
+            } else {
+                pos.ins().icmp(*cond, va, vb)
+            }
+        }
+        Pack::Fcmp { cond, op_vt, a, b } => {
+            let va = emit_pack_inner(pos, *op_vt, a, rows.as_deref_mut(), acc_pv, memo);
+            let vb = emit_pack_inner(pos, *op_vt, b, rows, acc_pv, memo);
+            pos.ins().fcmp(*cond, va, vb)
+        }
+        Pack::Select { cond, t, f } => {
+            let mask_vt = vt.as_int();
+            let (c, tv, fv) = if let Pack::Icmp {
+                cond: cranelift_codegen::ir::condcodes::IntCC::NotEqual,
+                op_vt,
+                a,
+                b,
+            } = cond.as_ref()
+            {
+                let va = emit_pack_inner(pos, *op_vt, a, rows.as_deref_mut(), acc_pv, memo);
+                let vb = emit_pack_inner(pos, *op_vt, b, rows.as_deref_mut(), acc_pv, memo);
+                let eq = pos
+                    .ins()
+                    .icmp(cranelift_codegen::ir::condcodes::IntCC::Equal, va, vb);
+                let tv = emit_pack_inner(pos, vt, t, rows.as_deref_mut(), acc_pv, memo);
+                let fv = emit_pack_inner(pos, vt, f, rows, acc_pv, memo);
+                (eq, fv, tv)
+            } else if let Pack::Op {
+                op: Opcode::Bnot,
+                args,
+                ..
+            } = cond.as_ref()
+            {
+                let c = emit_pack_inner(pos, mask_vt, &args[0], rows.as_deref_mut(), acc_pv, memo);
+                let tv = emit_pack_inner(pos, vt, t, rows.as_deref_mut(), acc_pv, memo);
+                let fv = emit_pack_inner(pos, vt, f, rows, acc_pv, memo);
+                (c, fv, tv)
+            } else {
+                let c = emit_pack_inner(pos, mask_vt, cond, rows.as_deref_mut(), acc_pv, memo);
+                let tv = emit_pack_inner(pos, vt, t, rows.as_deref_mut(), acc_pv, memo);
+                let fv = emit_pack_inner(pos, vt, f, rows, acc_pv, memo);
+                (c, tv, fv)
+            };
+            let c = if pos.func.dfg.value_type(c) != vt {
+                pos.ins().bitcast(vt, MemFlagsData::new(), c)
+            } else {
+                c
+            };
+            pos.ins().bitselect(c, tv, fv)
+        }
         Pack::Splat(v) => pos.ins().splat(vt, *v),
         Pack::VConst(bytes) => {
             let ch = pos
@@ -2146,7 +2835,7 @@ fn emit_pack(pos: &mut FuncCursor, vt: Type, p: &Pack, mut rows: Option<&mut Vec
         Pack::Op { op, args, row } => {
             let vs: Vec<Value> = args
                 .iter()
-                .map(|a| emit_pack(pos, vt, a, rows.as_deref_mut()))
+                .map(|a| emit_pack_inner(pos, vt, a, rows.as_deref_mut(), acc_pv, memo))
                 .collect();
             let v = emit_op(pos, *op, &vs);
             if let Some(rows) = rows
@@ -2166,7 +2855,7 @@ fn emit_pack(pos: &mut FuncCursor, vt: Type, p: &Pack, mut rows: Option<&mut Vec
             off,
             flags,
         } => {
-            let v = emit_pack(pos, vt, data, rows);
+            let v = emit_pack_inner(pos, vt, data, rows, acc_pv, memo);
             pos.ins().store(
                 wide_flags(*flags),
                 v,
@@ -2396,6 +3085,10 @@ fn try_block<'d>(
                                 tree: FxHashSet::default(),
                                 na,
                                 ps_iso,
+                                acc_params: None,
+                                cmp64: false,
+                                used_acc_param: false,
+                                memo: None,
                             }
                             .analyze(&run);
                             if let Some(pl) = plan {
@@ -2755,7 +3448,20 @@ pub fn run(
     simd: bool,
     x64: bool,
 ) -> usize {
-    run_inner(func, an, na, simd, x64, true)
+    run_inner(func, an, na, simd, x64, !x64, true)
+}
+
+/// Same as [`run`], with explicit `cmp64` (whether 64-bit vector integer
+/// compares are cheap on the target ISA).
+pub fn run_with(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    na: &FxHashSet<Value>,
+    simd: bool,
+    x64: bool,
+    cmp64: bool,
+) -> usize {
+    run_inner(func, an, na, simd, x64, cmp64, true)
 }
 
 /// Store-seeded half of [`run`] only (no xpack): cheap post-`mergechain`
@@ -2767,7 +3473,7 @@ pub fn run_stores(
     simd: bool,
     x64: bool,
 ) -> usize {
-    run_inner(func, an, na, simd, x64, false)
+    run_inner(func, an, na, simd, x64, !x64, false)
 }
 
 fn run_inner(
@@ -2776,6 +3482,7 @@ fn run_inner(
     na: &FxHashSet<Value>,
     simd: bool,
     x64: bool,
+    cmp64: bool,
     do_xpack: bool,
 ) -> usize {
     // This is the first owned pass after the if-conversion point where the
@@ -2788,7 +3495,7 @@ fn run_inner(
     }
     // `PLIRON_SLP_ACC`: loop-carried lane accumulators, ahead of the
     // store-seeded packs (their exits' scalar stores become packable).
-    let acc = if acc_on() { run_acc(func, an, na, x64) } else { 0 };
+    let acc = if acc_on() { run_acc(func, an, na, x64, cmp64) } else { 0 };
     if acc > 0 {
         // The lanes' scalar trees (loads, multiplies) are dead now.
         crate::jumpthread::remove_dead_insts(func, true);
@@ -3990,7 +4697,20 @@ impl X<'_> {
             Pack::U32ByteToU16x8 { .. } => (7, 0),
             Pack::WordBytesF32 { .. } => (5, 0),
             Pack::Gather(_) => (2, 0),
-            Pack::Vec(_) | Pack::Scalar(_) => (0, 0),
+            Pack::Vec(_) | Pack::Scalar(_) | Pack::AccParam | Pack::Ref(_) => (0, 0),
+            Pack::ExtSplat { .. } => (2, 0),
+            Pack::Def(_, inner) | Pack::Bitcast { inner, .. } => self.col_cost(inner),
+            Pack::Icmp { a, b, .. } | Pack::Fcmp { a, b, .. } => {
+                let (ea, na) = self.col_cost(a);
+                let (eb, nb) = self.col_cost(b);
+                (1 + ea + eb, na + nb)
+            }
+            Pack::Select { cond, t, f } => {
+                let (ec, nc) = self.col_cost(cond);
+                let (et, nt) = self.col_cost(t);
+                let (ef, nf) = self.col_cost(f);
+                (1 + ec + et + ef, nc + nt + nf)
+            }
             Pack::Store2 { data, .. } => {
                 let (e, n) = self.col_cost(data);
                 (1 + e, 1 + n)
@@ -4385,7 +5105,22 @@ fn finish_plan(
                     leaf_defs.insert(d);
                 }
             }
-            Pack::Dup(_) => {}
+            Pack::Dup(_) | Pack::AccParam | Pack::Ref(_) => {}
+            Pack::ExtSplat { val, .. } => {
+                if let Some(d) = x.def(*val) {
+                    leaf_defs.insert(d);
+                }
+            }
+            Pack::Def(_, inner) | Pack::Bitcast { inner, .. } => leaf_walk(x, inner, leaf_defs),
+            Pack::Icmp { a, b, .. } | Pack::Fcmp { a, b, .. } => {
+                leaf_walk(x, a, leaf_defs);
+                leaf_walk(x, b, leaf_defs);
+            }
+            Pack::Select { cond, t, f } => {
+                leaf_walk(x, cond, leaf_defs);
+                leaf_walk(x, t, leaf_defs);
+                leaf_walk(x, f, leaf_defs);
+            }
         }
     }
     let mut leaf_defs: FxHashSet<Inst> = FxHashSet::default();
@@ -5120,7 +5855,20 @@ fn pack_vals(p: &Pack, func: &Function, out: &mut FxHashSet<Value>) {
         Pack::WordBytesF32 { word } => {
             out.insert(func.dfg.resolve_aliases(*word));
         }
-        Pack::Dup(_) => {}
+        Pack::Dup(_) | Pack::AccParam | Pack::Ref(_) => {}
+        Pack::ExtSplat { val, .. } => {
+            out.insert(func.dfg.resolve_aliases(*val));
+        }
+        Pack::Def(_, inner) | Pack::Bitcast { inner, .. } => pack_vals(inner, func, out),
+        Pack::Icmp { a, b, .. } | Pack::Fcmp { a, b, .. } => {
+            pack_vals(a, func, out);
+            pack_vals(b, func, out);
+        }
+        Pack::Select { cond, t, f } => {
+            pack_vals(cond, func, out);
+            pack_vals(t, func, out);
+            pack_vals(f, func, out);
+        }
         Pack::Store2 { data, base, .. } => {
             pack_vals(data, func, out);
             out.insert(func.dfg.resolve_aliases(*base));
@@ -5688,6 +6436,39 @@ fn acc_on() -> bool {
     *ON
 }
 
+fn acc_sel_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SLP_ACC_SEL", "1"));
+    *ON
+}
+
+/// True if `u` is a `Brif` inside `lp.body` whose condition does NOT use
+/// `val`, and `val` appears ONLY in the `BlockArg` list of loop-exit
+/// destination(s) (`!lp.body.contains(&dest)`), never on any in-loop edge.
+fn is_exit_brif_use(func: &Function, lp: &AccLoop, u: Inst, val: Value) -> bool {
+    let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[u] else {
+        return false;
+    };
+    if func.dfg.resolve_aliases(arg) == val {
+        return false;
+    }
+    let mut saw_exit = false;
+    for bc in blocks {
+        let dest = bc.block(&func.dfg.value_lists);
+        let uses_val = bc
+            .args(&func.dfg.value_lists)
+            .any(|ba| matches!(ba, BlockArg::Value(v) if func.dfg.resolve_aliases(v) == val));
+        if lp.body.contains(&dest) {
+            if uses_val {
+                return false;
+            }
+        } else if uses_val {
+            saw_exit = true;
+        }
+    }
+    saw_exit
+}
+
 /// Operand positions the accumulator may occupy in a lane op.
 fn acc_positions(op: Opcode) -> &'static [usize] {
     match op {
@@ -5807,6 +6588,7 @@ fn acc_lanes(func: &Function, us: &crate::uses::Uses, lp: &AccLoop) -> Vec<AccLa
     let Some(bargs) = edge_args(func, lp.latch, lp.h) else { return Vec::new() };
     let params = func.dfg.block_params(lp.h);
     let inside = |i: Inst| func.layout.inst_block(i).is_some_and(|b| lp.body.contains(&b));
+    let sel_on = acc_sel_on();
     let mut out = Vec::new();
     for (j, &p) in params.iter().enumerate() {
         let ty = func.dfg.value_type(p);
@@ -5820,53 +6602,114 @@ fn acc_lanes(func: &Function, us: &crate::uses::Uses, lp: &AccLoop) -> Vec<AccLa
             continue;
         }
         let op = func.dfg.insts[inst].opcode();
-        let args: Vec<Value> = func
-            .dfg
-            .inst_args(inst)
-            .iter()
-            .map(|&v| func.dfg.resolve_aliases(v))
-            .collect();
-        let Some(&accpos) = acc_positions(op)
-            .iter()
-            .find(|&&k| args.get(k) == Some(&p))
-        else {
-            continue;
+        let block = func.layout.inst_block(inst).unwrap();
+        let accpos = if sel_on && op == Opcode::Select {
+            // `p` may be read multiple times inside `block` (e.g. `select` +
+            // `fadd`/`bitcast` in the packed tree); exact containment in
+            // `ctx.tree` is verified in `acc_plan`. Exit-only `brif` edges out
+            // of `lp.body` are split into a cold exit trampoline in `acc_apply`.
+            let mut in_block = false;
+            let mut bad_p = false;
+            for &(_, u) in us.sites(p) {
+                if !inside(u) || is_exit_brif_use(func, lp, u, p) {
+                    continue;
+                }
+                if func.layout.inst_block(u) == Some(block) && u != lp.latch {
+                    in_block = true;
+                } else {
+                    bad_p = true;
+                    break;
+                }
+            }
+            if !in_block || bad_p {
+                continue;
+            }
+            usize::MAX
+        } else {
+            let args: Vec<Value> = func
+                .dfg
+                .inst_args(inst)
+                .iter()
+                .map(|&v| func.dfg.resolve_aliases(v))
+                .collect();
+            let Some(&ap) = acc_positions(op)
+                .iter()
+                .find(|&&k| args.get(k) == Some(&p))
+            else {
+                continue;
+            };
+            if args.iter().filter(|&&v| v == p).count() != 1 {
+                continue;
+            }
+            // `p`: read by the lane op, otherwise only past the loop (or on an
+            // exit-only `brif` edge when `PLIRON_SLP_ACC_SEL=1`).
+            if us.sites(p).iter().any(|&(_, u)| {
+                u != inst && inside(u) && !(sel_on && is_exit_brif_use(func, lp, u, p))
+            }) {
+                continue;
+            }
+            ap
         };
-        if args.iter().filter(|&&v| v == p).count() != 1 {
-            continue;
-        }
-        // `p`: read by the lane op, otherwise only past the loop.
-        if us.sites(p).iter().any(|&(_, u)| u != inst && inside(u)) {
-            continue;
-        }
-        // `a`: passed once on the back edge, otherwise only past the loop.
+        // `a`: passed on the back edge (slot `j`), otherwise only past the loop
+        // (or on an exit-only `brif` edge / extra back-edge shadow slots when
+        // `PLIRON_SLP_ACC_SEL=1`, e.g. `licm` store-promotion copies).
         let mut on_latch = 0;
         let mut bad = false;
         for &(_, u) in us.sites(a) {
             if u == lp.latch {
                 on_latch += 1;
-            } else if inside(u) {
+            } else if inside(u) && !(sel_on && is_exit_brif_use(func, lp, u, a)) {
                 bad = true;
             }
         }
-        let n_in_latch = func
-            .dfg
-            .inst_values(lp.latch)
-            .filter(|&v| func.dfg.resolve_aliases(v) == a)
-            .count();
-        if bad || on_latch == 0 || n_in_latch != 1 {
+        let latch_ok = if sel_on {
+            // `a` must not be the `brif` condition or appear on `lp.latch`'s
+            // non-`lp.h` branch arm (only in `lp.latch`'s edge to `lp.h`).
+            match func.dfg.insts[lp.latch] {
+                InstructionData::Jump { .. } => true,
+                InstructionData::Brif { arg, blocks, .. } => {
+                    func.dfg.resolve_aliases(arg) != a
+                        && blocks.iter().all(|bc| {
+                            bc.block(&func.dfg.value_lists) == lp.h
+                                || !bc.args(&func.dfg.value_lists).any(|ba| {
+                                    matches!(ba, BlockArg::Value(v) if func.dfg.resolve_aliases(v) == a)
+                                })
+                        })
+                }
+                _ => false,
+            }
+        } else {
+            func.dfg
+                .inst_values(lp.latch)
+                .filter(|&v| func.dfg.resolve_aliases(v) == a)
+                .count()
+                == 1
+        };
+        if bad || on_latch == 0 || !latch_ok {
             continue;
         }
-        let block = func.layout.inst_block(inst).unwrap();
         out.push(AccLane { j, p, inst, op, accpos, ty, block });
     }
     out
 }
 
+enum AccKind {
+    Op {
+        cols: Vec<(usize, Pack)>,
+    },
+    /// `PLIRON_SLP_ACC_SEL`: full packed select tree rooted at `lanes`, plus
+    /// every `p`-dependent scalar inst in `ctx.tree` (including `l.inst`) that
+    /// must be removed when `l.p` is dropped from `lp.h`.
+    Select {
+        root: Pack,
+        drop_insts: Vec<Inst>,
+    },
+}
+
 /// A packed group, ready to emit.
 struct AccPlan {
     lanes: Vec<AccLane>,
-    cols: Vec<(usize, Pack)>,
+    kind: AccKind,
     vt: Type,
     emit: Inst,
 }
@@ -5876,8 +6719,10 @@ fn acc_plan(
     dt: &DominatorTree,
     an: &crate::pipeline::Analysis,
     na: &FxHashSet<Value>,
+    lp: &AccLoop,
     lanes: &[AccLane],
     x64: bool,
+    cmp64: bool,
 ) -> Option<AccPlan> {
     let dead_set = std::cell::RefCell::new(FxHashSet::default());
     let us = Uses {
@@ -5887,6 +6732,7 @@ fn acc_plan(
         covers: FxHashMap::default(),
         snap: func.dfg.num_insts(),
     };
+    let inside = |i: Inst| func.layout.inst_block(i).is_some_and(|b| lp.body.contains(&b));
     let mut ps_iso = None;
     let mut s = 0;
     while s < lanes.len() {
@@ -5906,11 +6752,18 @@ fn acc_plan(
             }) {
                 continue;
             }
+            if g.iter().enumerate().any(|(i, a)| {
+                g[i + 1..].iter().any(|b| b.inst == a.inst)
+            }) {
+                continue;
+            }
             let block = g[0].block;
             let insts: Vec<Inst> = func.layout.block_insts(block).collect();
             let mut pos = PosMap::new(func);
             pos.load(&insts);
             let emit = g.iter().map(|l| pos_at(&pos, l.inst)).max().unwrap();
+            let ps: Vec<Value> = g.iter().map(|l| l.p).collect();
+            let is_sel = g[0].op == Opcode::Select;
             let mut ctx = Ctx {
                 func,
                 domtree: dt,
@@ -5925,35 +6778,133 @@ fn acc_plan(
                 tree: FxHashSet::default(),
                 na,
                 ps_iso: &mut ps_iso,
+                acc_params: is_sel.then_some(ps.as_slice()),
+                cmp64,
+                used_acc_param: false,
+                memo: is_sel.then(Vec::new),
             };
-            let nargs = func.dfg.inst_args(g[0].inst).len();
-            let mut cols = Vec::new();
-            let mut nops = 1;
-            let mut ngath = 0;
-            for q in 0..nargs {
-                if q == g[0].accpos {
+            let kind = if is_sel {
+                let roots: Vec<Value> = g
+                    .iter()
+                    .map(|l| func.dfg.first_result(l.inst))
+                    .collect();
+                let Some(root) = ctx.pack(&roots, 0) else {
+                    continue;
+                };
+                if !ctx.used_acc_param || matches!(root, Pack::Gather(_)) {
                     continue;
                 }
-                let col: Vec<Value> = g
-                    .iter()
-                    .map(|l| func.dfg.resolve_aliases(func.dfg.inst_args(l.inst)[q]))
-                    .collect();
-                let Some(pk) = ctx.pack(&col, 0) else {
-                    cols.clear();
-                    break;
-                };
-                if matches!(pk, Pack::Gather(_)) {
-                    cols.clear();
-                    break;
+                let (nops, ngath) = pack_ops_gathers(&root);
+                if nops < 2 || (ngath > 0 && nops < ngath * 3) {
+                    continue;
                 }
-                let (o, gth) = pack_ops_gathers(&pk);
-                nops += o;
-                ngath += gth;
-                cols.push((q, pk));
-            }
-            if cols.len() + 1 != nargs || (ngath > 0 && nops < ngath * 3) {
-                continue;
-            }
+                // Compute `D`: every inst in `ctx.tree` (sorted in block layout
+                // order) that transitively depends on any `l.p`. Every in-loop
+                // non-exit use of every `l.p` must lie in `D`, and every
+                // non-root inst in `D` must have ALL its uses (anywhere in the
+                // function) inside `D` so removing `l.p` and `D` leaves zero
+                // dangling uses.
+                let mut tree_in_blk: Vec<(usize, Inst)> = ctx
+                    .tree
+                    .iter()
+                    .filter_map(|&i| pos_get(&pos, i).map(|p| (p, i)))
+                    .collect();
+                tree_in_blk.sort_unstable_by_key(|&(p, _)| p);
+                let p_set: FxHashSet<Value> = ps.iter().copied().collect();
+                let root_set: FxHashSet<Inst> = g.iter().map(|l| l.inst).collect();
+                let mut d_set: FxHashSet<Inst> = FxHashSet::default();
+                let mut d_vals: FxHashSet<Value> = FxHashSet::default();
+                let mut drop_insts: Vec<Inst> = Vec::new();
+                let mut pure_ok = true;
+                for (_, i) in tree_in_blk {
+                    let dep = func.dfg.inst_args(i).iter().any(|&v| {
+                        let rv = func.dfg.resolve_aliases(v);
+                        p_set.contains(&rv) || d_vals.contains(&rv)
+                    });
+                    if dep {
+                        let op = func.dfg.insts[i].opcode();
+                        if op.can_load()
+                            || op.can_store()
+                            || op.is_call()
+                            || op.can_trap()
+                            || op.other_side_effects()
+                        {
+                            pure_ok = false;
+                            break;
+                        }
+                        d_set.insert(i);
+                        drop_insts.push(i);
+                        for &r in func.dfg.inst_results(i) {
+                            d_vals.insert(func.dfg.resolve_aliases(r));
+                        }
+                    }
+                }
+                if !pure_ok || !root_set.iter().all(|i| d_set.contains(i)) {
+                    continue;
+                }
+                let p_uses_ok = g.iter().all(|l| {
+                    us.shared.sites(l.p).iter().all(|&(_, u)| {
+                        d_set.contains(&u) || !inside(u) || is_exit_brif_use(func, lp, u, l.p)
+                    })
+                });
+                if !p_uses_ok {
+                    continue;
+                }
+                let d_uses_ok = drop_insts.iter().all(|&i| {
+                    root_set.contains(&i)
+                        || func.dfg.inst_results(i).iter().all(|&r| {
+                            us.shared
+                                .sites(func.dfg.resolve_aliases(r))
+                                .iter()
+                                .all(|&(_, u)| d_set.contains(&u))
+                        })
+                });
+                if !d_uses_ok {
+                    continue;
+                }
+                // Soundness guard: no emitted scalar leaf (`Gather`/`Splat`/
+                // `ExtSplat`/`Load` base) may read a deleted `l.p` or any
+                // result of `drop_insts`.
+                let mut leaf_vals: FxHashSet<Value> = FxHashSet::default();
+                pack_vals(&root, func, &mut leaf_vals);
+                if leaf_vals
+                    .iter()
+                    .any(|v| p_set.contains(v) || d_vals.contains(v))
+                {
+                    continue;
+                }
+                AccKind::Select { root, drop_insts }
+            } else {
+                let nargs = func.dfg.inst_args(g[0].inst).len();
+                let mut cols = Vec::new();
+                let mut nops = 1;
+                let mut ngath = 0;
+                for q in 0..nargs {
+                    if q == g[0].accpos {
+                        continue;
+                    }
+                    let col: Vec<Value> = g
+                        .iter()
+                        .map(|l| func.dfg.resolve_aliases(func.dfg.inst_args(l.inst)[q]))
+                        .collect();
+                    let Some(pk) = ctx.pack(&col, 0) else {
+                        cols.clear();
+                        break;
+                    };
+                    if matches!(pk, Pack::Gather(_)) {
+                        cols.clear();
+                        break;
+                    }
+                    let (o, gth) = pack_ops_gathers(&pk);
+                    nops += o;
+                    ngath += gth;
+                    cols.push((q, pk));
+                }
+                if cols.len() + 1 != nargs || (ngath > 0 && nops < ngath * 3) {
+                    continue;
+                }
+                AccKind::Op { cols }
+            };
             // The merged loads read at `emit`: nothing between the earliest
             // packed load and there may write what they read.
             let mut ok = true;
@@ -5968,8 +6919,8 @@ fn acc_plan(
                         ok = false;
                         break;
                     };
-                    for &(li, lp, ref la, le) in &tloads {
-                        if lp < pp && !ctx.mem_disjoint(i, &il, isz, li, la, le) {
+                    for &(li, lp_pos, ref la, le) in &tloads {
+                        if lp_pos < pp && !ctx.mem_disjoint(i, &il, isz, li, la, le) {
                             ok = false;
                         }
                     }
@@ -5982,7 +6933,12 @@ fn acc_plan(
                 continue;
             }
             let Some(vt) = ty.by(n as u32) else { continue };
-            done = Some(AccPlan { lanes: g.to_vec(), cols, vt, emit: insts[emit] });
+            done = Some(AccPlan {
+                lanes: g.to_vec(),
+                kind,
+                vt,
+                emit: insts[emit],
+            });
             break;
         }
         if done.is_some() {
@@ -5994,26 +6950,46 @@ fn acc_plan(
 }
 
 fn acc_apply(func: &mut Function, us: &crate::uses::Uses, lp: &AccLoop, plan: AccPlan) {
-    let AccPlan { lanes, cols, vt, emit } = plan;
+    let AccPlan {
+        lanes,
+        kind,
+        vt,
+        emit,
+    } = plan;
     let h = lp.h;
     let pv = func.dfg.append_block_param(h, vt);
     // Vector operand trees and the vector op, ahead of the last lane op.
-    let mut cur = FuncCursor::new(func).at_inst(emit);
-    let nargs = cur.func.dfg.inst_args(lanes[0].inst).len();
-    let mut ops: Vec<Value> = Vec::with_capacity(nargs);
-    let mut ci = 0;
-    for q in 0..nargs {
-        if q == lanes[0].accpos {
-            ops.push(pv);
-        } else {
-            let v = emit_pack(&mut cur, vt, &cols[ci].1, None);
-            debug_assert_eq!(cols[ci].0, q);
-            ci += 1;
-            ops.push(v);
+    let (va, drop_insts): (Value, Vec<Inst>) = match kind {
+        AccKind::Op { cols } => {
+            let mut cur = FuncCursor::new(func).at_inst(emit);
+            let nargs = cur.func.dfg.inst_args(lanes[0].inst).len();
+            let mut ops: Vec<Value> = Vec::with_capacity(nargs);
+            let mut ci = 0;
+            for q in 0..nargs {
+                if q == lanes[0].accpos {
+                    ops.push(pv);
+                } else {
+                    let v = emit_pack(&mut cur, vt, &cols[ci].1, None);
+                    debug_assert_eq!(cols[ci].0, q);
+                    ci += 1;
+                    ops.push(v);
+                }
+            }
+            let va = emit_op(&mut cur, lanes[0].op, &ops);
+            let drops = lanes.iter().map(|l| l.inst).collect();
+            (va, drops)
         }
-    }
-    let va = emit_op(&mut cur, lanes[0].op, &ops);
-    // Lane reads past the loop.
+        AccKind::Select { root, drop_insts } => {
+            let mut cur = FuncCursor::new(func).at_inst(emit);
+            let mut memo = Some(Vec::new());
+            let va = emit_pack_inner(&mut cur, vt, &root, None, Some(pv), &mut memo);
+            (va, drop_insts)
+        }
+    };
+    // Lane reads past the loop. Uses on an exit-only `brif` edge inside
+    // `lp.body` are split into a single shared cold exit trampoline block per
+    // `(brif, branch_slot)` so `extractlane` never executes inside the loop.
+    let mut exit_tramps: FxHashMap<(Inst, usize), (Block, Inst)> = FxHashMap::default();
     let mut fix = |func: &mut Function, old: Value, vec: Value, k: u8, skip: &[Inst]| {
         let mut sites: Vec<Inst> = us.sites(old).iter().map(|&(_, u)| u).collect();
         sites.sort();
@@ -6022,14 +6998,70 @@ fn acc_apply(func: &mut Function, us: &crate::uses::Uses, lp: &AccLoop, plan: Ac
             if skip.contains(&u) || func.layout.inst_block(u).is_none() {
                 continue;
             }
-            let mut c = FuncCursor::new(func).at_inst(u);
-            let e = c.ins().extractlane(vec, k);
-            c.func.dfg.map_inst_values(u, |v| if v == old { e } else { v });
+            let in_loop = func
+                .layout
+                .inst_block(u)
+                .is_some_and(|b| lp.body.contains(&b));
+            if in_loop {
+                for slot in 0..2 {
+                    if let Some(&(_, jump_inst)) = exit_tramps.get(&(u, slot)) {
+                        if func.dfg.inst_values(jump_inst).any(|v| v == old) {
+                            let mut c = FuncCursor::new(func).at_inst(jump_inst);
+                            let e = c.ins().extractlane(vec, k);
+                            c.func
+                                .dfg
+                                .map_inst_values(jump_inst, |v| if v == old { e } else { v });
+                        }
+                        continue;
+                    }
+                    let exit_target = if let InstructionData::Brif { blocks, .. } = func.dfg.insts[u]
+                    {
+                        let bc = blocks[slot];
+                        let dest = bc.block(&func.dfg.value_lists);
+                        let uses_old = bc
+                            .args(&func.dfg.value_lists)
+                            .any(|ba| matches!(ba, BlockArg::Value(v) if v == old));
+                        if !lp.body.contains(&dest) && uses_old {
+                            Some((dest, bc.args(&func.dfg.value_lists).collect::<Vec<_>>()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((old_dest, old_args)) = exit_target {
+                        let tramp = func.dfg.make_block();
+                        func.layout.append_block(tramp);
+                        let jump_inst = {
+                            let mut tc = FuncCursor::new(func).at_bottom(tramp);
+                            tc.ins().jump(old_dest, &old_args)
+                        };
+                        let new_bc = cranelift_codegen::ir::BlockCall::new(
+                            tramp,
+                            [],
+                            &mut func.dfg.value_lists,
+                        );
+                        if let InstructionData::Brif { blocks, .. } = &mut func.dfg.insts[u] {
+                            blocks[slot] = new_bc;
+                        }
+                        exit_tramps.insert((u, slot), (tramp, jump_inst));
+                        let mut c = FuncCursor::new(func).at_inst(jump_inst);
+                        let e = c.ins().extractlane(vec, k);
+                        c.func
+                            .dfg
+                            .map_inst_values(jump_inst, |v| if v == old { e } else { v });
+                    }
+                }
+            } else {
+                let mut c = FuncCursor::new(func).at_inst(u);
+                let e = c.ins().extractlane(vec, k);
+                c.func.dfg.map_inst_values(u, |v| if v == old { e } else { v });
+            }
         }
     };
     for (k, l) in lanes.iter().enumerate() {
         let a = func.dfg.first_result(l.inst);
-        fix(func, l.p, pv, k as u8, &[l.inst]);
+        fix(func, l.p, pv, k as u8, &drop_insts);
         fix(func, a, va, k as u8, &[lp.latch]);
     }
     // Entry edges: the initial vector from the lanes' initial values.
@@ -6073,8 +7105,16 @@ fn acc_apply(func: &mut Function, us: &crate::uses::Uses, lp: &AccLoop, plan: Ac
         args.push(BlockArg::Value(va));
         set_edge_args(func, lp.latch, h, args);
     }
-    // Drop the scalar lanes' params and edge slots, then the lane ops.
+    // Drop the scalar lanes' params and edge slots, then all `p`-dependent
+    // lane ops (in reverse order so no dead def briefly lingers).
     let drop: FxHashSet<usize> = lanes.iter().map(|l| l.j).collect();
+    // If `lp.latch` also passes a lane's `a_k` into a kept shadow param slot
+    // (`m != l.j`), materialize `extractlane(va, k)` right before `lp.latch`
+    // for those kept slots before removing `l.inst`.
+    let lane_a: Vec<Value> = lanes
+        .iter()
+        .map(|l| func.dfg.first_result(l.inst))
+        .collect();
     let old: Vec<Value> = func.dfg.detach_block_params(h).as_slice(&func.dfg.value_lists).to_vec();
     for (k, &v) in old.iter().enumerate() {
         if drop.contains(&k) {
@@ -6084,9 +7124,8 @@ fn acc_apply(func: &mut Function, us: &crate::uses::Uses, lp: &AccLoop, plan: Ac
         let nv = func.dfg.append_block_param(h, vty);
         func.dfg.change_to_alias(v, nv);
     }
-    let mut edges: Vec<Inst> = lp.entries.clone();
-    edges.push(lp.latch);
-    for e in edges {
+    let mut latch_ext: Vec<Option<Value>> = vec![None; lanes.len()];
+    for &e in &lp.entries {
         let args: Vec<BlockArg> = edge_args(func, e, h)
             .unwrap()
             .into_iter()
@@ -6096,8 +7135,30 @@ fn acc_apply(func: &mut Function, us: &crate::uses::Uses, lp: &AccLoop, plan: Ac
             .collect();
         set_edge_args(func, e, h, args);
     }
-    for l in &lanes {
-        func.layout.remove_inst(l.inst);
+    {
+        let raw = edge_args(func, lp.latch, h).unwrap();
+        let mut args: Vec<BlockArg> = Vec::with_capacity(raw.len());
+        for (slot, ba) in raw.into_iter().enumerate() {
+            if drop.contains(&slot) {
+                continue;
+            }
+            if let BlockArg::Value(v) = ba
+                && let Some(lane_idx) = lane_a.iter().position(|&av| av == v)
+            {
+                let ex = *latch_ext[lane_idx].get_or_insert_with(|| {
+                    let mut c = FuncCursor::new(func).at_inst(lp.latch);
+                    c.ins().extractlane(va, lane_idx as u8)
+                });
+                args.push(BlockArg::Value(ex));
+            } else {
+                args.push(ba);
+            }
+        }
+        set_edge_args(func, lp.latch, h, args);
+    }
+    for &i in drop_insts.iter().rev() {
+        func.layout.remove_inst(i);
+        func.dfg.clear_results(i);
     }
 }
 
@@ -6235,6 +7296,7 @@ fn run_acc(
     an: &mut crate::pipeline::Analysis,
     na: &FxHashSet<Value>,
     x64: bool,
+    cmp64: bool,
 ) -> usize {
     let loops = {
         let (cfg, dt) = an.cfg_dt(func);
@@ -6258,7 +7320,8 @@ fn run_acc(
                 if lanes.len() < 2 {
                     None
                 } else {
-                    acc_plan(func, an_ref.domtree(), an_ref, na, &lanes, x64).map(|p| (p, us))
+                    acc_plan(func, an_ref.domtree(), an_ref, na, lp, &lanes, x64, cmp64)
+                        .map(|p| (p, us))
                 }
             };
             let Some((plan, us)) = plan else { break };
