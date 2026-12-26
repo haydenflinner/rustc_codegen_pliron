@@ -122,12 +122,10 @@ Ran `PLIRON_INLINE_CLEAN=1 PLIRON_SCALAR_M2R=1 PLIRON_IR_SCCP=1 PLIRON_H2S=1 PLI
 
 Passed highlights: `cgucache`, `cmp3`, `wasm_smoke`, `lto`, `xdedup`, `inlinerecx`, `ehcatch`, `ehresume`, `loopvec`, `punroll`, `unswitch`, all `poison:*`, and all `optin:*`.
 
-| Failing job | Symptom | Likely owner |
+| Failing job | Symptom | Resolution / attribution |
 |---|---|---|
-| `lowerfree-wasm` | **ICE / panic** in `pliron-clif-opt/src/bunroll.rs:335:45` (`rec_expr_flat`: `return Some((k, d + s))` — unchecked add overflow; needs `checked_add(s)?`) | Pre-existing `bunroll.rs` overflow bug exposed by the opt-in stack |
-| `debuginfo` | `lldb` at O2 `main.rs:41` (`debuginfo2`): `k=5`, `x=2`, `error: no variable named 'acc' found in this frame` | `PLIRON_SCALAR_M2R=1` likely promoting `acc` without preserving debuginfo location |
-| `pngchunk` | `avg has no uhadd` | `M2R`/`SCCP`/`EDGEFWD_BRIFCONST` altering loop/phi shape before vectorization |
-| `pngzip` | `4 chunk tests still compare against 32` | Same CFG/phi-shape interaction |
-| `pngfilt` | `up is not vector code` | Same CFG/phi-shape interaction |
+| `lowerfree-wasm` | **ICE / panic** in `pliron-clif-opt/src/bunroll.rs:335:45` (`rec_expr_flat`: `return Some((k, d + s))`) | **Fixed**: `checked_add(s)?` in both `rec_expr_flat` and `rec_expr_cyc` (`bunroll.rs:274,335`), regression test `rec_expr_checked_add_overflow_returns_none` passes, and `lowerfree-wasm` passes end-to-end under all 5 knobs. |
+| `debuginfo` | `lldb` at O2 `main.rs:41` (`debuginfo2`): `k=5`, `x=2`, `error: no variable named 'acc' found in this frame` | **Fixed**: bisected solely to `PLIRON_SCALAR_M2R=1` via `llvm-dwarfdump`. Mirrored `dbg::drop_spills` in `pliron-ir-opt/src/ptrfwd.rs` (skip promoting declared slots when `!d.values`; when `d.values`, attach `dbg_notes` piece ids to every created phi block param and erased store value, then drop from `alloca_decls`). `ptrfwd` `17/17`, `llvm-dwarfdump --verify` `No errors.`, and `lldb` reports `k = 5, acc = 15, x = 2` under all 5 knobs. |
+| `pngchunk`, `pngzip`, `pngfilt` | `avg has no uhadd`, `4 chunk tests still compare against 32`, `up is not vector code` | **Attributed (interaction, not miscompile)**: every knob alone (`INLINE_CLEAN`, `SCALAR_M2R`, `IR_SCCP`, `H2S`, `EDGEFWD_BRIFCONST`) plus `SCCP+H2S`, `M2R+H2S`, `INLINE_CLEAN+SCCP`, and `SCCP+EDGEFWD_BRIFCONST` all pass all 3. **Only the pair `PLIRON_SCALAR_M2R=1 PLIRON_IR_SCCP=1`** fails all 3. All three are zipped `chunks_exact(32)` slice loops: `M2R+SCCP` enters CLIF on `pngchunk::avg` with the same 221 blocks as `SCCP` alone (only 36 dead `iconst.i64 0` / alias / `iadd 16` lines removed), yet downstream `loopvec` hits `vec bail: trip <= 33 below one vector group` (`pliron-clif-opt/src/loopvec.rs:3337`) instead of recognizing `trip == 32` (`uhadd=2 -> 0`, `34 -> 43` final blocks). Ordering/shape constraint: flipping `M2R+SCCP` together needs `loopidiom::count_trip_max` / `loopvec` to tolerate the post-`M2R+SCCP` `chunks_exact(32)` shape (unrelated to `edgefwd`). |
 
-None of these affect default builds (`main` stays clean with all five knobs default-off), and each gives a crisp prerequisite before any future flip.
+None of these affect default builds (`main` stays clean with all five knobs default-off).
