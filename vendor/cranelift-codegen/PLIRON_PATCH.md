@@ -6018,4 +6018,7 @@ the domtree preorder. Under `PLIRON_ELABKEEP_VCONST=1` (keyed in
 `stepcache.rs::VENDOR_KNOBS`), `vconst` is recorded in `orig_block` and
 keeps its out-of-loop placement across call-free loops (`!call_loops.contains(&l)`),
 stopping at calling loops so 128-bit vector constants are never held live
-across calls. Test `pliron-clif-opt/tests/elabkeep_vconst.rs`.
+across calls. Test `pliron-clif-opt/tests/elabkeep_vconst.rs`. Default on
+since 2026-12-26 (`PLIRON_ELABKEEP_VCONST=0` off): httparse exact
+1.1480x -> 1.0916x (-5.66M), 10/10 popular crates flat or better,
+smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`.

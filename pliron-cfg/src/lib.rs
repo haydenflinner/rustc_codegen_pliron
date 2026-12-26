@@ -144,6 +144,17 @@ pub const DEFAULT_ON: &[&str] = &[
     // checksums equal, smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`.
     // Test `clif_constload_vec.rs`. Off switch: `PLIRON_CLIF_CONSTLOAD_VEC=0`.
     "PLIRON_CLIF_CONSTLOAD_VEC",
+    // 2026-12-26 (`docs/history/2026-12-26-httparse.md`): vendored
+    // `PLIRON_ELABKEEP_VCONST` (`elaborate.rs` default on, `=0` off; listed
+    // here for env-matrix visibility) keeps hoisted `vconst` out of
+    // call-free loops during egraph elaboration while stopping at calling
+    // loops (`call_loops`) so 128-bit vector constants never spill across
+    // calls. httparse exact: `parse_headers_iter_uninit` 92.56M -> 86.90M
+    // (-5.66M), total 115.26M -> 109.60M (1.1480x -> 1.0916x); 10/10
+    // popular crates flat or better, checksums equal, smoke+std 8,581 fns
+    // 0 bad under `PLIRON_VERIFY=full`. Test `elabkeep_vconst.rs`.
+    // Off switch: `PLIRON_ELABKEEP_VCONST=0`.
+    "PLIRON_ELABKEEP_VCONST",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`

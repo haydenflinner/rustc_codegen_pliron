@@ -256,8 +256,8 @@ pub(crate) fn keep_c2(func: &Function, inst: Inst) -> bool {
     (elab_keep_c2_on() && const_cost(func, inst) >= 2) || (elab_keep_fc_on() && fconst_cost(func, inst) >= 2)
 }
 
-/// PLIRON (`PLIRON_ELABKEEP_VCONST`, opt-in): a `vconst` keeps the
-/// pipeline's out-of-loop placement across call-free loops. `ELABKEEP`'s
+/// PLIRON (`PLIRON_ELABKEEP_VCONST`, default on, `=0` off): a `vconst` keeps
+/// the pipeline's out-of-loop placement across call-free loops. `ELABKEEP`'s
 /// operand rule never holds for a zero-operand constant, so the egraph
 /// sinks `vconst` back into SIMD scan loops (re-executing `movi` or a
 /// constant-pool `ldr q` every 16-byte chunk). Stopping at calling loops
@@ -267,7 +267,7 @@ pub(crate) fn keep_c2(func: &Function, inst: Inst) -> bool {
 /// (`VecDupImm`) remain `rematerialize_cheap` under regalloc pressure.
 pub(crate) fn elab_keep_vconst_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_VCONST").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_VCONST").as_deref() != Ok("0"))
 }
 
 /// Whether `inst` is a `vconst` that `PLIRON_ELABKEEP_VCONST` keeps hoisted.
