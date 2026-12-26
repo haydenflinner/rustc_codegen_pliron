@@ -34,17 +34,28 @@
 //! `PLIRON_DEADSLOT_WRITEONLY=0` off).
 
 use cranelift_codegen::entity::EntityRef;
-use cranelift_codegen::ir::{Function, Inst, InstructionData, Opcode, StackSlot, Value};
-use rustc_hash::FxHashMap;
+use cranelift_codegen::flowgraph::ControlFlowGraph;
+use cranelift_codegen::ir::{Block, Function, Inst, InstructionData, Opcode, StackSlot, Value};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Returns the number of slots zeroed (plus stores deleted, with the
-/// write-only rule, `PLIRON_DEADSLOT_WRITEONLY`, default on).
+/// write-only rule, `PLIRON_DEADSLOT_WRITEONLY`, default on, and the
+/// reachability rule, `PLIRON_DEADSLOT_REACH`, opt-in `=1`).
 pub fn run(func: &mut Function) -> usize {
     run_with(func, pliron_cfg::env_is("PLIRON_DEADSLOT_WRITEONLY", "1"))
 }
 
 /// [`run`] with the write-only rule chosen by the caller.
 pub fn run_with(func: &mut Function, write_only: bool) -> usize {
+    run_with_opts(
+        func,
+        write_only,
+        pliron_cfg::env_is("PLIRON_DEADSLOT_REACH", "1"),
+    )
+}
+
+/// [`run`] with both rules chosen by the caller.
+pub fn run_with_opts(func: &mut Function, write_only: bool, reach_dead: bool) -> usize {
     if !func.sized_stack_slots.values().any(|d| d.size > 0) {
         return 0;
     }
@@ -56,11 +67,14 @@ pub fn run_with(func: &mut Function, write_only: bool) -> usize {
             }
         }
     }
-    let removed = if addr.is_empty() || !write_only {
+    let mut removed = if addr.is_empty() || !write_only {
         0
     } else {
         remove_write_only_stores(func, &addr)
     };
+    if !addr.is_empty() && reach_dead {
+        removed += remove_unreachable_load_stores(func, &addr);
+    }
     let mut live = vec![false; func.sized_stack_slots.len()];
     if !addr.is_empty() {
         for b in func.layout.blocks() {
@@ -136,6 +150,139 @@ fn remove_write_only_stores(func: &mut Function, addr: &FxHashMap<Value, StackSl
     removed
 }
 
+/// Deletes plain `notrap` stores to a non-escaping stack slot `s` whenever
+/// no load from `s` follows in the same block or is reachable from any
+/// successor block. Catches dead stores left in a slot after `slotmerge`
+/// merges an un-loaded slot with a live slot in a disjoint `match` arm
+/// (e.g. `png::filter::paeth::unfilter`'s 3-bpp loop vs 2/6-bpp loops).
+fn remove_unreachable_load_stores(
+    func: &mut Function,
+    addr: &FxHashMap<Value, StackSlot>,
+) -> usize {
+    let n = func.sized_stack_slots.len();
+    let mut escapes = vec![false; n];
+    let mut has_store = vec![false; n];
+    let mut load_blocks: Vec<FxHashSet<Block>> = vec![FxHashSet::default(); n];
+    let mut store_insts: Vec<Vec<(Block, Inst)>> = vec![Vec::new(); n];
+    let mut block_last_load: Vec<FxHashMap<Block, usize>> = vec![FxHashMap::default(); n];
+
+    for b in func.layout.blocks() {
+        for (pos, i) in func.layout.block_insts(b).enumerate() {
+            let store_to = match func.dfg.insts[i] {
+                InstructionData::Store { opcode, args, .. }
+                    if matches!(
+                        opcode,
+                        Opcode::Store | Opcode::Istore8 | Opcode::Istore16 | Opcode::Istore32
+                    ) && crate::loadfwd::notrap(func, i) =>
+                {
+                    addr.get(&func.dfg.resolve_aliases(args[1]))
+                        .copied()
+                        .filter(|_| addr.get(&func.dfg.resolve_aliases(args[0])).is_none())
+                }
+                _ => None,
+            };
+            if let Some(s) = store_to {
+                has_store[s.index()] = true;
+                store_insts[s.index()].push((b, i));
+                continue;
+            }
+            let load_from = match func.dfg.insts[i] {
+                InstructionData::Load { arg, .. } => {
+                    addr.get(&func.dfg.resolve_aliases(arg)).copied()
+                }
+                _ => None,
+            };
+            if let Some(s) = load_from {
+                load_blocks[s.index()].insert(b);
+                block_last_load[s.index()].insert(b, pos);
+                continue;
+            }
+            for v in func.dfg.inst_values(i) {
+                if let Some(s) = addr.get(&func.dfg.resolve_aliases(v)) {
+                    escapes[s.index()] = true;
+                }
+            }
+        }
+    }
+
+    let cands: Vec<usize> = (0..n)
+        .filter(|&s| !escapes[s] && has_store[s] && !load_blocks[s].is_empty())
+        .collect();
+    if cands.is_empty() {
+        return 0;
+    }
+
+    let cfg = ControlFlowGraph::with_function(func);
+    let mut to_remove: Vec<Inst> = Vec::new();
+    for chunk in cands.chunks(64) {
+        // Propagate up to 64 slots in one backward pass: `mask[b]` has bit `k`
+        // set iff a strict successor of `b` can reach a load of `chunk[k]`.
+        let mut load_mask: FxHashMap<Block, u64> = FxHashMap::default();
+        for (k, &s) in chunk.iter().enumerate() {
+            let bit = 1u64 << k;
+            for &lb in &load_blocks[s] {
+                *load_mask.entry(lb).or_insert(0) |= bit;
+            }
+        }
+        let mut succ_mask: FxHashMap<Block, u64> = FxHashMap::default();
+        let mut work: Vec<Block> = Vec::new();
+        for (&lb, &bits) in &load_mask {
+            for p in cfg.pred_iter(lb) {
+                let e = succ_mask.entry(p.block).or_insert(0);
+                let added = bits & !*e;
+                if added != 0 {
+                    *e |= added;
+                    work.push(p.block);
+                }
+            }
+        }
+        while let Some(x) = work.pop() {
+            let bits = succ_mask[&x];
+            for p in cfg.pred_iter(x) {
+                let e = succ_mask.entry(p.block).or_insert(0);
+                let added = bits & !*e;
+                if added != 0 {
+                    *e |= added;
+                    work.push(p.block);
+                }
+            }
+        }
+        let mut pos_in_block: FxHashMap<Inst, usize> = FxHashMap::default();
+        let mut seen_blocks: FxHashSet<Block> = FxHashSet::default();
+        for (k, &s) in chunk.iter().enumerate() {
+            let bit = 1u64 << k;
+            for &(b, _) in &store_insts[s] {
+                if (succ_mask.get(&b).copied().unwrap_or(0) & bit) == 0 && seen_blocks.insert(b) {
+                    for (pos, i) in func.layout.block_insts(b).enumerate() {
+                        pos_in_block.insert(i, pos);
+                    }
+                }
+            }
+        }
+        for (k, &s) in chunk.iter().enumerate() {
+            let bit = 1u64 << k;
+            for &(b, i) in &store_insts[s] {
+                if (succ_mask.get(&b).copied().unwrap_or(0) & bit) != 0 {
+                    continue;
+                }
+                if let Some(&lp) = block_last_load[s].get(&b)
+                    && pos_in_block[&i] < lp
+                {
+                    continue;
+                }
+                to_remove.push(i);
+            }
+        }
+    }
+    if to_remove.is_empty() || !pliron_cfg::bisect("deadslot-reach") {
+        return 0;
+    }
+    for i in &to_remove {
+        func.layout.remove_inst(*i);
+    }
+    to_remove.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +353,84 @@ mod tests {
         assert_eq!(func.sized_stack_slots[wo].size, 0);
         assert_eq!(func.sized_stack_slots[rd].size, 8);
         assert_eq!(func.sized_stack_slots[esc].size, 8);
+    }
+
+    /// Disjoint `match` arms / self-loop sharing a merged non-escaping slot:
+    /// stores in a self-loop whose only exit returns (and reaches zero loads)
+    /// are deleted when `reach_dead = true`, while stores in a sibling arm
+    /// that loads the slot or reaches a load are kept.
+    #[test]
+    fn reach_dead_removes_only_unobserved_stores() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(I64));
+        sig.params.push(AbiParam::new(I64));
+        sig.returns.push(AbiParam::new(I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let ss = func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+        let entry = func.dfg.make_block();
+        let lp = func.dfg.make_block();
+        let ret0 = func.dfg.make_block();
+        let rd_arm = func.dfg.make_block();
+        let cross_st = func.dfg.make_block();
+        for b in [entry, lp, ret0, rd_arm, cross_st] {
+            func.layout.append_block(b);
+        }
+        let cond = func.dfg.append_block_param(entry, I64);
+        let x = func.dfg.append_block_param(entry, I64);
+        let flags = cranelift_codegen::ir::MemFlagsData::new().with_notrap();
+
+        {
+            let mut cur = FuncCursor::new(&mut func).at_bottom(entry);
+            let z = cur.ins().iconst(I64, 0);
+            let c1 = cur.ins().icmp(
+                cranelift_codegen::ir::condcodes::IntCC::Equal,
+                cond,
+                z,
+            );
+            cur.ins().brif(c1, lp, &[], cross_st, &[]);
+        }
+        {
+            // Self-loop: stores to `ss`, never loads it, only exits to `ret0`.
+            let mut cur = FuncCursor::new(&mut func).at_bottom(lp);
+            let a = cur.ins().stack_addr(I64, ss, 0);
+            cur.ins().store(flags, x, a, 0);
+            cur.ins().brif(cond, lp, &[], ret0, &[]);
+        }
+        {
+            let mut cur = FuncCursor::new(&mut func).at_bottom(ret0);
+            cur.ins().return_(&[x]);
+        }
+        {
+            // Negative: store here feeds `rd_arm` which loads `ss`.
+            let mut cur = FuncCursor::new(&mut func).at_bottom(cross_st);
+            let a = cur.ins().stack_addr(I64, ss, 0);
+            cur.ins().store(flags, x, a, 0);
+            cur.ins().jump(rd_arm, &[]);
+        }
+        {
+            let mut cur = FuncCursor::new(&mut func).at_bottom(rd_arm);
+            let a = cur.ins().stack_addr(I64, ss, 0);
+            let v = cur.ins().load(I64, flags, a, 0);
+            cur.ins().return_(&[v]);
+        }
+
+        let mut f_off = func.clone();
+        assert_eq!(run_with_opts(&mut f_off, true, false), 0);
+        assert_eq!(
+            f_off.layout.block_insts(lp).filter(|&i| f_off.dfg.insts[i].opcode() == Opcode::Store).count(),
+            1
+        );
+
+        let mut f_on = func;
+        assert_eq!(run_with_opts(&mut f_on, true, true), 1);
+        assert_eq!(
+            f_on.layout.block_insts(lp).filter(|&i| f_on.dfg.insts[i].opcode() == Opcode::Store).count(),
+            0
+        );
+        assert_eq!(
+            f_on.layout.block_insts(cross_st).filter(|&i| f_on.dfg.insts[i].opcode() == Opcode::Store).count(),
+            1
+        );
+        assert_eq!(run_with_opts(&mut f_on, true, true), 0);
     }
 }
