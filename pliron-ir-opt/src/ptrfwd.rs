@@ -405,6 +405,29 @@ fn try_promote(ctx: &mut Context, st: &mut State, ssa: &FnSsa, cand: Candidate) 
         }
     }
 
+    // Preserve DWARF variable info when promoting a declared alloca:
+    // - If value locations are disabled (`!d.values`), leave the declared slot
+    //   intact so its stack-location DIE remains valid.
+    // - Otherwise mirror `dbg::drop_spills`: attach the slot's piece ids to
+    //   every stored value and every phi block param that replaces the slot,
+    //   and drop `cand.slot` from `alloca_decls`.
+    let dbg_piece_ids: Vec<u32> = if let Some(d) = st.dbg.as_deref() {
+        if let Some(&g) = d.alloca_decls.get(&cand.slot) {
+            if !d.values {
+                return false;
+            }
+            let size = crate::types::size_align(ctx, cand.ptr_ty).0;
+            let mut pieces = Vec::new();
+            d.group_pieces(g, 0, size, &mut pieces);
+            let mut tab = d.pieces.lock().unwrap();
+            pieces.into_iter().map(|pc| tab.id(pc)).collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     // Commit phase (guaranteed sound by dry-run above).
     let mut phi_param: FxHashMap<usize, Value> = FxHashMap::default();
     let mut phi_list: Vec<usize> = phi_blocks.iter().copied().collect();
@@ -413,6 +436,13 @@ fn try_promote(ctx: &mut Context, st: &mut State, ssa: &FnSsa, cand: Candidate) 
         let b = ssa.blocks[pb];
         let idx = BasicBlock::push_argument(b, ctx, cand.ptr_ty);
         let arg = b.deref(ctx).get_argument(ctx, idx);
+        if !dbg_piece_ids.is_empty() {
+            ctx.dbg_notes
+                .borrow_mut()
+                .entry(arg)
+                .or_default()
+                .extend_from_slice(&dbg_piece_ids);
+        }
         phi_param.insert(pb, arg);
     }
 
@@ -424,6 +454,13 @@ fn try_promote(ctx: &mut Context, st: &mut State, ssa: &FnSsa, cand: Candidate) 
         for &op in &ssa.blk_ops[bi] {
             if store_set.contains(&op) {
                 let v = op.deref(ctx).get_operand(ctx, 0);
+                if !dbg_piece_ids.is_empty() {
+                    ctx.dbg_notes
+                        .borrow_mut()
+                        .entry(v)
+                        .or_default()
+                        .extend_from_slice(&dbg_piece_ids);
+                }
                 cur = Some(v);
                 to_erase.push(op);
             } else if load_set.contains(&op) {
@@ -494,6 +531,9 @@ fn try_promote(ctx: &mut Context, st: &mut State, ssa: &FnSsa, cand: Candidate) 
     for mop in cand.markers {
         st.intrinsics.remove(mop);
         Operation::erase(mop, ctx);
+    }
+    if let Some(d) = st.dbg.as_deref_mut() {
+        d.alloca_decls.remove(&cand.slot);
     }
     st.allocas.remove(cand.slot);
     st.lt_root.remove(cand.slot);
@@ -1022,5 +1062,88 @@ mod tests {
         let (mut ctx, mut st, f) = load_fn(src);
         assert_eq!(run_with_mode(&mut ctx, &mut st, true), 0);
         assert_eq!(count_allocas(&ctx, f), 1);
+    }
+
+    #[test]
+    fn scalar_m2r_preserves_dbg_notes_on_promote() {
+        let src = r#"builtin.module @m {
+^block_0_0():
+  llvm.func @t: llvm.func <builtin.integer i64 (builtin.integer i1, builtin.integer i64, builtin.integer i64) variadic = false> [] {
+  ^entry(c: builtin.integer i1, a: builtin.integer i64, b: builtin.integer i64):
+    one = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    slot = llvm.alloca [llvm.array [8 x builtin.integer i8] x one] : llvm.ptr (0);
+    llvm.cond_br if c ^l() else ^r()
+  ^l():
+    llvm.store *slot <- a;
+    llvm.br ^m()
+  ^r():
+    llvm.store *slot <- b;
+    llvm.br ^m()
+  ^m():
+    r = llvm.load slot : builtin.integer i64;
+    llvm.return r
+  }
+}"#;
+        let seed_dbg = |ctx: &Context, st: &mut State, f: Ptr<Operation>, values: bool| {
+            let entry = blocks(ctx, f)[0];
+            let slot = entry
+                .deref(ctx)
+                .iter(ctx)
+                .find(|&op| Operation::is_op::<pliron_llvm::ops::AllocaOp>(op, ctx))
+                .unwrap()
+                .deref(ctx)
+                .get_result(ctx, 0);
+            let mut d = crate::dbg::DbgInfo::default();
+            d.values = values;
+            d.types.push(crate::dbg::Type::Base {
+                name: "i64".into(),
+                size: 8,
+                enc: 5,
+            });
+            d.vars.push(crate::dbg::Var {
+                name: "acc".into(),
+                ty: 0,
+                scope: 0,
+                block: 0,
+                arg: 0,
+                file: 0,
+                line: 1,
+            });
+            d.declare(
+                slot,
+                crate::dbg::Decl {
+                    var: 0,
+                    loc: 0,
+                    offset: 0,
+                    derefs: Vec::new(),
+                    size: 8,
+                },
+            );
+            st.dbg = Some(Box::new(d));
+            slot
+        };
+
+        // Without value locations (`!d.values`), declared slot must stay intact.
+        let (mut ctx0, mut st0, f0) = load_fn(src);
+        let slot0 = seed_dbg(&ctx0, &mut st0, f0, false);
+        assert_eq!(run_with_mode(&mut ctx0, &mut st0, true), 0);
+        assert_eq!(count_allocas(&ctx0, f0), 1);
+        assert!(st0.dbg.as_deref().unwrap().alloca_decls.contains_key(&slot0));
+
+        // With value locations (`d.values`), stored values and created phi
+        // params inherit the variable's `dbg_notes` piece ids.
+        let (mut ctx1, mut st1, f1) = load_fn(src);
+        let slot1 = seed_dbg(&ctx1, &mut st1, f1, true);
+        let entry = blocks(&ctx1, f1)[0];
+        let a = entry.deref(&ctx1).get_argument(&ctx1, 1);
+        let b = entry.deref(&ctx1).get_argument(&ctx1, 2);
+        assert_eq!(run_with_mode(&mut ctx1, &mut st1, true), 1);
+        assert_eq!(count_allocas(&ctx1, f1), 0);
+        assert!(!st1.dbg.as_deref().unwrap().alloca_decls.contains_key(&slot1));
+        let phi = blocks(&ctx1, f1)[3].deref(&ctx1).get_argument(&ctx1, 0);
+        let notes = ctx1.dbg_notes.borrow();
+        assert!(!notes.get(&a).is_none_or(|v| v.is_empty()), "store arg a missing dbg_notes");
+        assert!(!notes.get(&b).is_none_or(|v| v.is_empty()), "store arg b missing dbg_notes");
+        assert!(!notes.get(&phi).is_none_or(|v| v.is_empty()), "phi param missing dbg_notes");
     }
 }
