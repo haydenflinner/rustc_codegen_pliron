@@ -35,12 +35,17 @@ and [`history/2026-12-26-cubecl-x86-64.md`](history/2026-12-26-cubecl-x86-64.md)
 - CubeCL parity card ([`harness/cubecl_card.py`](../harness/cubecl_card.py)):
   **106 overall** (SPD **98**, CMP **125**, COR **100**, MEM **100**) on
   `2a6c1cdc`; see [The card](#the-card).
-- x86-64 cross-compile audit (52/52 benchmark kernels compile, 0 panics on
-  Haswell + SSE2): `INLINE_ALWAYS` does not transfer to CubeCL JIT (single-fn
-  pliron IR, zero `std::arch` wrappers); fixed `engine.rs` `F16C` detection bug
-  (dropped 1,338 `__extendhfsf2`/`__truncsfhf2` libcalls to 0; `gemm_f16` 1.03x
-  LLVM); attributed remaining Haswell gaps (`max_pool2d_bwd` 256-bit `i32x8`
-  `vselect`, `compute_f16` non-FMA `fadd` widening).
+- x86-64 cross-compile audit + tail closure (52/52 benchmark kernels compile,
+  0 panics on Haswell + SSE2): `INLINE_ALWAYS` does not transfer to CubeCL JIT
+  (single-fn pliron IR, zero `std::arch` wrappers); fixed `engine.rs` `F16C`
+  detection bug (1,338 `__extendhfsf2`/`__truncsfhf2` libcalls → 0); landed
+  default-on `PLIRON_VSELECT_WIDE`, `PLIRON_F16SPLAT`, `PLIRON_F16_EXACT_DEEP`,
+  and `PLIRON_FMULADD_SPLIT` — across 44 CubeCL kernels, Haswell drops
+  **23,450 → 19,872 insns (-15.3%)** (`max_pool2d_bwd` 1,011 → 401 = 3.44× →
+  1.36× LLVM, `gemm_f16` 0.91–1.08× LLVM, `compute_f16_n_32` 2,309 → 1,279 with
+  F16C converts 1,227 → 246), SSE2 drops **124,066 → 70,856 insns (-42.9%)**
+  with **1,908 → 0 `fmaf` libcalls** (`gemm_f32` 3.2× → 0.93–1.05× LLVM), and
+  AArch64 drops 51 insns with 0 regressions.
 
 ## Checkouts and branches
 
