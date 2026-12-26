@@ -49,6 +49,15 @@ fn max_insts() -> usize {
     v.min(ROUND_CAP.with(|c| c.get()))
 }
 
+/// `PLIRON_UNROLL_LATE_FOLD` (default off; `=1` on): in `unroll.rs`, do not
+/// charge the instruction budget for zero-cost vector-to-vector `bitcast`s,
+/// and in the late `unroll3` round allow tiny (`<= 4` trips) pure loops up to
+/// `MAX_INSTS` when unrolling folds away at least 2 interior `brif`s (such as
+/// constant-index slice bounds checks) per iteration.
+fn late_fold_on() -> bool {
+    pliron_cfg::env_is("PLIRON_UNROLL_LATE_FOLD", "1")
+}
+
 /// The late round's own emission cap (`PLIRON_UNROLL2_INSTS`, default
 /// [`LATE_INSTS`]): a 2x3 by 3x2 product unrolls in a few dozen
 /// instructions, and on the dsa corpus the round's big growers (a block
@@ -62,6 +71,10 @@ thread_local! {
     static ROUND_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     /// `max_iters` for the round in progress (`run_late`).
     static ROUND_ITERS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// True during `run_late_probe` so `PLIRON_UNROLL_LATE_FOLD=1` can extend
+    /// `LATE_INSTS` up to `MAX_INSTS` only for tiny (`<= 4` trip) loops that
+    /// eliminate `>= 2` interior `brif`s per iteration.
+    static IN_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Tight late pure-loop unroll (post-`mergechain`/pre-`egraph2`): unrolls
@@ -87,9 +100,12 @@ pub fn run_late_probe(
     prof: &FxHashMap<Block, u64>,
     probe: Option<&crate::loopvec::VecProbe<'_>>,
 ) -> usize {
-    ROUND_CAP.with(|c| c.set(LATE_INSTS));
+    let lf = late_fold_on();
+    ROUND_CAP.with(|c| c.set(if lf { usize::MAX } else { LATE_INSTS }));
     ROUND_ITERS.with(|c| c.set(16));
+    IN_LATE.with(|c| c.set(lf));
     let n = run_round(func, an, loads, derived, prof, false, true, MAX_LOOPS, probe);
+    IN_LATE.with(|c| c.set(false));
     ROUND_CAP.with(|c| c.set(usize::MAX));
     ROUND_ITERS.with(|c| c.set(usize::MAX));
     n
@@ -523,7 +539,9 @@ fn trip(
     // (a slice iterator's cursor): `p == end` is decided by the offsets.
     let mut sym: FxHashMap<Value, (Value, i64)> = FxHashMap::default();
     let (mut b, mut args) = (h, entry);
-    let (mut visits, mut steps, mut insts) = (0, 0, 0);
+    let (mut visits, mut steps, mut insts, mut decided_brifs) = (0usize, 0usize, 0usize, 0usize);
+    let lf = late_fold_on();
+    let in_late = IN_LATE.with(|c| c.get());
     // Cap total simulated block visits so an inner cycle inside `body`
     // that never returns to `h` (with constant-folded or empty ops so
     // `insts` never grows) cannot spin forever (rustlantis seed 308218).
@@ -532,6 +550,16 @@ fn trip(
         .max(max_iters().saturating_mul(max_iters()));
     loop {
         if !body.contains(&b) {
+            if in_late && insts > LATE_INSTS {
+                // Only allow exceeding `LATE_INSTS` (up to `MAX_INSTS`) when
+                // the loop is tiny (`<= 4` trips) and unrolling eliminated
+                // interior branches/bounds checks (`>= 2` extra `brif`s per
+                // trip beyond the latch exit test).
+                let interior_brifs = decided_brifs.saturating_sub(visits);
+                if visits > 4 || interior_brifs < visits.saturating_mul(2) {
+                    return why("late_insts");
+                }
+            }
             let out = args.iter().map(|v| *map.get(v).unwrap_or(v)).collect();
             return Some((b, out, map, nb));
         }
@@ -733,9 +761,22 @@ fn trip(
             for r in &rs {
                 env.remove(r);
             }
-            insts += 1;
-            if insts > max_insts() {
-                return why("insts");
+            let free_vec_bitcast = lf
+                && matches!(
+                    func.dfg.insts[i],
+                    InstructionData::LoadNoOffset {
+                        opcode: Opcode::Bitcast,
+                        arg,
+                        ..
+                    } if rs.len() == 1
+                        && func.dfg.value_type(rs[0]).is_vector()
+                        && func.dfg.value_type(arg).is_vector()
+                );
+            if !free_vec_bitcast {
+                insts += 1;
+                if insts > max_insts() {
+                    return why("insts");
+                }
             }
             if let Some(nb) = nb {
                 let ni = func.dfg.clone_inst(i);
@@ -767,7 +808,13 @@ fn trip(
                 }
             }
         }
-        let mut d = decide(func, &env, t).or_else(|| {
+        let decided = decide(func, &env, t);
+        if decided.is_some()
+            && matches!(func.dfg.insts[t], InstructionData::Brif { .. })
+        {
+            decided_brifs += 1;
+        }
+        let mut d = decided.or_else(|| {
             merge_arms(func, nb, &mut env, &mut map, &mut src, &mut slots, &mut insts, t)
         });
         if d.is_none() && guard_on() && guards < MAX_GUARDS {
