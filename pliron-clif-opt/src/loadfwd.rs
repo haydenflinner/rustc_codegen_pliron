@@ -4140,10 +4140,11 @@ pub(crate) fn may_write_iso(
 /// load from a wider stored value.
 static NARROW: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| !pliron_cfg::env_is("PLIRON_LOADFWD_NARROW", "0"));
 
-/// `PLIRON_LOADFWD_EXTSRC=1` (opt-in): record unforwarded `uloadN`/`sloadN`
-/// results under their memory width `mty` so later `load.<mty>` / `uloadN` /
-/// `sloadN` at the same location reuse them (`ireduce` / `sextend` / exact).
-static EXTSRC: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOADFWD_EXTSRC", "1"));
+/// `PLIRON_LOADFWD_EXTSRC` (default on since 2026-12-26; `=0` disables):
+/// record unforwarded `uloadN`/`sloadN` results under their memory width `mty`
+/// so later `load.<mty>` / `uloadN` / `sloadN` at the same location reuse them
+/// (`ireduce` / `sextend` / exact).
+static EXTSRC: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::pass_enabled("PLIRON_LOADFWD_EXTSRC"));
 
 /// `PLIRON_LOADFWD_SRCCOPY` (opt-in): a load covered by `store (load s)`
 /// re-reads `s` directly instead of the copied destination — memcpy→load

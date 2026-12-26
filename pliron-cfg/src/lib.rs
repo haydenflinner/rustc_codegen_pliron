@@ -121,6 +121,15 @@ pub const DEFAULT_ON: &[&str] = &[
     // x86-64 unchanged (`amode_index_disp()` is true). Test `memoff_hoist.rs`.
     // Off switch: `PLIRON_MEMOFF_HOIST=0`.
     "PLIRON_MEMOFF_HOIST",
+    // 2026-12-26 (`docs/history/2026-12-26-csv-attrib.md`): `loadfwd` records
+    // unforwarded `uloadN`/`sloadN` results under their memory width `mty` so
+    // later `load.<mty>` / `uloadN` / `sloadN` at the same location reuse them
+    // (`ireduce` / `sextend` / exact `Fwd::V`), never forwarding to wider loads.
+    // csv exact 561.35M -> 548.78M (-12.57M, 1.0774x -> 1.0532x; scan_and_copy
+    // at 10-for-10 LLVM parity), zstd -0.29M, image -0.14M, blake3 -0.01M;
+    // 10/10 popular crates equal checksums and flat or better. Test
+    // `loadfwd_extsrc.rs`. Off switch: `PLIRON_LOADFWD_EXTSRC=0`.
+    "PLIRON_LOADFWD_EXTSRC",
     // 2026-12-26 (HD §5-3 / §5-4): recognize guarded `ctz`/`clz` loops
     // (pre-tested, rotated, and pre-shifted rotated `clz`), placed before
     // `indvars`/`licm` so `x << 1` is not pipelined into chained `imul 2`
