@@ -1756,7 +1756,7 @@ fn run_loop(
             // invariant no longer spans the loop, so the pointer param
             // buys back the register and the liverange-split copies.
             //
-            // PLIRON (`PLIRON_INDUCT_AMODE_STEP=1`, opt-in): `evicts_base`
+            // PLIRON (`PLIRON_INDUCT_AMODE_STEP`, default on, `=0` off): `evicts_base`
             // only holds if every back-edge steps `np` cleanly (`iv` or
             // `iv + invariant`). When a back-edge passes a merged/conditional
             // value (like `nend` in `csv_core::reader::Reader::read_record`),
@@ -1765,7 +1765,7 @@ fn run_loop(
             // the address add out of conditional blocks onto every trip.
             let amode_step_on = {
                 static ON: pliron_cfg::EnvMemo<bool> =
-                    pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_INDUCT_AMODE_STEP", "1"));
+                    pliron_cfg::EnvMemo::new(|| pliron_cfg::pass_enabled("PLIRON_INDUCT_AMODE_STEP"));
                 *ON
             };
             let clean_backedges = !amode_step_on

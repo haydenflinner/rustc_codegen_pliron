@@ -1725,6 +1725,14 @@ pub const DEFAULT_ON: &[&str] = &[
     // `PLIRON_TBZ_SHL1=0`, `PLIRON_INDUCT_SELF_EDGE=0`, `PLIRON_UEXT32_CLEAN=0` off.
     "PLIRON_TBZ_SHL1",
     "PLIRON_INDUCT_SELF_EDGE",
+    // 2026-12-26 (`docs/history/2026-12-26-csv-attrib.md`): `INDUCT_AMODE_STEP`
+    // skips `indvars`'s `evicts_base` override on `amode_scale` targets when a
+    // back-edge passes a non-`step_form` conditional IV (where `edge_value`
+    // falls back to `emit_lin(base + arg*mul)` inside the loop, keeping `base`
+    // live and hoisting the address add onto every trip). csv 542.86M ->
+    // 539.84M (-3.02M, read_record 202.86M -> 199.84M); 10/10 popular crates
+    // flat or better. Off switch: `PLIRON_INDUCT_AMODE_STEP=0`.
+    "PLIRON_INDUCT_AMODE_STEP",
     "PLIRON_UEXT32_CLEAN",
     // 2026-11-24: on an edge-weight tie the chain walk prefers a
     // successor that jumps to the chain's head (the loop's latch) over
