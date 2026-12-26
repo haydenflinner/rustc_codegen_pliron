@@ -2535,10 +2535,13 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
 
     /// PLIRON (`PLIRON_A64_TST_SHIFT=0` off, default on): direct-use `tst x, #k` for
     /// `is_nonzero (band x, k)` when `value_has_multiple_uses` was only set
-    /// transitively via a multi-use `select` consumer.
+    /// transitively via a multi-use `select` consumer. Respects `PLIRON_A64_BIT_TST=0`.
     fn pliron_bit_tst_direct_imm(&mut self, val: Value, ty: Type, k: u64) -> Option<ImmLogic> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_A64_TST_SHIFT").as_deref() != Ok("0")) {
+        if !*ON.get_or_init(|| {
+            std::env::var("PLIRON_A64_TST_SHIFT").as_deref() != Ok("0")
+                && std::env::var("PLIRON_A64_BIT_TST").as_deref() != Ok("0")
+        }) {
             return None;
         }
         if !self.lower_ctx.value_single_direct_use(val) {
