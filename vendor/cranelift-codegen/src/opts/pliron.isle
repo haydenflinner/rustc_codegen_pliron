@@ -506,3 +506,42 @@
       (if-let true (pliron_xorsel_on))
       (if-let c (pliron_bool_mask_cond ty m))
       (select ty c x y))
+
+;;;; PLIRON (`PLIRON_ROTVAR`, opt-in, `=1` on; HD §2-11):
+;; Variable rotate recognition `(x << s) | (x >>u (W - s)) -> rotl(x, s)`
+;; (and `isub 0, s` / `ineg s`, commuted `bor`, and `rotr` mirror).
+;; Exact for every shift amount `s` including multiples of `W` (when
+;; `s % W == 0`, both shifts are 0 and `x | x == x == rotl(x, 0)`).
+(decl pure pliron_rotvar_on () bool)
+(extern constructor pliron_rotvar_on pliron_rotvar_on)
+(decl pure pliron_rotvar_k_ok (Type u64) bool)
+(extern constructor pliron_rotvar_k_ok pliron_rotvar_k_ok)
+
+(rule (simplify (bor (and (fits_in_64 ty) (ty_int _)) (ishl ty x s) (ushr ty x (isub _ (iconst_u _ k) s))))
+      (if-let true (pliron_rotvar_on))
+      (if-let true (pliron_rotvar_k_ok ty k))
+      (rotl ty x s))
+(rule (simplify (bor (and (fits_in_64 ty) (ty_int _)) (ushr ty x (isub _ (iconst_u _ k) s)) (ishl ty x s)))
+      (if-let true (pliron_rotvar_on))
+      (if-let true (pliron_rotvar_k_ok ty k))
+      (rotl ty x s))
+(rule (simplify (bor (and (fits_in_64 ty) (ty_int _)) (ishl ty x s) (ushr ty x (ineg _ s))))
+      (if-let true (pliron_rotvar_on))
+      (rotl ty x s))
+(rule (simplify (bor (and (fits_in_64 ty) (ty_int _)) (ushr ty x (ineg _ s)) (ishl ty x s)))
+      (if-let true (pliron_rotvar_on))
+      (rotl ty x s))
+(rule (simplify (bor (and (fits_in_64 ty) (ty_int _)) (ushr ty x s) (ishl ty x (isub _ (iconst_u _ k) s))))
+      (if-let true (pliron_rotvar_on))
+      (if-let true (pliron_rotvar_k_ok ty k))
+      (rotr ty x s))
+(rule (simplify (bor (and (fits_in_64 ty) (ty_int _)) (ishl ty x (isub _ (iconst_u _ k) s)) (ushr ty x s)))
+      (if-let true (pliron_rotvar_on))
+      (if-let true (pliron_rotvar_k_ok ty k))
+      (rotr ty x s))
+(rule (simplify (bor (and (fits_in_64 ty) (ty_int _)) (ushr ty x s) (ishl ty x (ineg _ s))))
+      (if-let true (pliron_rotvar_on))
+      (rotr ty x s))
+(rule (simplify (bor (and (fits_in_64 ty) (ty_int _)) (ishl ty x (ineg _ s)) (ushr ty x s)))
+      (if-let true (pliron_rotvar_on))
+      (rotr ty x s))

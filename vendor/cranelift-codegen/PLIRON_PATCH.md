@@ -5952,6 +5952,15 @@ Test `pliron-clif-opt/tests/xorsel.rs`. Default on since 2026-12-26
 LLVM parity; `std` corpus 5,427 fns 0 bad; `appbench-ext` `lz4_roundtrip`
 1.063x -> 1.063x, `chacha_arx` 0.980x -> 0.980x.
 
+## Variable rotate recognition (2026-12-26, `PLIRON_ROTVAR`)
+
+`opts/pliron.isle` (8 rules covering `isub k, s` / `ineg s`, commuted `bor`,
+and `rotl`/`rotr`), `opts.rs` (`pliron_rotvar_on`, `pliron_rotvar_k_ok`). Folds
+HD §2-11's `(x << s) | (x >>u (W - s))` (and `rotr` mirror) to `rotl`/`rotr`
+for scalar integer types (`i8..=i64`); exact for all `s` including multiples
+of `W`. Keyed in `stepcache.rs::VENDOR_KNOBS`. Test
+`pliron-clif-opt/tests/rotvar.rs`. Opt-in (`PLIRON_ROTVAR=1`).
+
 ### `PLIRON_ELABKEEP_EXACT`: `ELABKEEP`'s operand rule by loops, not blocks
 
 `egraph/elaborate.rs` (`UseBlocks`, `elab_keep_exact_on`), `egraph/mod.rs`

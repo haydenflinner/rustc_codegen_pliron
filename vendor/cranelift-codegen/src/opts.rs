@@ -505,6 +505,16 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         *ON.get_or_init(|| std::env::var("PLIRON_XORSEL").as_deref() != Ok("0"))
     }
 
+    fn pliron_rotvar_on(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_ROTVAR").as_deref() == Ok("1"))
+    }
+
+    fn pliron_rotvar_k_ok(&mut self, ty: Type, k: u64) -> bool {
+        let b = u64::from(ty.bits());
+        ty.is_int() && b <= 64 && (k & (b - 1)) == 0
+    }
+
     fn pliron_mincmp_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("PLIRON_MINCMP").as_deref() != Ok("0"))
