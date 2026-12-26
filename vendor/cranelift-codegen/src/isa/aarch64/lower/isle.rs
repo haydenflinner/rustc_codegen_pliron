@@ -2343,6 +2343,26 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         *ON.get_or_init(|| std::env::var("PLIRON_A64_NEGSHL").as_deref() != Ok("0"))
     }
 
+    /// PLIRON (`PLIRON_A64_ADDLSL1`, opt-in): `x + (y + y)` / `x - (y + y)`
+    /// as `add`/`sub x, y, lsl #1` (egraph canonicalizes `y << 1` to `y + y`).
+    fn pliron_a64_addlsl1(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_ADDLSL1").as_deref() == Ok("1"))
+    }
+
+    fn pliron_same_value(&mut self, a: Value, b: Value) -> bool {
+        self.lower_ctx.dfg().resolve_aliases(a) == self.lower_ctx.dfg().resolve_aliases(b)
+    }
+
+    fn pliron_is_iconst(&mut self, v: Value) -> bool {
+        let v = self.lower_ctx.dfg().resolve_aliases(v);
+        self.lower_ctx
+            .dfg()
+            .value_def(v)
+            .inst()
+            .is_some_and(|i| self.lower_ctx.dfg().insts[i].opcode() == Opcode::Iconst)
+    }
+
     /// PLIRON (`PLIRON_A64_SHIFTREG`, default on, `=0` off): fold constant `ushr`/`sshr`
     /// into `orr`/`sub` (i32/i64).
     fn pliron_a64_shiftreg(&mut self) -> bool {

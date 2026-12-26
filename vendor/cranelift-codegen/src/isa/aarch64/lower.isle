@@ -159,6 +159,29 @@
       (if-let amt (lshl_from_imm64 ty k))
       (sub_shift ty x y amt))
 
+;; PLIRON (`PLIRON_A64_ADDLSL1`, opt-in): egraph canonicalizes `y << 1` to
+;; `y + y`, missing `iadd_ishl_*` / `isub_ishl` (e.g. rolling-hash
+;; `h = (h << 1) + byte` in memchr Rabin-Karp). Keep immediate adds on
+;; `iadd_imm12*` via `pliron_is_iconst`.
+(decl pure pliron_a64_addlsl1 () bool)
+(extern constructor pliron_a64_addlsl1 pliron_a64_addlsl1)
+(decl pure pliron_same_value (Value Value) bool)
+(extern constructor pliron_same_value pliron_same_value)
+(decl pure pliron_is_iconst (Value) bool)
+(extern constructor pliron_is_iconst pliron_is_iconst)
+(rule iadd_double_right 46 (lower (iadd (ty_int_ref_scalar_64_extract ty) x (iadd _ y z)))
+      (if-let true (pliron_a64_addlsl1))
+      (if-let false (pliron_is_iconst x))
+      (if-let true (pliron_same_value y z))
+      (if-let amt (lshl_from_u64 ty 1))
+      (add_shift ty x y amt))
+(rule iadd_double_left 47 (lower (iadd (ty_int_ref_scalar_64_extract ty) (iadd _ y z) x))
+      (if-let true (pliron_a64_addlsl1))
+      (if-let false (pliron_is_iconst x))
+      (if-let true (pliron_same_value y z))
+      (if-let amt (lshl_from_u64 ty 1))
+      (add_shift ty x y amt))
+
 ;; Same for a logical right shift by a constant. i32/i64 only: an i8/i16
 ;; value's register has unspecified bits above its width, which `lsr`
 ;; would shift into the result (`ushr` lowering zero-extends first).
@@ -1515,6 +1538,13 @@
 ;; register by a constant amount and the shift can get folded into the sub.
 (rule isub_ishl -3 (lower (isub (ty_int_ref_scalar_64_extract ty) x (ishl _ y (iconst _ k))))
       (if-let amt (lshl_from_imm64 ty k))
+      (sub_shift ty x y amt))
+
+(rule isub_double_right -3 (lower (isub (ty_int_ref_scalar_64_extract ty) x (iadd _ y z)))
+      (if-let true (pliron_a64_addlsl1))
+      (if-let false (pliron_is_iconst x))
+      (if-let true (pliron_same_value y z))
+      (if-let amt (lshl_from_u64 ty 1))
       (sub_shift ty x y amt))
 
 ;; vectors

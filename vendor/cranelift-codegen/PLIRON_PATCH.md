@@ -6090,3 +6090,15 @@ Test `pliron-clif-opt/tests/elabkeep_addr.rs`. On `csv` exact callgrind:
 `arrow +0.01M`, `image`/`httparse`/`rayon`/`sha2` `0.00M`. Default on on
 aarch64 since 2026-12-26 (`pliron_aarch64_knob`; `PLIRON_ELABKEEP_ADDR=0` off,
 `=1` on on any target).
+
+### `PLIRON_A64_ADDLSL1`: fold `x +/- (y + y)` into `add/sub x, y, lsl #1`
+
+`isa/aarch64/lower.isle` (`iadd_double_right`, `iadd_double_left`,
+`isub_double_right`), `isa/aarch64/lower/isle.rs` (`pliron_a64_addlsl1`,
+`pliron_same_value`, `pliron_is_iconst`). Cranelift's egraph canonicalizes
+`ishl(y, 1)` into `iadd(y, y)`, so `x + (y << 1)` (e.g. memchr Rabin-Karp's
+hash update `h = (h << 1) + b`) missed `iadd_ishl_*` / `isub_ishl` and
+emitted `add tmp, y, y; add rd, tmp, x`. Under `PLIRON_A64_ADDLSL1=1` (keyed
+in `stepcache.rs::VENDOR_KNOBS`), non-constant `x +/- (y + y)` lowers
+directly to `add/sub rd, x, y, lsl #1`. Test
+`pliron-clif-opt/tests/aarch64_addlsl1.rs`.
