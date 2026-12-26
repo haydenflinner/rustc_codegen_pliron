@@ -428,6 +428,15 @@ pub const DEFAULT_ON: &[&str] = &[
     // Off switches: `PLIRON_LOADFWD_TERMCALL=0`, `PLIRON_LOADFWD3=0`.
     "PLIRON_LOADFWD_TERMCALL",
     "PLIRON_LOADFWD3",
+    // 2026-12-26 (`docs/history/2026-12-26-csv-x64-reattrib.md`):
+    // `PLIRON_CMPPARAM_RECONST`: dual of `unreach::phicmp` — reconstruct
+    // `icmp cc, lhs, p_m (+ off)` directly before `brif` uses when an `i8`
+    // block param receives `icmp cc, lhs, arg_m + off` on every incoming edge
+    // (`csv_core::writer::delimiter` loses `sete r9b` in predecessors).
+    // 9-crate x86-64 sweep: csv -284,544 (-0.06%, -16 B), ripgrep -108,
+    // rayon -16, tokio -10, blake3 +1, rest 0 (9/9 exact checksums).
+    // Off switch: `PLIRON_CMPPARAM_RECONST=0`.
+    "PLIRON_CMPPARAM_RECONST",
     // 2026-12-26 (HD §5-3 / §5-4): recognize guarded `ctz`/`clz` loops
     // (pre-tested, rotated, and pre-shifted rotated `clz`), placed before
     // `indvars`/`licm` so `x << 1` is not pipelined into chained `imul 2`
