@@ -872,6 +872,50 @@
 (rule 6 (lower (bor ty @ (multi_lane _bits _lanes) x y))
       (sse_or ty x y))
 
+;; PLIRON (`PLIRON_X64_VROTR_PSHUFB=1`, opt-in; HD §2-1 / ch. 5): byte-aligned
+;; 32-bit lane vector rotates `(x >>u r) | (x << l)` for `(r,l)` in
+;; `(8,24), (16,16), (24,8)` lower to one `pshufb` (SSSE3) / `vpshufb` (AVX2)
+;; instead of `movdqa + psrld + pslld + por`. Strips up to two `bitcast`s so
+;; `core_arch`'s `i64x2`/`i64x4` `bor` wrappers match directly.
+(decl pure pliron_strip_vbc (Value) Value)
+(rule 2 (pliron_strip_vbc (bitcast _ _ (bitcast _ _ x))) x)
+(rule 1 (pliron_strip_vbc (bitcast _ _ x)) x)
+(rule 0 (pliron_strip_vbc x) x)
+
+(rule 10 (lower (bor ty @ (multi_lane _ _) a b))
+      (if-let true (pliron_x64_vrotr_pshufb))
+      (if-let true (u64_eq (ty_bits_u64 ty) 128))
+      (if-let true (has_ssse3))
+      (if-let (ushr $I32X4 x (u64_from_iconst r)) (pliron_strip_vbc a))
+      (if-let (ishl $I32X4 x (u64_from_iconst l)) (pliron_strip_vbc b))
+      (if-let amt (pliron_rotr32_pair_amt r l))
+      (x64_pshufb x (pliron_xmm_rotr32_mask amt)))
+(rule 11 (lower (bor ty @ (multi_lane _ _) a b))
+      (if-let true (pliron_x64_vrotr_pshufb))
+      (if-let true (u64_eq (ty_bits_u64 ty) 128))
+      (if-let true (has_ssse3))
+      (if-let (ishl $I32X4 x (u64_from_iconst l)) (pliron_strip_vbc a))
+      (if-let (ushr $I32X4 x (u64_from_iconst r)) (pliron_strip_vbc b))
+      (if-let amt (pliron_rotr32_pair_amt r l))
+      (x64_pshufb x (pliron_xmm_rotr32_mask amt)))
+
+(rule 22 (lower (bor ty @ (multi_lane _ _) a b))
+      (if-let true (pliron_x64_vrotr_pshufb))
+      (if-let true (u64_eq (ty_bits_u64 ty) 256))
+      (if-let true (use_avx2))
+      (if-let (ushr $I32X8 x (u64_from_iconst r)) (pliron_strip_vbc a))
+      (if-let (ishl $I32X8 x (u64_from_iconst l)) (pliron_strip_vbc b))
+      (if-let amt (pliron_rotr32_pair_amt r l))
+      (x64_vpshufb_y x (pliron_ymm_rotr32_mask amt)))
+(rule 23 (lower (bor ty @ (multi_lane _ _) a b))
+      (if-let true (pliron_x64_vrotr_pshufb))
+      (if-let true (u64_eq (ty_bits_u64 ty) 256))
+      (if-let true (use_avx2))
+      (if-let (ishl $I32X8 x (u64_from_iconst l)) (pliron_strip_vbc a))
+      (if-let (ushr $I32X8 x (u64_from_iconst r)) (pliron_strip_vbc b))
+      (if-let amt (pliron_rotr32_pair_amt r l))
+      (x64_vpshufb_y x (pliron_ymm_rotr32_mask amt)))
+
 ;; PLIRON: wide-vector bor (see `band` above).
 (rule 20 (lower (bor ty x y))
       (if-let true (u64_eq (ty_bits_u64 ty) 256))

@@ -1482,9 +1482,23 @@
 (extern constructor pliron_x64_bt_sym pliron_x64_bt_sym)
 
 ;; pliron: gate for `(fcvt_from_uint $F32X4 (uwiden_{low,high} $I32X4 _))` ->
-;; `cvtdq2ps` (opt-in: `PLIRON_X64_FCVT_UWIDEN=1`).
+;; `cvtdq2ps` (default on since 2026-12-26; `=0` off).
 (decl pure pliron_x64_fcvt_uwiden () bool)
 (extern constructor pliron_x64_fcvt_uwiden pliron_x64_fcvt_uwiden)
+
+;; pliron: gate for byte-aligned 32-bit lane vector rotates (8/16/24) ->
+;; `pshufb`/`vpshufb` (opt-in: `PLIRON_X64_VROTR_PSHUFB=1`).
+(decl pure pliron_x64_vrotr_pshufb () bool)
+(extern constructor pliron_x64_vrotr_pshufb pliron_x64_vrotr_pshufb)
+
+(decl pure partial pliron_rotr32_pair_amt (u64 u64) u64)
+(extern constructor pliron_rotr32_pair_amt pliron_rotr32_pair_amt)
+
+(decl pliron_xmm_rotr32_mask (u64) XmmMem128)
+(extern constructor pliron_xmm_rotr32_mask pliron_xmm_rotr32_mask)
+
+(decl pliron_ymm_rotr32_mask (u64) XmmMem256)
+(extern constructor pliron_ymm_rotr32_mask pliron_ymm_rotr32_mask)
 
 ;; pliron: true when `flags` marks a non-SeqCst `atomic_store` that may omit
 ;; `mfence` on x86-TSO (`PLIRON_X64_ATOMIC_ORDER=1` in lowering).

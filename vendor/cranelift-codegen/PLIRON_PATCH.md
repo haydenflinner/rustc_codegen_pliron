@@ -6429,3 +6429,13 @@ every lane in `[0, 65535]` (sign bit 0), so `fcvt_from_uint.f32x4` equals
 `fcvt_from_sint.f32x4` (`x64_cvtdq2ps`), replacing the 9-instruction SSE2
 split-and-double sequence with a single instruction (the `$F32X4` twin of the
 existing `$F64X2` `uwiden_low` rule). Test `pliron-clif-opt/tests/x64_image_fcvt.rs`.
+
+### `PLIRON_X64_VROTR_PSHUFB`: byte-aligned 32-bit lane vector rotates -> `pshufb`/`vpshufb`
+
+`isa/x64/inst.isle`, `isa/x64/lower/isle.rs`, `isa/x64/lower.isle` (opt-in
+`=1`, keyed in `stepcache.rs::VENDOR_KNOBS`). Lowers `(x >>u r) | (x << l)` on
+`i32x4` (SSSE3) / `i32x8` (AVX2) for `(r, l)` in `(8, 24)`, `(16, 16)`,
+`(24, 8)` (through up to two `bitcast`s so `core_arch`'s `i64x2`/`i64x4` `bor`
+matches directly) to a single `pshufb` / `vpshufb` with a constant-pool byte
+permutation mask, replacing `movdqa + psrld + pslld + por`. Test
+`pliron-clif-opt/tests/x64_vrotr_pshufb.rs`.

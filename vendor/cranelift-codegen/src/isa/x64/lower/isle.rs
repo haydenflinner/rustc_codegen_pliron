@@ -1066,6 +1066,55 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON
     }
 
+    /// pliron: `PLIRON_X64_VROTR_PSHUFB=1` lowers byte-aligned 32-bit vector
+    /// lane rotates (`(x >>u r) | (x << l)` for `(r,l)` in `(8,24),(16,16),(24,8)`)
+    /// to `pshufb` (SSSE3) / `vpshufb` (AVX2).
+    #[inline]
+    fn pliron_x64_vrotr_pshufb(&mut self) -> bool {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_VROTR_PSHUFB").as_deref() == Ok("1"));
+        *ON
+    }
+
+    #[inline]
+    fn pliron_rotr32_pair_amt(&mut self, r: u64, l: u64) -> Option<u64> {
+        match (r & 31, l & 31) {
+            (8, 24) => Some(8),
+            (16, 16) => Some(16),
+            (24, 8) => Some(24),
+            _ => None,
+        }
+    }
+
+    fn pliron_xmm_rotr32_mask(&mut self, amt: u64) -> XmmMem128 {
+        let base: [u8; 16] = match amt {
+            8 => [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12],
+            16 => [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13],
+            24 => [3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14],
+            _ => unreachable!("unexpected rotr32 byte-aligned amt {amt}"),
+        };
+        let c = self
+            .lower_ctx
+            .use_constant(VCodeConstantData::Generated(ConstantData::from(&base[..])));
+        XmmMem128::unwrap_new(RegMem::mem(SyntheticAmode::ConstantOffset(c)))
+    }
+
+    fn pliron_ymm_rotr32_mask(&mut self, amt: u64) -> XmmMem256 {
+        let base: [u8; 16] = match amt {
+            8 => [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12],
+            16 => [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13],
+            24 => [3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14],
+            _ => unreachable!("unexpected rotr32 byte-aligned amt {amt}"),
+        };
+        let mut bytes = [0u8; 32];
+        bytes[..16].copy_from_slice(&base);
+        bytes[16..].copy_from_slice(&base);
+        let c = self
+            .lower_ctx
+            .use_constant(VCodeConstantData::Generated(ConstantData::from(&bytes[..])));
+        XmmMem256::unwrap_new(RegMem::mem(SyntheticAmode::ConstantOffset(c)))
+    }
+
     /// pliron: true when `flags` marks a non-SeqCst `atomic_store` that may
     /// omit `mfence` on x86-TSO (`PLIRON_X64_ATOMIC_ORDER=1` in lowering).
     #[inline]
