@@ -1446,6 +1446,7 @@ pub fn with_lean_fanin_for_test<T>(mode: u8, f: impl FnOnce() -> T) -> T {
 
 thread_local! {
     static TEST_LOOPENG_LEAF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_LOOPENG_WARMLEAF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Override `PLIRON_INLINE_LOOPENG_LEAF` on the current thread for `f` (tests).
@@ -1457,6 +1458,18 @@ pub fn with_loopeng_leaf_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
         }
     }
     let _g = Reset(TEST_LOOPENG_LEAF.with(|c| c.replace(Some(on))));
+    f()
+}
+
+/// Override `PLIRON_INLINE_LOOPENG_WARMLEAF` on the current thread for `f` (tests).
+pub fn with_loopeng_warmleaf_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LOOPENG_WARMLEAF.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_LOOPENG_WARMLEAF.with(|c| c.replace(Some(on))));
     f()
 }
 
@@ -3087,6 +3100,12 @@ pub fn run(
             None => st.target.is_x64() && crate::env_is("PLIRON_INLINE_LOOPENG_LEAF_X64", "1"),
         }
     });
+    // `PLIRON_INLINE_LOOPENG_WARMLEAF=1`: treat single-caller non-EH callees
+    // with zero warm calls (`ci.nwarm == 0`, only cold panic/bounds checks) as
+    // leaf arithmetic for the `loopeng` guard too (`sha512::rounds_0_63_avx2`).
+    let loopeng_warmleaf = TEST_LOOPENG_WARMLEAF
+        .with(|c| c.get())
+        .unwrap_or_else(|| crate::env_is("PLIRON_INLINE_LOOPENG_WARMLEAF", "1"));
     // `PLIRON_INLINE_LEAN_WARM=1` (opt-in, `=0` off on every target), or
     // `PLIRON_INLINE_LEAN_WARM_A64=1` on aarch64 when the first is unset:
     // the lean waiver is not given to a site in a block that cannot reach a
@@ -3745,7 +3764,9 @@ pub fn run(
                                 let blocked = once_mode == "1"
                                     && ci.n > 500
                                     && size + ci.n > 2500
-                                    && !(loopeng_leaf && ci.ncalls == 0)
+                                    && !(loopeng_leaf
+                                        && (ci.ncalls == 0
+                                            || (loopeng_warmleaf && ci.nwarm == 0 && !ci.eh)))
                                     && (took_loop
                                         || !loops
                                             .get_or_insert_with(|| loop_blocks(ctx, st, caller))
