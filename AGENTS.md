@@ -1104,8 +1104,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   exact 1.0989x -> 1.0896x; the other seven popular crates equal to the
   instruction, held-out within 20k (blind-sig -19k). Stanza `partslotgep`;
   `docs/history/2026-12-25-tokio-undefmemset.md` §18.
-- `PLIRON_INLINE_LEAN_TP=1|2|3` (opt-in, 2026-12-25; `=1` measured mixed;
-  `PLIRON_INLINE_LEAN_TP_A64` read on aarch64 when unset) — the
+- `PLIRON_INLINE_LEAN_TP=1|2|3` (2026-12-25; default `3` for an aarch64
+  build since then as `PLIRON_INLINE_LEAN_TP_A64`, `PLIRON_INLINE_LEAN_TP=0`
+  off; `=1` measured mixed) — the
   lean wrapper test (`PLIRON_INLINE_LEAN`) also runs where the raw score
   passed and the two-pass rescore (`TWOPASS_MODE=2`) refused: the waiver
   ran only where the raw score failed, so tokio's `Result::unwrap_or`

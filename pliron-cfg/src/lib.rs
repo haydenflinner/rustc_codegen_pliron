@@ -2502,6 +2502,13 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // and `PLIRON_INLINE_LEAN_WARM_A64` (`DEFAULT_ON`; history
     // 2026-12-25-tokio-undefmemset §17). `PLIRON_INLINE_LEAN=0` off.
     ("PLIRON_INLINE_LEAN_A64", "16"),
+    // 2026-12-25 (same note, §19): on aarch64 the lean wrapper test also
+    // runs after a two-pass refusal where the site's first argument is a
+    // caller slot of at most 16 bytes (tokio's coop `Poll<RestoreOnPending>`
+    // default drop). tokio exact 1.0896x -> 1.0809x, the other popular
+    // crates equal, held-out within noise. Stanza `leantp`. Off:
+    // `PLIRON_INLINE_LEAN_TP=0`.
+    ("PLIRON_INLINE_LEAN_TP_A64", "3"),
     // 2026-12-22: `punroll` unrolls a counted loop of unknown length whose
     // body works on float vectors (`PLIRON_PUNROLL_COUNTED_VEC`, read on
     // x86-64 when that is unset; `=0` off, `=2` any vector: petgraph
