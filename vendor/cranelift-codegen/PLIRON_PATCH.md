@@ -6034,4 +6034,7 @@ scans). Under `PLIRON_BUMPHOIST_ADD=1` (keyed in `stepcache.rs::VENDOR_KNOBS`),
 constant-offset `iadd`/`isub` uses of `p` rewrite directly to `q + (c - k)`
 (or alias `q` when `c == k`) before `bump_remat`, dropping the `sub`
 completely whenever no other use reads `p` itself. Test
-`pliron-clif-opt/tests/bumphoist_add.rs`.
+`pliron-clif-opt/tests/bumphoist_add.rs`. Default on since 2026-12-26
+(`PLIRON_BUMPHOIST_ADD=0` off): httparse exact 1.0916x -> 1.0725x (-1.92M),
+10/10 popular crates flat or better, smoke+std 8,581 fns 0 bad under
+`PLIRON_VERIFY=full`.

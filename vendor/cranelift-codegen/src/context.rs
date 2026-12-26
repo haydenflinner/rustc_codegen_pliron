@@ -6676,15 +6676,15 @@ impl Context {
             if !do_remat || (per_block.is_empty() && h_uses.is_empty()) {
                 continue;
             }
-            // PLIRON (`PLIRON_BUMPHOIST_ADD`, opt-in): fold constant-offset
-            // `iadd(p, c)` / `isub(p, c)` uses directly onto `qres`
-            // (`qres + (c - k)` / `qres + (c + k)`) before emitting
+            // PLIRON (`PLIRON_BUMPHOIST_ADD`, default on, `=0` off): fold
+            // constant-offset `iadd(p, c)` / `isub(p, c)` uses directly onto
+            // `qres` (`qres + (c - k)` / `qres + (c + k)`) before emitting
             // `bump_remat` (`qres - k`), so `sub x0, x13, #1; add x21, x0, #2`
             // becomes a single `add x21, x13, #1` and drops the remat
             // completely when no other use reads `p` itself.
             static FOLD_ADD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let fold_add = *FOLD_ADD.get_or_init(|| {
-                std::env::var("PLIRON_BUMPHOIST_ADD").as_deref() == Ok("1")
+                std::env::var("PLIRON_BUMPHOIST_ADD").as_deref() != Ok("0")
             });
             let ty = self.func.dfg.value_type(qres);
             let rop = if is_sub { Opcode::Iadd } else { Opcode::Isub };

@@ -155,6 +155,18 @@ pub const DEFAULT_ON: &[&str] = &[
     // 0 bad under `PLIRON_VERIFY=full`. Test `elabkeep_vconst.rs`.
     // Off switch: `PLIRON_ELABKEEP_VCONST=0`.
     "PLIRON_ELABKEEP_VCONST",
+    // 2026-12-26 (`docs/history/2026-12-26-httparse.md`): vendored
+    // `PLIRON_BUMPHOIST_ADD` (`context.rs::bump_hoist` default on, `=0` off;
+    // listed here for env-matrix visibility) folds constant-offset
+    // `iadd(p, c)` / `isub(p, c)` uses directly onto the hoisted post-index
+    // bump `q = p +/- k` (`q + (c -/+ k)`) before emitting `bump_remat`,
+    // eliminating the materialized `sub p_loc, q, #k` when no other use
+    // reads `p`. httparse exact: 109.60M -> 107.68M (1.0916x -> 1.0725x,
+    // -1.92M across `parse_headers_iter_uninit`, `Response`, and `Request`);
+    // 10/10 popular crates flat or better, checksums equal, smoke+std 8,581
+    // fns 0 bad under `PLIRON_VERIFY=full`. Test `bumphoist_add.rs`.
+    // Off switch: `PLIRON_BUMPHOIST_ADD=0`.
+    "PLIRON_BUMPHOIST_ADD",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`
