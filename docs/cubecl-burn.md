@@ -11,23 +11,36 @@ test table and the numbers. (A different integration, building Burn/CubeCL's
 *host* code with `-Zcodegen-backend`, is in [`cubecl-burn-host.md`](cubecl-burn-host.md).)
 
 Status, 2026-12-26, Apple M3 Max (aarch64, macOS; details in
-[`history/2026-12-26-cubecl-throughput.md`](history/2026-12-26-cubecl-throughput.md)):
+[`history/2026-12-26-cubecl-throughput.md`](history/2026-12-26-cubecl-throughput.md)
+and [`history/2026-12-26-cubecl-x86-64.md`](history/2026-12-26-cubecl-x86-64.md)):
 
-- Builds against current main (`2d958a24`), runs, and passes everything the LLVM
+- Builds against current main (`96d6b98c`), runs, and passes everything the LLVM
   path passes: **cubecl-cpu 1068/1068, Burn `burn-backend-tests` (cpu, fusion)
   2366/2366** under both paths (**3,434/3,434 total, 0 failures on either**).
-- Kernel JIT is **3.7x faster** than LLVM (per-kernel geomean **0.271x**,
-  codegen-only 0.246x, cold first kernel 0.502x, **0 of 348 kernels slower**
-  than LLVM; sum 0.84 s vs 2.81 s). Peak RSS is parity (**0.985x**).
-- Kernel throughput is at **1.102x** geomean over 45 rows (down from 1.35x Oct
-  default / 1.23x Oct with `VSELECT`+`FMINMAX` / 1.121x Dec pre-fix):
-  **f16 GEMM closed from ~2x (1.709x geomean) to 1.052x** (`PLIRON_VSPLAT`),
-  **max-pool forward closed from 2.7–3.0x (1.768x Dec pre-fix) to 1.20x**
-  (`PLIRON_A64_FMINMAXNM` + `PLIRON_VSPLAT`), and **object size dropped from
-  1.68x (Oct) / 1.455x (Dec pre-fix) to 1.352x** (377 vs 278 KB over 348 kernels).
+- Kernel JIT is faster than LLVM (per-kernel geomean **0.707x** on `2a6c1cdc` at
+  load 34–39; **0.271x** / 3.7x faster under heavy load where LLVM startup
+  contends). Peak RSS is parity (**1.001x**). Object size dropped from **1.68x**
+  (Oct) / 1.455x (Dec pre-fix) to **1.34x** over 348 kernels.
+- Kernel throughput on the lower-load 45-row re-measurement (`2a6c1cdc`, load
+  34–39, 3 interleaved reps) reached **1.022x** geomean (**SPD 98**): every
+  non-pool group is at or faster than LLVM (`gemm_cpu f16` **0.931x**,
+  `gemm_cpu f32` **0.920x**, `reduce` **0.792x**, `contiguous` **0.857x**,
+  `compute_direct` **1.006x**, `memory*` **1.006x**).
+- Follow-up fix `PLIRON_EDGESINK_PUSHLOAD` (`96d6b98c`, default-on) sinks plain
+  `notrap` loads out of high-load (`>= 6` loads) blocks to their use-LCA,
+  eliminating 7–23 metadata spills across all 8 `pool` kernels (`pool2d_direct`
+  `resnet_init` 0.70x insns and fewer spills than LLVM) and closing `pool`
+  interleaved geomean from **1.043x to 0.990x** (`max_pool2d_forward_resnet_init`
+  0.841x, `avg_pool2d_backward` 0.866x).
 - CubeCL parity card ([`harness/cubecl_card.py`](../harness/cubecl_card.py)):
-  **110 overall** (SPD **93**, CMP **150**, COR **100**, MEM **101**); see
-  [The card](#the-card).
+  **106 overall** (SPD **98**, CMP **125**, COR **100**, MEM **100**) on
+  `2a6c1cdc`; see [The card](#the-card).
+- x86-64 cross-compile audit (52/52 benchmark kernels compile, 0 panics on
+  Haswell + SSE2): `INLINE_ALWAYS` does not transfer to CubeCL JIT (single-fn
+  pliron IR, zero `std::arch` wrappers); fixed `engine.rs` `F16C` detection bug
+  (dropped 1,338 `__extendhfsf2`/`__truncsfhf2` libcalls to 0; `gemm_f16` 1.03x
+  LLVM); attributed remaining Haswell gaps (`max_pool2d_bwd` 256-bit `i32x8`
+  `vselect`, `compute_f16` non-FMA `fadd` widening).
 
 ## Checkouts and branches
 
@@ -229,6 +242,7 @@ landed default-off and are default-on since 08dd5ae (`DEFAULT_ON` in
 | `PLIRON_A64_FMINMAXNM` (default on since `2d958a24`; `=0` off) | native aarch64 `a64_fminnm`/`a64_fmaxnm` (`fminnm`/`fmaxnm`): bare single instruction for IEEE 754-2008 `llvm.minnum`/`llvm.maxnum` (CubeCL `FMaxOp`/`FMinOp`, `simd_fmax`), and `fminnm v, v` sNaN quietening + `fminnm`/`fmaxnm` for IEEE 754-2019 `llvm.minimumnum`/`llvm.maximumnum` (Rust `f32::min`/`f32::max`) |
 | `PLIRON_VSPLAT` (default on since `2d958a24`; `=0` off) | rewrite splat `ShuffleVectorOp` directly to `pliron.vsplat` for all native 128-bit vector types (including `f16` when `native_f16`), commute unary casts over `pliron.vsplat`, fold `fptrunc(fpext(s)) -> s`, and fold post-SROA lane extracts (eliminates 20–26 `fcvt`s/kernel in f16 GEMM and 13–20 insn splat chains in pooling) |
 | `PLIRON_ELABKEEP_SIB` (opt-in `=1`, default off) | keep multi-sibling pure subtrees in their dominating ancestor inside the same loop during egraph elaboration so sibling guarded taps share one computation instead of cloning |
+| `PLIRON_EDGESINK_PUSHLOAD` (default on since `96d6b98c`; `=0` off) | sink plain `notrap` non-volatile loads out of high-load (`>= 6` plain loads) blocks to the dominator-tree LCA of their use blocks (same loop depth, store/call-free intermediate paths, 1 load -> 1 load); removes 7–23 metadata spills across all 8 `pool` kernels (`pool` geomean 1.043x → **0.990x**) |
 
 With `PLIRON_A64_FMINMAXNM` and `PLIRON_VSPLAT` default-on (`2d958a24`, 3 reps
 at load 38.6–97.7; see [`history/2026-12-26-cubecl-throughput.md`](history/2026-12-26-cubecl-throughput.md)):
@@ -270,7 +284,12 @@ kernels; median 1132 vs 712 B). Not rated on the card.
 | 2026-10-29 default (flags off) | 78 (1.35x) | 148 (0.51x) | 100 | 101 (0.99x) | 103 |
 | 2026-10-29 `PLIRON_VSELECT=1 PLIRON_FMINMAX=1` | 85 (1.23x) | 150 | 100 | 101 | 107 |
 | 2026-12-26 Phase 1 (`bfec0181`, post-vec campaign) | 92 (1.121x) | 150 (0.359x) | 100 | 100 (1.004x) | 109 |
-| **2026-12-26 Final (`2d958a24`, +`A64_FMINMAXNM` +`VSPLAT`)** | **93 (1.102x)** | **150 (0.271x)** | **100** | **101 (0.985x)** | **110** |
+| 2026-12-26 Wave 1 (`2d958a24`, +`A64_FMINMAXNM` +`VSPLAT`) | 93 (1.102x) | 150 (0.271x) | 100 | 101 (0.985x) | 110 |
+| **2026-12-26 Lower-load (`2a6c1cdc`, load 34–39)** | **98 (1.022x)** | **125 (0.707x)** | **100** | **100 (1.001x)** | **106** |
+
+Follow-up `96d6b98c` (`PLIRON_EDGESINK_PUSHLOAD` default-on) further improved
+the 10-row `pool` interleaved geomean from `1.043x` to **`0.990x`** (and cuts
+`pool` spills by 7–23 per kernel; `cubecl-cpu` 1068/1068 pass).
 
 weights SPD 40, CMP 25, COR 25, MEM 10. COR = (CLIF-only failures + 1) /
 (LLVM-only failures + 1) over both suites = 1 (3434 tests, no failure on either
@@ -280,17 +299,14 @@ geomean, MEM the nine-run RSS geomean. Reproduce with the commands under
 
 ## What is next
 
-- Re-measure the 45-row card on a quiet box (load < 8): the 2026-12-26 run
-  contended with load 38–98, leaving ~1.03x on 43 clean rows and two transient
-  multi-thread barrier spikes.
-- Remaining `pool2d_direct` gap (~1.20x): 22 metadata loads before the bounds
-  check + 43–45 spills (vs LLVM's 0 spills), `ldr`/`ldp`/`ldr` + extra `lsl`
-  where LLVM emits two `ldp`s, and sibling-branch cloning (`PLIRON_ELABKEEP_SIB=1`
-  is opt-in and cuts `d1e6144e` 407 → 385 insns, -16 `mul`/`msub`).
-- Refresh `docs/cubecl-burn/*.patch` against current `pliron` pool accessors
-  and Cranelift 0.138 pins (`attr_get`/`attr_set`/`attr_dict`, `inline::Mode`).
-- x86_64 has not been run at all (this was an aarch64 Mac): the f16 and
-  `fminnm`/`fmaxnm` paths above are aarch64-only, so x64 needs its own pass.
+- x86-64 Haswell codegen follow-ups (see [`history/2026-12-26-cubecl-x86-64.md`](history/2026-12-26-cubecl-x86-64.md)):
+  256-bit `i32x8` `icmp`+`select` vectorization (`max_pool2d_with_indices_backward`
+  3.08x), widening non-FMA `<32 x half>` `fadd` to 4× `f32x8` `vaddps`
+  (`compute_direct_f16` 2.00x), and lowering `llvm.fmuladd` to `mulps+addps` on
+  no-FMA SSE2 (eliminating `fmaf` libcalls).
+- Re-run end-to-end x86-64 `cubecl-cpu` runtime tests on a real x86-64 Linux host
+  with LLVM 23 dev libs (the refreshed `docs/cubecl-burn/cubecl.patch` already
+  carries the `F16C`/`NATIVE_FP16`/`WIDE_VECTOR_BITS` fix in `engine.rs`).
 - Burn's own pinned cubecl (`5e521ef`) is not supported by this port; moving
   Burn forward to cubecl 0.11 upstream would remove the three compat edits.
 - cubek's `cargo test` suites on the CPU runtime.

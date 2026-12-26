@@ -199,3 +199,58 @@ the fix, followed by a separate default-on flip for the pure-win knobs:
   - `sha2`: `9.00 M` (`1.5037x`) → `9.01 M` (`1.5059x`, +0.15%)
   - `blake3`: `90.42 M` (`1.0082x`) → `90.33 M` (`1.0072x`, -0.10%)
 - **Gate (`harness/gate.py`)**: 201 / 201 jobs green.
+
+## 6. Follow-up: lower-load 45-row re-measurement (`2a6c1cdc`) and `PLIRON_EDGESINK_PUSHLOAD` (`96d6b98c`)
+
+### Lower-load 45-row card (`2a6c1cdc`, load 34.1 → 38.8, 3 interleaved reps)
+
+With `PLIRON_BURR_SCHED`, `PLIRON_LOAD_INTERLEAVE`, `PLIRON_BITMUX`, `PLIRON_SUBSUME_USES`,
+`PLIRON_AMODESHARE_ISHL`, and `PLIRON_A64_BITBIF` also on `main`:
+
+- **Card: 106 overall** — SPD **98** (**`1.022x`** geomean over 45 rows!), CMP **125** (`0.707x`, 348 kernels), COR **100** (3,434/3,434 tests), MEM **100** (`1.001x`), object size **`1.34x`** (down from 1.68x Oct / 1.35x Wave 1).
+- Every non-pool group is at or faster than LLVM:
+  - `gemm_cpu f16` (12 rows): **`0.931x`** (min 0.651x, max 1.134x)
+  - `gemm_cpu f32` (12 rows): **`0.920x`**
+  - `cubek reduce` (4 rows): **`0.792x`** (all 4 rows 0.605–0.964x)
+  - `cubek contiguous` (1 row): **`0.857x`**
+  - `compute_direct` (3 rows): **`1.006x`**
+  - `memory*` (3 rows): **`1.006x`** (1.000x, 1.009x, 1.009x)
+- Sole surviving gap on the card: `pool` (10 rows: `max_fwd` 1.516x, `max_bwd` 1.571x, `avg/adapt` 1.435x).
+
+### Closing the `pool` spill gap: `PLIRON_EDGESINK_PUSHLOAD` (`b86ae4ea` opt-in, `96d6b98c` default-on)
+
+Disassembly of all 8 `pool` kernels showed every kernel emitting 20–27 metadata
+loads (`[x8, #0x18..#0x94]`) at the top of the inner loop header (`block6`) before
+the bounds check, even though 8–10 of those loads are only consumed in the final
+store block (`block36`) with zero stores/calls on any intermediate path — causing
+immediate `stp`/`stur` spills in `block10` and `ldur` reloads in `block36`
+(46–74 stack ops vs LLVM's 11–54).
+
+`edgesink::push_loads_to_lca` (`PLIRON_EDGESINK_PUSHLOAD`, default-on, `=0` off)
+runs after `pure_op` pushing in `push_to_use_blocks` and sinks plain `notrap`
+non-volatile loads out of high-load blocks (`>= 6` plain loads, preserving small-block
+`ldp` pairs) to the dominator-tree LCA of their use blocks (same loop depth,
+memoized reverse-BFS proving all intermediate paths store/call/side-effect free
+and cycle-free, 1 load → 1 load, preserving relative offset order for `ldp` pairing).
+
+- **Per-kernel instruction & stack-op drops (all 8 `pool` kernels)**:
+  - `pool2d_direct` `44bf94e7` (`resnet_init`): 325 → **311 insns (`0.70x` LLVM)**, 64 → **48 stack ops** (fewer than LLVM's 54!)
+  - `pool2d_direct` `d1e6144e` (`deep`): 384 → **362 insns (-22)**, 70 → **47 stack ops (-23)**, frame `0x150` → **`0xf0` (matches LLVM)**
+  - `avg_pool2d_backward`: 343 → **327 insns (-16)**, 74 → **58 stack ops (-16)**
+  - `adaptive_avg_pool2d_direct`: 272 → **256 insns (-16)**, 46 → **38 stack ops (-8)**
+  - `adaptive_avg_pool2d_backward`: 385 → **371 insns (-14)**, 74 → **64 stack ops (-10)**
+  - `pool2d_direct` `9f0ad6e2` (`avg_pool2d_fwd`): 424 → **418 insns (-6)**, 62 → **55 stack ops (-7)**
+- **Interleaved 3-rep `pool` A/B (`LLVM` vs `default` vs `PLIRON_EDGESINK_PUSHLOAD=1`)**:
+  - 10-row `pool` geomean: `1.043x` → **`0.990x` (-5.0%, sub-1.0x parity with LLVM)**
+  - `max_pool2d_forward_resnet_init`: `0.995x` → **`0.841x` (-15.5%)**
+  - `max_pool2d_forward_deep`: `1.065x` → **`1.035x` (-2.8%)**
+  - `avg_pool2d_backward_throughput`: `1.292x` → **`0.866x` (-33.0%)**
+  - `adaptive_avg_pool2d_fwd_global`: `0.921x` → **`0.650x` (-29.4%)**
+  - `adaptive_avg_pool2d_bwd_reduce`: `2.146x` → **`1.428x` (-33.5%)**
+- **Verification**:
+  - Unit tests: `pliron-clif-opt/tests/edgesink_pushload.rs` (4 tests, fails without fix).
+  - `smoke` corpus (`PLIRON_VERIFY=full`): 4,790/4,790 clean (0 bad, 0 panics).
+  - `cubecl-cpu`: **1,068 / 1,068 passed, 0 failed**.
+  - 6 popular crates (`bench/popular/run.py`, exact retired instructions, all checksums equal):
+    `csv` 1.0242x→1.0251x (+0.09%), `httparse` 1.0053x→1.0076x, `zstd` 1.1259x→1.1216x (-0.38%, -4.9% cycles), `rayon` 1.0958x→1.0988x, `blake3` 1.0078x→1.0079x (+0.01%), `sha2` 1.0165x→1.0153x med (-0.12%).
+  - `harness/gate.py`: **201 / 201 jobs green** (`b193a2cf`), pushed to `main` (`b86ae4ea`..`96d6b98c`).

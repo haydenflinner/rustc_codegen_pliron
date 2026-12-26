@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index b49b0b4c..783e6995 100644
+index b49b0b4c..a7a7d1cd 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -269,16 +269,17 @@ pliron-derive = { version = "0.19" }
@@ -65,7 +65,7 @@ index ffd821ba..85941360 100644
          let dyn_op = op.dyn_op(ctx);
          let sat_op = op_cast::<dyn SaturatingOp>(&*dyn_op).unwrap();
 diff --git a/crates/cubecl-core/src/post_processing/unroll.rs b/crates/cubecl-core/src/post_processing/unroll.rs
-index 117ed744..9ac7df65 100644
+index 117ed744..8ea13389 100644
 --- a/crates/cubecl-core/src/post_processing/unroll.rs
 +++ b/crates/cubecl-core/src/post_processing/unroll.rs
 @@ -239,7 +239,7 @@ impl CustomUnrollOp for CompositeInsertOp {
@@ -95,9 +95,12 @@ index 117ed744..9ac7df65 100644
                  block_arg.set_type(ctx, new_ty);
              } else {
                  new_func_inputs.push(arg);
-@@ -648,14 +648,14 @@ fn unroll_default(ctx: &mut Context, state: &mut UnrollState, op: Ptr<Operation>
+@@ -646,16 +646,16 @@ fn unroll_default(ctx: &mut Context, state: &mut UnrollState, op: Ptr<Operation>
+                 opd
+             }
          });
-         let attrs = op.deref(ctx).attributes.clone();
+-        let attrs = op.deref(ctx).attributes.clone();
++        let attrs = op.deref(ctx).attr_dict(ctx);
          let new_op = rematerialize.materialize(ctx, new_out_ty.clone(), opds.collect(), attrs);
 -        new_results.extend(new_op.deref(ctx).results());
 +        new_results.extend(new_op.deref(ctx).results(ctx));
@@ -113,9 +116,18 @@ index 117ed744..9ac7df65 100644
      state.to_erase.push(op);
  }
 diff --git a/crates/cubecl-cpp/src/cuda/ptx/asm.rs b/crates/cubecl-cpp/src/cuda/ptx/asm.rs
-index 4abeb1d6..de208a0e 100644
+index 4abeb1d6..4cea3c18 100644
 --- a/crates/cubecl-cpp/src/cuda/ptx/asm.rs
 +++ b/crates/cubecl-cpp/src/cuda/ptx/asm.rs
+@@ -60,7 +60,7 @@ impl InlinePtxOp {
+         let op = Operation::new(
+             ctx,
+             Self::get_concrete_op_info(),
+-            result_ty.into_iter().collect(),
++            result_ty.into_iter().collect::<Vec<_>>(),
+             inputs,
+             vec![],
+             0,
 @@ -104,10 +104,8 @@ impl InlinePtxOp {
              .collect()
      }
@@ -261,6 +273,19 @@ index 4965c847..0acf52b3 100644
          .expect("Should exist");
      let io = func.get_arg_attr::<BufferIOAttr>(ctx, arg_pos.0, &ATTR_BUFFER_IO);
      !io.expect("Should have IO attribute").is_writable()
+diff --git a/crates/cubecl-cpp/src/shared/unroll.rs b/crates/cubecl-cpp/src/shared/unroll.rs
+index 82bfa940..c5844ab1 100644
+--- a/crates/cubecl-cpp/src/shared/unroll.rs
++++ b/crates/cubecl-cpp/src/shared/unroll.rs
+@@ -41,7 +41,7 @@ impl MatchRewrite for CppUnroll {
+         let dyn_op = op.dyn_op(ctx);
+         let unroll_op = op_cast::<dyn UnrollingOp>(&*dyn_op).unwrap();
+         let opds = op.operands(ctx);
+-        let attributes = op.deref(ctx).attributes.clone();
++        let attributes = op.deref(ctx).attr_dict(ctx);
+         let res = unroll_op.get_result(ctx);
+ 
+         let vec_ty = {
 diff --git a/crates/cubecl-cpu/src/runtime.rs b/crates/cubecl-cpu/src/runtime.rs
 index c27edd83..ef8f7999 100644
 --- a/crates/cubecl-cpu/src/runtime.rs
@@ -279,7 +304,7 @@ index c27edd83..ef8f7999 100644
          cpu_name
      )
 diff --git a/crates/cubecl-ir/src/attributes/entrypoint.rs b/crates/cubecl-ir/src/attributes/entrypoint.rs
-index 96d345d6..97be5b44 100644
+index 96d345d6..8048dba4 100644
 --- a/crates/cubecl-ir/src/attributes/entrypoint.rs
 +++ b/crates/cubecl-ir/src/attributes/entrypoint.rs
 @@ -1,9 +1,7 @@
@@ -293,42 +318,51 @@ index 96d345d6..97be5b44 100644
      builtin::{
          attributes::{DictAttr, UnitAttr, VecAttr},
          ops::FuncOp,
-@@ -104,7 +102,7 @@ pub trait EntrypointInterface {
-         let self_op = self.get_operation().deref(ctx);
-         let s_attr = self_op
-             .attributes
+@@ -101,19 +99,17 @@ pub trait EntrypointInterface {
+ 
+     /// Get the entry point ABI defined by this operation.
+     fn get_entrypoint_abi(&self, ctx: &Context) -> Option<EntrypointAbiAttr> {
+-        let self_op = self.get_operation().deref(ctx);
+-        let s_attr = self_op
+-            .attributes
 -            .get::<EntrypointAbiAttr>(&ATTR_KEY_ENTRY_POINT);
-+            .get::<EntrypointAbiAttr>(ctx, &ATTR_KEY_ENTRY_POINT);
-         s_attr.cloned()
+-        s_attr.cloned()
++        self.get_operation()
++            .deref(ctx)
++            .attr_get::<EntrypointAbiAttr>(ctx, &ATTR_KEY_ENTRY_POINT)
++            .cloned()
      }
  
-@@ -113,7 +111,7 @@ pub trait EntrypointInterface {
-         let mut self_op = self.get_operation().deref_mut(ctx);
-         self_op
-             .attributes
+     /// Set the entry point ABI defined by this operation.
+     fn set_entrypoint_abi(&self, ctx: &mut Context, entry_point_abi: EntrypointAbiAttr) {
+-        let mut self_op = self.get_operation().deref_mut(ctx);
+-        self_op
+-            .attributes
 -            .set(ATTR_KEY_ENTRY_POINT.clone(), entry_point_abi);
-+            .set(ctx, ATTR_KEY_ENTRY_POINT.clone(), entry_point_abi);
++        self.get_operation()
++            .deref_mut(ctx)
++            .attr_set(ctx, ATTR_KEY_ENTRY_POINT.clone(), entry_point_abi);
      }
  }
  
-@@ -131,13 +129,10 @@ dict_key!(ATTR_KEY_RES_ATTRS, "res_attrs");
+@@ -131,13 +127,9 @@ dict_key!(ATTR_KEY_RES_ATTRS, "res_attrs");
  /// | arg_attrs | [ATTR_KEY_ARG_ATTRS] | [VecAttr](pliron::builtin::attributes::VecAttr) |
  /// | res_attrs | [ATTR_KEY_RES_ATTRS] | [VecAttr](pliron::builtin::attributes::VecAttr) |
  pub trait FuncInterface: Op {
 -    fn get_arg_attrs<'a>(&self, ctx: &'a Context, arg_idx: usize) -> Option<Ref<'a, DictAttr>> {
-+    fn get_arg_attrs<'a>(&self, ctx: &'a Context, arg_idx: usize) -> Option<&'a DictAttr> {
-         let self_op = self.get_operation().deref(ctx);
+-        let self_op = self.get_operation().deref(ctx);
 -        Ref::filter_map(self_op, |self_op| {
 -            let args_attrs = self_op.attributes.get::<VecAttr>(&ATTR_KEY_ARG_ATTRS)?;
 -            args_attrs.0.get(arg_idx)?.downcast_ref()
 -        })
 -        .ok()
-+        let args_attrs = self_op.attributes.get::<VecAttr>(ctx, &ATTR_KEY_ARG_ATTRS)?;
++    fn get_arg_attrs<'a>(&self, ctx: &'a Context, arg_idx: usize) -> Option<&'a DictAttr> {
++        let args_attrs = self.get_operation().deref(ctx).attr_get::<VecAttr>(ctx, &ATTR_KEY_ARG_ATTRS)?;
 +        args_attrs.0.get(arg_idx)?.downcast_ref()
      }
  
      fn get_arg_attr<'a, T: Attribute>(
-@@ -145,33 +140,20 @@ pub trait FuncInterface: Op {
+@@ -145,33 +137,19 @@ pub trait FuncInterface: Op {
          ctx: &'a Context,
          arg_idx: usize,
          key: &Identifier,
@@ -356,19 +390,19 @@ index 96d345d6..97be5b44 100644
      }
  
 -    fn get_res_attrs<'a>(&self, ctx: &'a Context, res_idx: usize) -> Option<Ref<'a, DictAttr>> {
-+    fn get_res_attrs<'a>(&self, ctx: &'a Context, res_idx: usize) -> Option<&'a DictAttr> {
-         let self_op = self.get_operation().deref(ctx);
+-        let self_op = self.get_operation().deref(ctx);
 -        Ref::filter_map(self_op, |self_op| {
 -            let res_attrs = self_op.attributes.get::<VecAttr>(&ATTR_KEY_RES_ATTRS)?;
 -            res_attrs.0.get(res_idx)?.downcast_ref()
 -        })
 -        .ok()
-+        let res_attrs = self_op.attributes.get::<VecAttr>(ctx, &ATTR_KEY_RES_ATTRS)?;
++    fn get_res_attrs<'a>(&self, ctx: &'a Context, res_idx: usize) -> Option<&'a DictAttr> {
++        let res_attrs = self.get_operation().deref(ctx).attr_get::<VecAttr>(ctx, &ATTR_KEY_RES_ATTRS)?;
 +        res_attrs.0.get(res_idx)?.downcast_ref()
      }
  
      fn get_res_attr<'a, T: Attribute>(
-@@ -179,61 +161,82 @@ pub trait FuncInterface: Op {
+@@ -179,61 +157,81 @@ pub trait FuncInterface: Op {
          ctx: &'a Context,
          res_idx: usize,
          key: &Identifier,
@@ -458,23 +492,22 @@ index 96d345d6..97be5b44 100644
 +    idx: usize,
 +    f: impl FnOnce(&mut DictAttr),
 +) {
-+    let mut op = op.deref_mut(ctx);
 +    let mut vec = op
-+        .attributes
-+        .get::<VecAttr>(ctx, key)
++        .deref(ctx)
++        .attr_get::<VecAttr>(ctx, key)
 +        .cloned()
 +        .unwrap_or_else(|| VecAttr::new(vec![]));
 +    while vec.0.len() <= idx {
 +        vec.0.push(Box::new(DictAttr::new(ctx, vec![])));
 +    }
 +    f(vec.0[idx].downcast_mut::<DictAttr>().expect("Should be `DictAttr`"));
-+    op.attributes.set(ctx, key.clone(), vec);
++    op.deref_mut(ctx).attr_set(ctx, key.clone(), vec);
 +}
 +
  /// The per-buffer IO the visibility pass stamped on `func`'s arguments,
  /// indexed by buffer position — the vector a compiled kernel carries to the
  /// launch site.
-@@ -265,41 +268,3 @@ pub fn buffer_io_by_position(ctx: &Context, func: FuncOp) -> alloc::vec::Vec<Buf
+@@ -265,41 +263,3 @@ pub fn buffer_io_by_position(ctx: &Context, func: FuncOp) -> alloc::vec::Vec<Buf
      }
      io
  }
@@ -516,6 +549,32 @@ index 96d345d6..97be5b44 100644
 -}
 -
 -impl FuncInterface for FuncOp {}
+diff --git a/crates/cubecl-ir/src/attributes/mod.rs b/crates/cubecl-ir/src/attributes/mod.rs
+index 51b933c6..ba592ebb 100644
+--- a/crates/cubecl-ir/src/attributes/mod.rs
++++ b/crates/cubecl-ir/src/attributes/mod.rs
+@@ -57,18 +57,12 @@ macro_rules! ext_attribute {
+ 
+             #[op_interface]
+             pub trait [<$name:upper:camel> Interface] {
+-                fn [<get_ $name>]<'a>(&self, ctx: &'a pliron::context::Context) -> Option<core::cell::Ref<'a, $ty>> {
+-                    let self_op = self.get_operation().deref(ctx);
+-                    Ref::filter_map(self_op, |self_op| {
+-                        self_op
+-                        .attributes
+-                        .get::<$ty>(&[<ATTR_KEY_ $name:upper>])
+-                    }).ok()
++                fn [<get_ $name>]<'a>(&self, ctx: &'a pliron::context::Context) -> Option<&'a $ty> {
++                    self.get_operation().deref(ctx).attr_get::<$ty>(ctx, &[<ATTR_KEY_ $name:upper>])
+                 }
+ 
+                 fn [<set_ $name>](&self, ctx: &mut Context, value: $ty) {
+-                    let mut self_op = self.get_operation().deref_mut(ctx);
+-                    self_op.attributes.set([<ATTR_KEY_ $name:upper>].clone(), value);
++                    self.get_operation().deref_mut(ctx).attr_set(ctx, [<ATTR_KEY_ $name:upper>].clone(), value);
+                 }
+ 
+                 fn verify(_op: &dyn pliron::op::Op, _ctx: &pliron::context::Context) -> pliron::result::Result<()>
 diff --git a/crates/cubecl-ir/src/convert.rs b/crates/cubecl-ir/src/convert.rs
 index 26542de1..cfb832b7 100644
 --- a/crates/cubecl-ir/src/convert.rs
@@ -562,7 +621,7 @@ index 40c323e6..841b8404 100644
  
      pub fn out_specs(&self, ctx: &Context) -> Vec<RegSpec> {
 diff --git a/crates/cubecl-ir/src/dialect/base.rs b/crates/cubecl-ir/src/dialect/base.rs
-index 9b9ffdde..ada22992 100644
+index 9b9ffdde..d428e2eb 100644
 --- a/crates/cubecl-ir/src/dialect/base.rs
 +++ b/crates/cubecl-ir/src/dialect/base.rs
 @@ -29,7 +29,7 @@ pub trait OperationPtrExt: Sized {
@@ -623,11 +682,11 @@ index 9b9ffdde..ada22992 100644
 -    fn get_attr<'a, T: Attribute>(self, ctx: &'a Context, key: &Identifier) -> Option<Ref<'a, T>> {
 -        Ref::filter_map(self.deref(ctx), |op| op.attributes.get(key)).ok()
 +    fn get_attr<'a, T: Attribute>(self, ctx: &'a Context, key: &Identifier) -> Option<&'a T> {
-+        self.deref(ctx).attributes.get(ctx, key)
++        self.deref(ctx).attr_get(ctx, key)
      }
      fn set_attr<T: Attribute>(self, ctx: &Context, key: &Identifier, value: T) {
 -        self.deref_mut(ctx).attributes.set(key.clone(), value);
-+        self.deref_mut(ctx).attributes.set(ctx, key.clone(), value);
++        self.deref_mut(ctx).attr_set(ctx, key.clone(), value);
      }
      fn parent_module(self, ctx: &Context) -> ModuleOp {
          if self.is_op::<ModuleOp>(ctx) {
@@ -855,7 +914,7 @@ index 4d183f07..9ee18740 100644
          after.insert_at_front(after_region, ctx);
  
 diff --git a/crates/cubecl-ir/src/dialect/cf.rs b/crates/cubecl-ir/src/dialect/cf.rs
-index 8e20cf4c..e915b29b 100644
+index 8e20cf4c..82ed6e41 100644
 --- a/crates/cubecl-ir/src/dialect/cf.rs
 +++ b/crates/cubecl-ir/src/dialect/cf.rs
 @@ -153,13 +153,13 @@ impl Printable for BranchConditionalOp {
@@ -883,6 +942,15 @@ index 8e20cf4c..e915b29b 100644
              .next()
              .expect("SwitchOp must have at least one successor");
          let num_total_successors = op.get_num_successors();
+@@ -463,7 +463,7 @@ impl SwitchOp {
+         let (operands, segment_sizes) = Self::compute_segment_sizes(operand_segments);
+ 
+         let case_dests = cases.iter().map(|case| case.dest);
+-        let successors = vec![default_dest].into_iter().chain(case_dests).collect();
++        let successors: Vec<_> = vec![default_dest].into_iter().chain(case_dests).collect();
+         let op = SwitchOp {
+             op: Operation::new(
+                 ctx,
 @@ -491,7 +491,7 @@ impl SwitchOp {
  
          let op = self.get_operation().deref(ctx);
@@ -981,7 +1049,7 @@ index 0787af82..16c9cab6 100644
  }
  
 diff --git a/crates/cubecl-ir/src/dialect/scf.rs b/crates/cubecl-ir/src/dialect/scf.rs
-index 9d6a2960..09d788d2 100644
+index 9d6a2960..c9d019b9 100644
 --- a/crates/cubecl-ir/src/dialect/scf.rs
 +++ b/crates/cubecl-ir/src/dialect/scf.rs
 @@ -73,11 +73,11 @@ impl IfOp {
@@ -1145,6 +1213,15 @@ index 9d6a2960..09d788d2 100644
      }
  
      pub fn loop_body(&self, ctx: &Context) -> Ptr<BasicBlock> {
+@@ -898,7 +898,7 @@ impl Parsable for ForOp {
+             )?;
+         }
+ 
+-        let result_types = args
++        let result_types: Vec<_> = args
+             .iter()
+             .map(|it| it.get_type(state_stream.state.ctx))
+             .collect();
 @@ -972,7 +972,7 @@ impl PromotableRegionOpInterface for ForOp {
  
          self.push_initial_carried_value(ctx, reaching_def);
@@ -1474,9 +1551,18 @@ index 28001ef2..84137e40 100644
              if let Some(term) = block.deref(ctx).get_terminator(ctx)
                  && let Some(term) =
 diff --git a/crates/cubecl-ir/src/interfaces/traits.rs b/crates/cubecl-ir/src/interfaces/traits.rs
-index a80b5060..a5cc0b68 100644
+index a80b5060..550e2ae7 100644
 --- a/crates/cubecl-ir/src/interfaces/traits.rs
 +++ b/crates/cubecl-ir/src/interfaces/traits.rs
+@@ -33,7 +33,7 @@ macro_rules! CanMaterialize {
+                     vec![],
+                     0,
+                 );
+-                op.deref_mut(ctx).attributes = attributes;
++                op.deref_mut(ctx).set_attr_dict(ctx, &attributes);
+                 op
+             }
+         }
 @@ -129,7 +129,7 @@ macro_rules! ReturnLike {
          #[::pliron::derive::op_interface_impl]
          impl $crate::interfaces::control_flow::RegionBranchTerminatorOpInterface for $ty {
@@ -1486,19 +1572,35 @@ index a80b5060..a5cc0b68 100644
              }
          }
  
-@@ -232,7 +232,7 @@ macro_rules! SymbolVisibility {
+@@ -203,10 +203,7 @@ macro_rules! Commutative {
+                     self.result_type(ctx),
+                     <$ty>::get_opid_static(),
+                     operands,
+-                    self.get_operation()
+-                        .deref(ctx)
+-                        .attributes
+-                        .clone_skip_outlined(ctx),
++                    self.get_operation().deref(ctx).attr_dict_skip_outlined(ctx),
+                 )
+             }
+         }
+@@ -231,8 +228,7 @@ macro_rules! SymbolVisibility {
+                 use $crate::pliron::op::Op;
                  let op = self.get_operation().deref(ctx);
                  let attr: Option<&$crate::attributes::SymbolVisibilityAttr> = op
-                     .attributes
+-                    .attributes
 -                    .get(&$crate::interfaces::traits::ATTR_KEY_SYM_VISIBILITY);
-+                    .get(ctx, &$crate::interfaces::traits::ATTR_KEY_SYM_VISIBILITY);
++                    .attr_get(ctx, &$crate::interfaces::traits::ATTR_KEY_SYM_VISIBILITY);
                  attr.map(|it| it.0)
                      .unwrap_or($crate::interfaces::control_flow::SymbolVisibility::Public)
              }
-@@ -245,6 +245,7 @@ macro_rules! SymbolVisibility {
+@@ -243,8 +239,8 @@ macro_rules! SymbolVisibility {
+                 visibility: $crate::interfaces::control_flow::SymbolVisibility,
+             ) {
                  use $crate::pliron::op::Op;
-                 let mut op = self.get_operation().deref_mut(ctx);
-                 op.attributes.set(
+-                let mut op = self.get_operation().deref_mut(ctx);
+-                op.attributes.set(
++                self.get_operation().deref_mut(ctx).attr_set(
 +                    ctx,
                      $crate::interfaces::traits::ATTR_KEY_SYM_VISIBILITY.clone(),
                      $crate::attributes::SymbolVisibilityAttr(visibility),
@@ -1539,7 +1641,7 @@ index a1e95463..47e59490 100644
  
  #[macro_export]
 diff --git a/crates/cubecl-ir/src/scope.rs b/crates/cubecl-ir/src/scope.rs
-index 309c0cd9..345d52ba 100644
+index 309c0cd9..951d6d76 100644
 --- a/crates/cubecl-ir/src/scope.rs
 +++ b/crates/cubecl-ir/src/scope.rs
 @@ -286,9 +286,9 @@ impl FuncOpExt for FuncOp {
@@ -1548,9 +1650,9 @@ index 309c0cd9..345d52ba 100644
          let mut op = self.get_operation().deref_mut(ctx);
 -        let arg_attrs = op.attributes.0.get_mut(&ATTR_KEY_ARG_ATTRS);
 -        if let Some(arg_attrs) = arg_attrs.and_then(|attr| attr.downcast_mut::<VecAttr>()) {
-+        if let Some(mut arg_attrs) = op.attributes.get::<VecAttr>(ctx, &ATTR_KEY_ARG_ATTRS).cloned() {
++        if let Some(mut arg_attrs) = op.attr_get::<VecAttr>(ctx, &ATTR_KEY_ARG_ATTRS).cloned() {
              arg_attrs.0.truncate(last_idx);
-+            op.attributes.set(ctx, ATTR_KEY_ARG_ATTRS.clone(), arg_attrs);
++            op.attr_set(ctx, ATTR_KEY_ARG_ATTRS.clone(), arg_attrs);
          }
      }
  
@@ -1561,11 +1663,11 @@ index 309c0cd9..345d52ba 100644
 -        let arg_attrs = op.attributes.0.get_mut(&ATTR_KEY_ARG_ATTRS);
 -        if let Some(arg_attrs) = arg_attrs.and_then(|attr| attr.downcast_mut::<VecAttr>()) {
 -            arg_attrs.0.remove(arg_idx);
-+        if let Some(mut arg_attrs) = op.attributes.get::<VecAttr>(ctx, &ATTR_KEY_ARG_ATTRS).cloned() {
++        if let Some(mut arg_attrs) = op.attr_get::<VecAttr>(ctx, &ATTR_KEY_ARG_ATTRS).cloned() {
 +            if arg_idx < arg_attrs.0.len() {
 +                arg_attrs.0.remove(arg_idx);
 +            }
-+            op.attributes.set(ctx, ATTR_KEY_ARG_ATTRS.clone(), arg_attrs);
++            op.attr_set(ctx, ATTR_KEY_ARG_ATTRS.clone(), arg_attrs);
          }
      }
  
@@ -1594,19 +1696,28 @@ index 309c0cd9..345d52ba 100644
  
      pub fn extract_field(&self, aggregate: Value, field: usize) -> Value {
 diff --git a/crates/cubecl-llvm/Cargo.toml b/crates/cubecl-llvm/Cargo.toml
-index 9d9ec621..68e426c0 100644
+index 9d9ec621..a4c844db 100644
 --- a/crates/cubecl-llvm/Cargo.toml
 +++ b/crates/cubecl-llvm/Cargo.toml
-@@ -49,7 +49,8 @@ llvm-sys = { workspace = true }
+@@ -49,14 +49,15 @@ llvm-sys = { workspace = true }
  
  # Cranelift codegen path (CUBECL_PLIRON_CLIF=1): pliron LLVM dialect straight
  # to a native object, bypassing LLVM IR entirely.
 -pliron-clif-lower = { path = "../../../purerust/rustc_codegen_pliron/pliron-clif-lower" }
+-cranelift-codegen = { version = "=0.135.5", default-features = false, features = [
 +# LOCAL (pliron/kernel-jit): absolute path to the rustc_codegen_pliron checkout; see docs/cubecl-burn.md
 +pliron-clif-lower = { path = "/Users/wow/code/purerust/rustc_codegen_pliron/.claude/worktrees/agent-a5b6f3bbe42f9acb7/pliron-clif-lower" }
- cranelift-codegen = { version = "=0.135.5", default-features = false, features = [
++cranelift-codegen = { version = "=0.138.0", default-features = false, features = [
      "std",
      "host-arch",
+ ] }
+ # Pinned: sibling crates in a cranelift release demand their exact codegen
+ # version, and our vendored codegen is 0.135.5.
+-cranelift-native = "=0.135.5"
++cranelift-native = "=0.138.0"
+ 
+ [build-dependencies]
+ cc = { workspace = true }
 diff --git a/crates/cubecl-llvm/src/cpu/abi.rs b/crates/cubecl-llvm/src/cpu/abi.rs
 index a375ce15..9627c3c9 100644
 --- a/crates/cubecl-llvm/src/cpu/abi.rs
@@ -1643,7 +1754,7 @@ index 5737e8cf..3055465a 100644
  }
  
 diff --git a/crates/cubecl-llvm/src/cpu/f16_evaluation.rs b/crates/cubecl-llvm/src/cpu/f16_evaluation.rs
-index 268f3f2b..d1160ea4 100644
+index 268f3f2b..e08ff539 100644
 --- a/crates/cubecl-llvm/src/cpu/f16_evaluation.rs
 +++ b/crates/cubecl-llvm/src/cpu/f16_evaluation.rs
 @@ -105,7 +105,7 @@ fn is_f16_arithmetic(ctx: &Context, op: Ptr<Operation>) -> bool {
@@ -1664,7 +1775,14 @@ index 268f3f2b..d1160ea4 100644
      let narrow_ty = result.get_type(ctx);
      let wide_ty = widen_ty(ctx, narrow_ty);
  
-@@ -140,7 +140,7 @@ fn promote(
+@@ -134,13 +134,13 @@ fn promote(
+         .map(|operand| widen(ctx, widened, operand, op))
+         .collect();
+ 
+-    let attributes = op.deref(ctx).attributes.clone();
++    let attributes = op.deref(ctx).attr_dict(ctx);
+     let dyn_op = op.dyn_op(ctx);
+     let rematerialize = try_cast_op!(dyn_op, ctx, dyn MaterializableOp);
      let wide_op = rematerialize.materialize(ctx, vec![wide_ty], operands, attributes);
      wide_op.insert_before(ctx, op);
  
@@ -1692,7 +1810,7 @@ index 268f3f2b..d1160ea4 100644
  
  fn widen_ty(ctx: &mut Context, ty: TypeHandle) -> TypeHandle {
 diff --git a/crates/cubecl-llvm/src/cpu/jit/engine.rs b/crates/cubecl-llvm/src/cpu/jit/engine.rs
-index 691d37ef..c0de9c09 100644
+index 691d37ef..6398fffa 100644
 --- a/crates/cubecl-llvm/src/cpu/jit/engine.rs
 +++ b/crates/cubecl-llvm/src/cpu/jit/engine.rs
 @@ -158,6 +158,7 @@ impl PlironEngine {
@@ -1724,21 +1842,71 @@ index 691d37ef..c0de9c09 100644
  
          use pliron::{op::Op as _, printable::Printable as _};
          #[cfg(feature = "pliron-dump")]
-@@ -267,6 +271,7 @@ impl PlironEngine {
-             &mut st,
-             false,
-             iropt::inline::SMALL_LIMIT,
-+            0,
-             None,
-             false,
-             None,
-@@ -281,13 +286,14 @@ impl PlironEngine {
+@@ -243,10 +247,17 @@ impl PlironEngine {
+                     .unwrap_or(false)
+             };
+             types::WIDE_SIMD.store(true, Relaxed);
+-            types::NATIVE_F16
+-                .store(flag("has_fp16") || flag("has_avx512fp16"), Relaxed);
+-            types::F16C.store(flag("has_fp16") || flag("has_f16c"), Relaxed);
+-            types::NATIVE_BF16.store(flag("has_avx512bf16"), Relaxed);
++            #[cfg(target_arch = "x86_64")]
++            let (has_f16c, has_avx512fp16, has_avx512bf16) = (
++                std::arch::is_x86_feature_detected!("f16c"),
++                std::arch::is_x86_feature_detected!("avx512fp16"),
++                std::arch::is_x86_feature_detected!("avx512bf16"),
++            );
++            #[cfg(not(target_arch = "x86_64"))]
++            let (has_f16c, has_avx512fp16, has_avx512bf16) = (false, false, false);
++            types::NATIVE_F16.store(flag("has_fp16") || has_avx512fp16, Relaxed);
++            types::F16C.store(flag("has_fp16") || has_f16c, Relaxed);
++            types::NATIVE_BF16.store(has_avx512bf16, Relaxed);
+             let wide = if flag("has_avx512f") {
+                 512
+             } else if flag("has_avx2") {
+@@ -255,6 +266,15 @@ impl PlironEngine {
+                 0
+             };
+             types::WIDE_F32_BITS.store(wide, Relaxed);
++            #[cfg(target_arch = "x86_64")]
++            {
++                cranelift_codegen::isa::x64::NATIVE_FP16.store(has_avx512fp16, Relaxed);
++                cranelift_codegen::isa::x64::NATIVE_BF16.store(has_avx512bf16, Relaxed);
++                if wide >= 256 {
++                    cranelift_codegen::isa::x64::WIDE_VECTOR_BITS.store(wide, Relaxed);
++                    pliron_clif_opt::pipeline::X64_WIDE_VECTOR_BITS.store(wide, Relaxed);
++                }
++            }
+         }
+ 
+         let mut st = scan::scan(ctx, module.get_operation());
+@@ -262,16 +282,8 @@ impl PlironEngine {
+         // rustc backend's pass order, minus passes that need rustc metadata
+         // (spec/devirt use callgraph tables rustc populates itself).
+         let mut adj = None;
+-        iropt::inline::run(
+-            ctx,
+-            &mut st,
+-            false,
+-            iropt::inline::SMALL_LIMIT,
+-            None,
+-            false,
+-            None,
+-            &mut adj,
+-        );
++        let mode = iropt::inline::Mode { small: false, small_limit: iropt::inline::SMALL_LIMIT, hot: 0 };
++        iropt::inline::run(ctx, &mut st, mode, None, false, None, &mut adj);
+         iropt::instcombine::run(ctx, &mut st);
+         iropt::memcpyopt::run(ctx, &mut st);
+         iropt::phisimp::run(ctx, &mut st);
+@@ -281,13 +293,14 @@ impl PlironEngine {
          let object_bytes = lower::lower_to_object(
              false,
              false,
 -            ctx,
+-            &st,
 +            lower::CtxSlot::Ref(ctx),
-             &st,
++            &mut st,
              isa,
              kernel_name,
              &lower::NoHost,
@@ -1748,7 +1916,7 @@ index 691d37ef..c0de9c09 100644
          let engine = Self::from_object(&object_bytes, kernel_name, requirements, io)
              .map_err(|err| {
                  pliron::arg_error_noloc!(
-@@ -295,6 +301,7 @@ impl PlironEngine {
+@@ -295,6 +308,7 @@ impl PlironEngine {
                  )
              })?;
  
@@ -1756,7 +1924,7 @@ index 691d37ef..c0de9c09 100644
          if keep_object {
              *engine.0.object_bytes.lock().unwrap() = Some(Bytes::from_bytes_vec(object_bytes));
          }
-@@ -379,6 +386,34 @@ impl Display for PlironEngine {
+@@ -379,6 +393,34 @@ impl Display for PlironEngine {
      }
  }
  
@@ -1873,7 +2041,7 @@ index 0b1f5457..9d3dbcea 100644
  
  /// The width of an LLVM float type's lanes.
 diff --git a/crates/cubecl-macros-internal/src/generate/cube_op.rs b/crates/cubecl-macros-internal/src/generate/cube_op.rs
-index ae3e7d3b..58fc1c9a 100644
+index ae3e7d3b..c82c92cd 100644
 --- a/crates/cubecl-macros-internal/src/generate/cube_op.rs
 +++ b/crates/cubecl-macros-internal/src/generate/cube_op.rs
 @@ -176,11 +176,11 @@ impl CubeOp {
@@ -1908,6 +2076,15 @@ index ae3e7d3b..58fc1c9a 100644
                          self.#inner_accessor(ctx)
                      }
                  }
+@@ -239,7 +239,7 @@ impl CubeOp {
+             quote! {
+                 #vis fn #remove(&self, ctx: &::pliron::context::Context) {
+                     use ::pliron::op::Op;
+-                    self.get_operation().deref_mut(ctx).attributes.0.remove(&#attr_key);
++                    self.get_operation().deref_mut(ctx).attr_remove(ctx, &#attr_key);
+                 }
+             }
+         });
 diff --git a/crates/cubecl-opt/src/analyses/dataflow_solver/control_flow_uniformity.rs b/crates/cubecl-opt/src/analyses/dataflow_solver/control_flow_uniformity.rs
 index f6ad2d4e..5ae13682 100644
 --- a/crates/cubecl-opt/src/analyses/dataflow_solver/control_flow_uniformity.rs
@@ -2146,7 +2323,7 @@ index 6e4d4d3a..18a8489d 100644
          }
      }
 diff --git a/crates/cubecl-opt/src/analyses/dataflow_solver/value_numbering.rs b/crates/cubecl-opt/src/analyses/dataflow_solver/value_numbering.rs
-index 139505a0..0c8e3a1d 100644
+index 139505a0..e8c2d39f 100644
 --- a/crates/cubecl-opt/src/analyses/dataflow_solver/value_numbering.rs
 +++ b/crates/cubecl-opt/src/analyses/dataflow_solver/value_numbering.rs
 @@ -170,7 +170,7 @@ impl SparseForwardDataflowAnalysis for ValueClasses {
@@ -2158,6 +2335,15 @@ index 139505a0..0c8e3a1d 100644
              match this.get_value_number(solver, operand) {
                  None => return Ok(()),
                  Some(value) => operand_values.push(ExpressionValue::new(value)),
+@@ -183,7 +183,7 @@ impl SparseForwardDataflowAnalysis for ValueClasses {
+                 op.result(ctx).get_type(ctx),
+                 op.dyn_op(ctx).get_opid(),
+                 operand_values,
+-                op.deref(ctx).attributes.clone_skip_outlined(ctx),
++                op.deref(ctx).attr_dict_skip_outlined(ctx),
+             ),
+         };
+         expression.mem_value = mem_val;
 @@ -270,12 +270,12 @@ impl DataflowAnalysis for ValueNumberingAnalysis {
  
      fn visit(&self, solver: &DataflowSolver, ctx: &Context, point: ProgramPoint) -> Result<()> {
@@ -2322,14 +2508,16 @@ index 66880cf2..a5059d33 100644
              continue;
          };
 diff --git a/crates/cubecl-opt/src/passes/simple_cse.rs b/crates/cubecl-opt/src/passes/simple_cse.rs
-index d094840b..261c854d 100644
+index d094840b..031b5712 100644
 --- a/crates/cubecl-opt/src/passes/simple_cse.rs
 +++ b/crates/cubecl-opt/src/passes/simple_cse.rs
-@@ -58,7 +58,7 @@ impl ExpressionKey {
+@@ -57,8 +57,8 @@ impl ExpressionKey {
+     pub fn new(ctx: &Context, op: Ptr<Operation>, mem_value: Option<MemoryValue>) -> Self {
          let op_id = op.dyn_op(ctx).get_opid();
          let operands = op.operands(ctx);
-         let attributes = op.deref(ctx).attributes.clone_skip_outlined(ctx);
+-        let attributes = op.deref(ctx).attributes.clone_skip_outlined(ctx);
 -        let result_types = op.deref(ctx).result_types().collect();
++        let attributes = op.deref(ctx).attr_dict_skip_outlined(ctx);
 +        let result_types = op.deref(ctx).result_types(ctx).collect();
          Self {
              op_id,
