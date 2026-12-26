@@ -1,4 +1,5 @@
-//! Survivor-aware per-CGU inline copy dedup (`PLIRON_XDEDUP`, opt-in).
+//! Survivor-aware per-CGU inline copy dedup (`PLIRON_XDEDUP`, default on;
+//! `PLIRON_XDEDUP=0` disables it).
 //!
 //! Rustc duplicates `#[inline]` bodies (and upstream-primitive shims/generics)
 //! as `Linkage::Internal` into every CGU that references them. Static
@@ -106,6 +107,7 @@ pub(crate) fn active<'tcx>(tcx: TyCtxt<'tcx>) -> bool {
         )
         && tcx.sess.opts.incremental.is_none()
         && pliron_cfg::pass_enabled("PLIRON_XFACTS")
+        && !pliron_cfg::env_is("PLIRON_XFACTS_ALL", "1")
         && !crate::env_set("PLIRON_HOT")
         && !crate::devirt::enabled()
         && tcx.collect_and_partition_mono_items(()).codegen_units.len() > 1

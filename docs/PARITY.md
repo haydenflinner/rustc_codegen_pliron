@@ -96,8 +96,8 @@ rebuilt in the same harness for the comparison:
 |---|---|---|---|
 | 8-app instructions | `0.9871x` | **`0.9887x`** | regex `1.0270x -> 1.0237x`; syn `+1.05%`, serde `+0.41%`, tiny_skia `+0.43%` are the accepted prices of `INLINE_SMALLSLOT=16` and `INLINE_SLOTFLOW` (bisected) |
 | appbench-ext instructions | `1.0946x` | **`1.0885x`** | fft `1.2124x -> 1.1750x` (`VEC_ILV`); lz4 had drifted to `1.1521x` (`SELKNOWN_VEC`, bisected to 81ff714a) and is `1.0628x` again with that knob scoped off x86-64 |
-| ctime-v3 SIZ | `1.109x` | **`1.094x`** | `X64_CONSTRO` (constants to `.rodata`, `.text` -39.2 KB on 12 inputs), `SSE2SHUF`, `SLOTFLOW` |
-| num-bigint SIZ | `1.55x` (`1.588x` 12-25 base) | **`1.309x`** | residual is inlining (`SMALLSLOT`, a paid purchase) and 12.9 KB of per-CGU copies; opt-in `PLIRON_XDEDUP=1` cuts it to **`1.209x`** (`-13.2 KB`, verified, [`history/2026-12-25-xdedup.md`](history/2026-12-25-xdedup.md)) |
+| ctime-v3 SIZ | `1.109x` | **`1.072x`** | `X64_CONSTRO` (`1.094x`, `.text` -39.2 KB on 12 inputs), `SSE2SHUF`, `SLOTFLOW`, then default-on `PLIRON_XDEDUP` (`1.093x -> 1.072x` across all 14 `ctime-v3` inputs, [`history/2026-12-25-xdedup.md`](history/2026-12-25-xdedup.md)) |
+| num-bigint SIZ | `1.55x` (`1.588x` 12-25 base) | **`1.209x`** | default-on `PLIRON_XDEDUP` cuts per-CGU copies (`1.304x -> 1.209x`, `-13.2 KB`, verified, [`history/2026-12-25-xdedup.md`](history/2026-12-25-xdedup.md)); remaining residual is inlining (`SMALLSLOT`, a paid purchase) |
 | MEM | `1.145-1.156x` | unchanged | architectural: num-bigint `1.49-1.55x` = serial floor +30 MB, inlining IR +59 MB, CGUs in flight +54 MB over stock's 260 MB (§7) |
 | CMP | `0.967-1.008x` | not re-measured | Linux rebuild loop: warm `0.15x` stock, edit `1.12-1.34x`, cold `2.1-2.6x` ([`history/2026-12-25-compile-time-close.md`](history/2026-12-25-compile-time-close.md)) |
 | correctness | crates sweep pending | tier 3 `--deps pliron`: every fetched crate equal to stock ([`history/2026-12-22-x64-crates-sweep.md`](history/2026-12-22-x64-crates-sweep.md)) | |
@@ -2122,8 +2122,9 @@ in the scoreboard and in the linked history files.
   lowering `XCGU_MONOMIN` grows total text (100: +5.4 KB, 1: +43.6
   KB) because owner defs survive even where copies inline away; the
   open dedup lever is survivor-aware, not blanket election. **Survivor-aware
-  dedup is now built opt-in as `PLIRON_XDEDUP=1`** (default off pending
-  aarch64 held-out and full tier-2 matrix; [`history/2026-12-25-xdedup.md`](history/2026-12-25-xdedup.md),
+  dedup is now default-on as `PLIRON_XDEDUP`** (off switch `PLIRON_XDEDUP=0`;
+  scoped to ELF and Mach-O, no-op on Windows/COFF, wasm, and
+  `PLIRON_XFACTS_ALL=1`; [`history/2026-12-25-xdedup.md`](history/2026-12-25-xdedup.md),
   design in [`history/2026-12-25-x64-num-bigint.md`](history/2026-12-25-x64-num-bigint.md)
   §9 and §11): stage-A ABI freeze (`spec`, `sret2reg`, `deadarg`, `tailcc`,
   `scan_avx2_wide`), crate-disambiguated hidden aliases (`__pliron_xd_`) for
@@ -2133,11 +2134,16 @@ in the scoreboard and in the linked history files.
   `PLIRON_UNSAFE_XDEDUP_ELECT=1` and `PLIRON_UNSAFE_XDEDUP_NODIGEST=1`
   must-fail probes. Measured x86-64 pure `.text`: `num-bigint` `1.304x ->
   1.209x` (`-13.2 KB`), `serde-derive` `-247.7 KB` (`-12.5%`), 11 native
-  `ctime-v3` crates `-291.4 KB` (`0.965x -> 0.901x`), 8-app `-64.5 KB`,
-  `appbench-ext` `-28.1 KB`; 8-app exact instructions `-0.09%` ex-`hashbrown`
-  (`syn_parse -0.285%`, `serde_json -0.828%`, `toml_roundtrip +0.414%`).
-  `crates.py --deps pliron` 5/5 (1,546/1,546 tests), `editsweep` `syn` 14/14,
-  macOS gate 197/197. Follow-up
+  `ctime-v3` crates `-291.4 KB` (`0.965x -> 0.901x`), 14-input `ctime-v3`
+  SIZ `1.093x -> 1.072x`, 8-app `-64.5 KB`, `appbench-ext` `-28.1 KB`;
+  8-app exact instructions `-0.09%` ex-`hashbrown` (`syn_parse -0.285%`,
+  `serde_json -0.828%`, `toml_roundtrip +0.414%` real ABI-freeze cost).
+  aarch64 held-out 8/8 and popular 10/10 exact instructions: no regressions
+  (`rust-compression 1.000x`, `rust-html-rewriter -0.55%`, `image` med `x`
+  `0.9569 -> 0.9569`, `csv -0.38%`). x86-64 tier-2 `crates.py --deps pliron`
+  34/34 (`9,075` passed / `16` failed == stock, `pliron-only 0`) in both
+  normal and `CGUCACHE_CHECK=1` passes, `editsweep` `syn` 14/14, macOS gate
+  199/199. Follow-up
   artifact inspection found the cheap half: regex's repeated fmt bodies
   already had elected hidden owners, but `home_copies` kept data-held
   (vtable) copies local for late devirt-inline visibility. Opt-in

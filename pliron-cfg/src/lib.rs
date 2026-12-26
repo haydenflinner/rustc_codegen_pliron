@@ -42,6 +42,19 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-25 (`docs/history/2026-12-25-xdedup.md`): survivor-aware
+    // per-CGU inline copy dedup on ELF and Mach-O (scoped off Windows/COFF
+    // and wasm). Freezes candidate ABI/spec in stage A, elects the lowest
+    // live ordinal after stage A through `CguFacts`/`cgucache` (`plcgu2`),
+    // uses hidden crate-disambiguated `__pliron_xd_` aliases for
+    // upstream-primitive items, and runs an unconditional object-symbol
+    // election verifier (`src/xdedup.rs::verify_crate`). x86-64 pure `.text`:
+    // num-bigint 1.304x -> 1.209x (-13.2 KB), 11 ctime-v3 crates -291.4 KB
+    // (-6.59%, serde-derive -247.7 KB), 8-app -64.5 KB, ext -28.1 KB.
+    // Verified: macOS gate, 34/34 tier-2 crates (9,075/16 == stock) in both
+    // normal and `CGUCACHE_CHECK=1` passes, syn editsweep 14/14 byte-identical.
+    // Off switch: `PLIRON_XDEDUP=0`.
+    "PLIRON_XDEDUP",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`
