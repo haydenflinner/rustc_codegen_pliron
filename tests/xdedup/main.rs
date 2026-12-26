@@ -17,10 +17,13 @@ pub mod common {
     #[inline]
     pub fn shared_work(mut x: u64, k: u64) -> u64 {
         let mut acc = k.wrapping_mul(0x517c_c1b7_2722_0a95);
+        let mut tmp = [x, k, x ^ k, x.wrapping_add(k)];
         let mut i = 0u64;
         while i < 16 {
             let t = x.rotate_left(((i.wrapping_mul(5).wrapping_add(k)) & 63) as u32);
             acc ^= t.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let idx = (acc as usize) & 3;
+            tmp[idx] = tmp[idx].wrapping_add(t ^ i);
             match acc & 7 {
                 0 => x = x.wrapping_add(acc >> 17),
                 1 => x = x.wrapping_sub(i.wrapping_mul(31)),
@@ -34,17 +37,30 @@ pub mod common {
                         acc ^= std::hint::black_box(x);
                     }
                 }
-                _ => x = x.wrapping_mul(0x94d0_49bb_1331_11eb),
+                _ => {
+                    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+                    tmp[(idx + 1) & 3] ^= std::hint::black_box(acc);
+                }
             }
             if x == 0xdead_beef {
-                return std::hint::black_box(acc.wrapping_add(1));
+                return std::hint::black_box(acc.wrapping_add(tmp[0]));
             }
             if acc == 0xcafe_babe {
-                return std::hint::black_box(x.wrapping_add(k));
+                return std::hint::black_box(x.wrapping_add(tmp[2]));
             }
             i += 1;
         }
-        acc ^ x
+        // Extra non-trivial tail (stays below MONOMIN=200) so the inliner keeps
+        // out-of-line bodies at multi-site callers on both aarch64 and x86-64.
+        let mut s = acc ^ x ^ tmp[0] ^ tmp[1] ^ tmp[2] ^ tmp[3];
+        for j in 0..4u64 {
+            let v = tmp[j as usize];
+            s = s.rotate_left(((v & 31) + 1) as u32).wrapping_add(v.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            if s & 63 == j {
+                s ^= std::hint::black_box(s >> 11);
+            }
+        }
+        s
     }
 
     #[inline]
