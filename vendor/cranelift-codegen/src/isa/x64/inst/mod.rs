@@ -2581,6 +2581,13 @@ impl MachInst for Inst {
         }
     }
 
+    fn is_uninit_def(&self) -> bool {
+        matches!(
+            self,
+            Inst::GprUninitializedValue { .. } | Inst::XmmUninitializedValue { .. }
+        )
+    }
+
     fn flag_clobber_zero_to_mov(&self) -> Option<(PReg, Inst)> {
         match self {
             Inst::GprZeros { dst } => {

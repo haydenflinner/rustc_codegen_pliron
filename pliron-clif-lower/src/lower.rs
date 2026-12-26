@@ -6404,6 +6404,167 @@ impl<'a, 'b> FnLower<'a, 'b> {
             let i = ir::Inst::new(k);
             self.undef.extend(self.b.func.dfg.inst_results(i).iter().copied());
         }
+        // `PLIRON_CLIF_UNDEF=1` (edge-only v1): keep `Opcode::Undef` strictly
+        // on `jump`/`brif` destination block-arg edges; materialize `0` for
+        // any non-edge operand use (including `brif`'s condition operand).
+        if self.st.target.is_x64() && crate::env_is("PLIRON_CLIF_UNDEF", "1") {
+            use cranelift_codegen::cursor::Cursor as _;
+            let f = &mut self.b.func;
+            let undef_vals: FxHashSet<ir::Value> = f
+                .layout
+                .blocks()
+                .flat_map(|b| f.layout.block_insts(b))
+                .filter(|&i| f.dfg.insts[i].opcode() == ir::Opcode::Undef)
+                .map(|i| f.dfg.first_result(i))
+                .collect();
+            if !undef_vals.is_empty() {
+                let mut zero_of: FxHashMap<(ir::Block, ClType), ir::Value> = FxHashMap::default();
+                let mut edge_used: FxHashSet<ir::Value> = FxHashSet::default();
+                let blocks: Vec<ir::Block> = f.layout.blocks().collect();
+                for b in blocks {
+                    let insts: Vec<ir::Inst> = f.layout.block_insts(b).collect();
+                    for i in insts {
+                        let op = f.dfg.insts[i].opcode();
+                        if matches!(op, ir::Opcode::Jump | ir::Opcode::Brif) {
+                            for bc in f.dfg.insts[i].branch_destination(
+                                &f.dfg.jump_tables,
+                                &f.dfg.exception_tables,
+                            ) {
+                                for a in bc.args(&f.dfg.value_lists) {
+                                    if let ir::BlockArg::Value(v) = a {
+                                        let vr = f.dfg.resolve_aliases(v);
+                                        if undef_vals.contains(&vr) {
+                                            edge_used.insert(vr);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let bargs_len = f.dfg.insts[i]
+                                .branch_destination(&f.dfg.jump_tables, &f.dfg.exception_tables)
+                                .iter()
+                                .map(|bc| bc.len(&f.dfg.value_lists))
+                                .sum::<usize>();
+                            if bargs_len > 0 {
+                                let mut to_repl: Vec<(usize, ir::Value)> = Vec::new();
+                                for (k, bc) in f.dfg.insts[i]
+                                    .branch_destination(
+                                        &f.dfg.jump_tables,
+                                        &f.dfg.exception_tables,
+                                    )
+                                    .iter()
+                                    .enumerate()
+                                {
+                                    for a in bc.args(&f.dfg.value_lists) {
+                                        if let ir::BlockArg::Value(v) = a {
+                                            let vr = f.dfg.resolve_aliases(v);
+                                            if undef_vals.contains(&vr) {
+                                                to_repl.push((k, vr));
+                                            }
+                                        }
+                                    }
+                                }
+                                if !to_repl.is_empty() {
+                                    let mut map: FxHashMap<ir::Value, ir::Value> =
+                                        FxHashMap::default();
+                                    for &(_, vr) in &to_repl {
+                                        if map.contains_key(&vr) {
+                                            continue;
+                                        }
+                                        let ty = f.dfg.value_type(vr);
+                                        let z = *zero_of.entry((b, ty)).or_insert_with(|| {
+                                            let mut pos =
+                                                cranelift_codegen::cursor::FuncCursor::new(f)
+                                                    .at_inst(i);
+                                            if ty == clt::F32 {
+                                                pos.ins().f32const(Ieee32::with_bits(0))
+                                            } else if ty == clt::F64 {
+                                                pos.ins().f64const(Ieee64::with_bits(0))
+                                            } else {
+                                                pos.ins().iconst(ty, 0)
+                                            }
+                                        });
+                                        map.insert(vr, z);
+                                    }
+                                    let mut full_map: FxHashMap<ir::Value, ir::Value> =
+                                        FxHashMap::default();
+                                    for bc in f.dfg.insts[i].branch_destination(
+                                        &f.dfg.jump_tables,
+                                        &f.dfg.exception_tables,
+                                    ) {
+                                        for a in bc.args(&f.dfg.value_lists) {
+                                            if let ir::BlockArg::Value(v) = a {
+                                                let vr = f.dfg.resolve_aliases(v);
+                                                if let Some(&z) = map.get(&vr) {
+                                                    full_map.insert(v, z);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let dfg = &mut f.dfg;
+                                    for bc in dfg.insts[i].branch_destination_mut(
+                                        &mut dfg.jump_tables,
+                                        &mut dfg.exception_tables,
+                                    ) {
+                                        let mut new_args: Vec<ir::BlockArg> = Vec::new();
+                                        let mut chg = false;
+                                        for a in bc.args(&dfg.value_lists) {
+                                            if let ir::BlockArg::Value(v) = a
+                                                && let Some(&z) = full_map.get(&v)
+                                            {
+                                                new_args.push(ir::BlockArg::Value(z));
+                                                chg = true;
+                                                continue;
+                                            }
+                                            new_args.push(a);
+                                        }
+                                        if chg {
+                                            bc.clear(&mut dfg.value_lists);
+                                            bc.extend(new_args, &mut dfg.value_lists);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Plain value operands (never includes `BlockCall` args,
+                        // so `brif`'s condition and both `branch_icmp` args are
+                        // covered).
+                        let nargs = f.dfg.inst_args(i).len();
+                        let arg_hits: Vec<(usize, ClType)> = f.dfg.inst_args(i)[..nargs]
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(ai, &v)| {
+                                let vr = f.dfg.resolve_aliases(v);
+                                undef_vals.contains(&vr).then(|| (ai, f.dfg.value_type(vr)))
+                            })
+                            .collect();
+                        for (ai, ty) in arg_hits {
+                            let z = *zero_of.entry((b, ty)).or_insert_with(|| {
+                                let mut pos =
+                                    cranelift_codegen::cursor::FuncCursor::new(f).at_inst(i);
+                                if ty == clt::F32 {
+                                    pos.ins().f32const(Ieee32::with_bits(0))
+                                } else if ty == clt::F64 {
+                                    pos.ins().f64const(Ieee64::with_bits(0))
+                                } else {
+                                    pos.ins().iconst(ty, 0)
+                                }
+                            });
+                            f.dfg.inst_args_mut(i)[ai] = z;
+                        }
+                    }
+                }
+                // Drop `Opcode::Undef` defs that ended up with no edge uses.
+                for uv in undef_vals {
+                    if !edge_used.contains(&uv)
+                        && let Some(ui) = f.dfg.value_def(uv).inst()
+                        && f.layout.inst_block(ui).is_some()
+                    {
+                        f.layout.remove_inst(ui);
+                    }
+                }
+            }
+        }
     }
 
     /// `-g` when optimizing: the pieces of keyed variable slot `k` (alloca
@@ -7660,6 +7821,16 @@ impl<'a, 'b> FnLower<'a, 'b> {
         })
     }
 
+    fn undef_any(&mut self, t: ClType) -> ir::Value {
+        if self.st.target.is_x64()
+            && crate::env_is("PLIRON_CLIF_UNDEF", "1")
+            && matches!(t, clt::I8 | clt::I16 | clt::I32 | clt::I64 | clt::F32 | clt::F64)
+        {
+            return self.b.ins().undef(t);
+        }
+        self.iconst_any(t, 0)
+    }
+
     fn iconst_any(&mut self, t: ClType, bits: u128) -> ir::Value {
         if t.is_vector() {
             let mut bytes = bits.to_le_bytes().to_vec();
@@ -7841,7 +8012,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 let r: Vals = self
                     .ty_leaves(ty)
                     .iter()
-                    .map(|&(_, t)| self.iconst_any(t, 0))
+                    .map(|&(_, t)| self.undef_any(t))
                     .collect();
                 self.undef.extend(r.iter().copied());
                 r
@@ -9621,12 +9792,19 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 "pliron->cranelift: unsupported inline asm {t:?}"
             );
         } else if is!(UndefOp) || is!(PoisonOp) || is!(ZeroOp) {
+            let is_zero = is!(ZeroOp);
             let r: Vals = self
                 .ty_leaves(self.res_ty(op))
                 .iter()
-                .map(|&(_, t)| self.iconst_any(t, 0))
+                .map(|&(_, t)| {
+                    if is_zero {
+                        self.iconst_any(t, 0)
+                    } else {
+                        self.undef_any(t)
+                    }
+                })
                 .collect();
-            if !is!(ZeroOp) {
+            if !is_zero {
                 self.undef.extend(r.iter().copied());
             }
             self.set(op, r);

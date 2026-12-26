@@ -361,6 +361,12 @@ pub trait MachInst: Clone + Debug {
         None
     }
 
+    /// PLIRON CLIF_UNDEF: zero-byte uninitialized register pseudo-def
+    /// (`GprUninitializedValue`/`XmmUninitializedValue`).
+    fn is_uninit_def(&self) -> bool {
+        false
+    }
+
     /// PLIRON X64_TWOADDR: summarize this instruction's condition-flag
     /// effect for a scan proving a producer's flags dead. The default is
     /// fully unknown, which conservatively prevents the transform.

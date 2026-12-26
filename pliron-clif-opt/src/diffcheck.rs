@@ -2324,10 +2324,11 @@ fn exec_body(s: &mut Sandbox, entry: ir::Block, left: &mut u64) -> Result<Vec<Da
                 }
                 // A value that stands for `undef` is the frame's fill
                 // (`Facts::undef`; the set is empty unless this is the
-                // original's run under the other fill).
-                if !s.undef.is_empty() {
+                // original's run under the other fill). Explicit
+                // `Opcode::Undef` flips with `stack_fill` too.
+                if !s.undef.is_empty() || (data.opcode() == Opcode::Undef && s.stack_fill != 0) {
                     for (v, r) in vals.iter_mut().zip(f.dfg.inst_results(i)) {
-                        if s.undef.contains(r) {
+                        if data.opcode() == Opcode::Undef || s.undef.contains(r) {
                             let ty = v.ty();
                             *v = DataValue::read_from_slice_le(&[s.stack_fill; 16][..ty.bytes() as usize], ty);
                         }

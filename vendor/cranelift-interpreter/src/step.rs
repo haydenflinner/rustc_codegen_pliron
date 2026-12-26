@@ -775,6 +775,13 @@ where
         // PLIRON: `black_box` is the identity at run time; its opacity only
         // exists for the optimizer.
         Opcode::BlackBox => assign(arg(0)),
+        // PLIRON (`PLIRON_CLIF_UNDEF=1`): deterministic zero for the
+        // interpreter; `diffcheck` overrides this with `stack_fill` on
+        // mismatch replay.
+        Opcode::Undef => assign(DataValue::read_from_slice_le(
+            &[0u8; 16][..ctrl_ty.bytes() as usize],
+            ctrl_ty,
+        )),
         Opcode::Rotl => binary(DataValueExt::rotl, arg(0), shift_amt(ctrl_ty, arg(1))?)?,
         Opcode::Rotr => binary(DataValueExt::rotr, arg(0), shift_amt(ctrl_ty, arg(1))?)?,
         Opcode::Ishl => binary(DataValueExt::shl, arg(0), shift_amt(ctrl_ty, arg(1))?)?,

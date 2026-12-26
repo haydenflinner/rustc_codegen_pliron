@@ -3099,6 +3099,13 @@ impl<I: VCodeInst> VCode<I> {
         let mut vclass: FxHashMap<Reg, u32> = FxHashMap::default();
         let mut next_class = 1u32;
         let mut mcp_dead = 0usize;
+        // PLIRON (`PLIRON_CLIF_UNDEF=1`, opt-in): track real regs and spill
+        // slots currently holding an uninitialized pseudo-def
+        // (`GprUninitializedValue`/`XmmUninitializedValue`), and skip any
+        // `Edit::Move` whose source is uninitialized (0 bytes emitted).
+        static UNINIT_ELIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let uninit_elide = *UNINIT_ELIDE
+            .get_or_init(|| std::env::var("PLIRON_CLIF_UNDEF").as_deref() == Ok("1"));
         // PLIRON (`PLIRON_X64_ZERO_REUSE=0` off, default on): track real Int
         // GPRs and Float XMMs known to hold 0 within a basic block (plus whether
         // RFLAGS currently holds the xor-zero flag state `ZF=1,CF=OF=SF=0,
@@ -4359,6 +4366,9 @@ impl<I: VCodeInst> VCode<I> {
             let mut zero_gprs = 0u16;
             let mut zero_xmms = 0u16;
             let mut zero_flags_live = false;
+            let mut uninit_gprs = 0u16;
+            let mut uninit_xmms = 0u16;
+            let mut uninit_slots: crate::FxHashSet<usize> = crate::FxHashSet::default();
             fx_prev = Some(block);
             if std::env::var_os("PLIRON_EH_TRACE").is_some() {
                 eprintln!(
@@ -6979,6 +6989,41 @@ impl<I: VCodeInst> VCode<I> {
                                     if sw_rc {
                                         PLIRON_SW_RETCALL_MODE.with(|c| c.set(0));
                                     }
+                                    if uninit_elide {
+                                        let inst_ref = &self.insts[iix.index()];
+                                        if inst_ref.call_type() != CallType::None
+                                            || inst_ref.is_term() != MachTerminator::None
+                                            || inst_ref.is_args()
+                                        {
+                                            uninit_gprs = 0;
+                                            uninit_xmms = 0;
+                                            uninit_slots.clear();
+                                        } else {
+                                            for &d in &preg_ops[iix.index()].1 {
+                                                if let Some(rr) = d.to_real_reg() {
+                                                    zclear_reg(
+                                                        PReg::from(rr),
+                                                        &mut uninit_gprs,
+                                                        &mut uninit_xmms,
+                                                    );
+                                                }
+                                            }
+                                            if inst_ref.is_uninit_def() {
+                                                for &d in &preg_ops[iix.index()].1 {
+                                                    if let Some(rr) = d.to_real_reg() {
+                                                        let p = PReg::from(rr);
+                                                        if let Some(b) = zbit(p) {
+                                                            match p.class() {
+                                                                RegClass::Int => uninit_gprs |= b,
+                                                                RegClass::Float => uninit_xmms |= b,
+                                                                _ => {}
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     if zero_reuse {
                                         let inst_ref = &self.insts[iix.index()];
                                         if inst_ref.call_type() != CallType::None
@@ -7060,6 +7105,45 @@ impl<I: VCodeInst> VCode<I> {
                         {
                             k += 1;
                             continue;
+                        }
+                        if uninit_elide {
+                            let src_uninit = match (from.as_reg(), from.as_stack()) {
+                                (Some(fr), _) => zbit(fr).is_some_and(|b| match fr.class() {
+                                    RegClass::Int => (uninit_gprs & b) != 0,
+                                    RegClass::Float => (uninit_xmms & b) != 0,
+                                    _ => false,
+                                }),
+                                (None, Some(sl)) => uninit_slots.contains(&sl.index()),
+                                _ => false,
+                            };
+                            if src_uninit {
+                                match (to.as_reg(), to.as_stack()) {
+                                    (Some(tr), _) => {
+                                        if let Some(b) = zbit(tr) {
+                                            match tr.class() {
+                                                RegClass::Int => uninit_gprs |= b,
+                                                RegClass::Float => uninit_xmms |= b,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    (None, Some(sl)) => {
+                                        uninit_slots.insert(sl.index());
+                                    }
+                                    _ => {}
+                                }
+                                k += 1;
+                                continue;
+                            }
+                            match (to.as_reg(), to.as_stack()) {
+                                (Some(tr), _) => {
+                                    zclear_reg(tr, &mut uninit_gprs, &mut uninit_xmms)
+                                }
+                                (None, Some(sl)) => {
+                                    uninit_slots.remove(&sl.index());
+                                }
+                                _ => {}
+                            }
                         }
                         // PLIRON FLAGDUP: the edit's destination may
                         // rewrite a tracked compare operand; a stack

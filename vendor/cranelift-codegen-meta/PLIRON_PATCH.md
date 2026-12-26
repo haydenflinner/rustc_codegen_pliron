@@ -75,3 +75,7 @@ opcodes can be declared. Changes, all in `src/shared/instructions.rs`:
   `a64_fmaxnm`): AVX 128-bit half concatenation (`(i64x2, i64x2) -> i64x4`,
   `vinsertf128`) and half extraction (`(i64x4, imm8) -> i64x2`, 0-op low half /
   `vextractf128` high half).
+- `undef` (2026-12-26, `PLIRON_CLIF_UNDEF=1`; after `x86_vextract128`):
+  nullary polymorphic unspecified value (never folded to `0`). Lowers to
+  zero-byte `GprUninitializedValue`/`XmmUninitializedValue` on x64 and zero
+  elsewhere.

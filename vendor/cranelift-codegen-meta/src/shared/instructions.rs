@@ -4384,4 +4384,17 @@ pub(crate) fn define(
         ])
         .operands_out(&[Operand::new("a", I64x2)]),
     );
+    // PLIRON: distinct undefined value (`PLIRON_CLIF_UNDEF=1`, opt-in).
+    // Never CSE'd with `iconst 0`; edge-only in v1 (`lower.rs`). On x64 lowers
+    // to zero-byte `GprUninitializedValue`/`XmmUninitializedValue` so loop-entry
+    // `Option::None` payload edges emit no `xor`/`pxor`/spill store.
+    // Appended at the end so all existing opcode numbers stay unchanged.
+    ig.push(
+        Inst::new(
+            "undef",
+            "An unspecified value of any scalar/vector type (never folded to 0).",
+            &formats.nullary,
+        )
+        .operands_out(&[Operand::new("a", Any)]),
+    );
 }
