@@ -2072,6 +2072,22 @@ pub const DEFAULT_ON: &[&str] = &[
     // (avoids fdeflate::read_compressed +661k from PUNROLL_COUNTED=1).
     // `PLIRON_PUNROLL_COUNTED_CARRY=0` off.
     "PLIRON_PUNROLL_COUNTED_CARRY",
+    // 2026-12-26: inline x86 `pclmulqdq` / AVX `vpclmulqdq` for
+    // `llvm.x86.pclmulqdq` (`has_pclmulqdq` per-function ISA flag),
+    // replacing the out-of-line `__pliron_pliron_clmul64` stack-alloca
+    // stub. Exact callgrind on x86-64: crc32fast+clmul64 4.45M -> 0.95M
+    // (4.69x, stub 1.16M -> 97), image -1.75M/iter (-3.49M x2); all 7
+    // popular crates flat/equal checksums. `PLIRON_X64_PCLMULQDQ=0` off.
+    "PLIRON_X64_PCLMULQDQ",
+    // 2026-12-26: delete plain `notrap` stores to a non-escaping stack
+    // slot when no load from that slot follows in the same block or is
+    // reachable from any successor (e.g. `slotmerge`-merged slots in
+    // disjoint match arms such as `png::filter::paeth::unfilter`).
+    // Exact callgrind on x86-64: paeth::unfilter 58.60M -> 54.82M x2
+    // (-3.78M x2 / -1.89M/iter); image 409.36M -> 407.47M (1.1741x);
+    // 6 other popular crates within +/-221 insns.
+    // `PLIRON_DEADSLOT_REACH=0` off.
+    "PLIRON_DEADSLOT_REACH",
     // 2026-11-29: zero-operand symbol materializations keep their
     // out-of-loop hoist, discriminated by loop size (SYMLIM=256) and
     // use-block count (SYMU=2). Compression -60,727 exact; estbc beats

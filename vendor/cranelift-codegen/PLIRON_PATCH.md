@@ -6540,7 +6540,7 @@ Test `pliron-clif-opt/tests/x64_bor_shl_lea.rs`.
 `cranelift-codegen-meta` (`has_pclmulqdq`, `x86_pclmulqdq` `TernaryImm8`),
 `isa/x64/{inst/mod.rs,inst.isle,lower.isle}`, `cranelift-interpreter/src/step.rs`.
 Adds inline 128-bit carryless multiply (`pclmulqdq` / `vpclmulqdq`) routed from
-`llvm.x86.pclmulqdq` under opt-in `PLIRON_X64_PCLMULQDQ=1` (`src/simd.rs`,
-`pliron-clif-lower/src/lower.rs`), replacing the out-of-line
-`__pliron_pliron_clmul64` stack-alloca stub. Test
+`llvm.x86.pclmulqdq` under `PLIRON_X64_PCLMULQDQ` (default on since 2026-12-26,
+`=0` off; `src/simd.rs`, `pliron-clif-lower/src/lower.rs`), replacing the
+out-of-line `__pliron_pliron_clmul64` stack-alloca stub. Test
 `pliron-clif-opt/tests/x64_pclmulqdq.rs`.

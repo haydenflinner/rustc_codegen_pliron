@@ -40,7 +40,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Returns the number of slots zeroed (plus stores deleted, with the
 /// write-only rule, `PLIRON_DEADSLOT_WRITEONLY`, default on, and the
-/// reachability rule, `PLIRON_DEADSLOT_REACH`, opt-in `=1`).
+/// reachability rule, `PLIRON_DEADSLOT_REACH`, default on since
+/// 2026-12-26, `=0` off).
 pub fn run(func: &mut Function) -> usize {
     run_with(func, pliron_cfg::env_is("PLIRON_DEADSLOT_WRITEONLY", "1"))
 }
