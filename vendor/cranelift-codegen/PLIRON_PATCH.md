@@ -5921,6 +5921,19 @@ baseline 201.56 -> 145.69 (-55.87), x86-64-v3 173.63 -> 89.81 (-83.82);
 `appbench-ext` `lz4_roundtrip` 1.062588x -> 1.062560x, `chacha_arx`
 0.980048x -> 0.979965x; `std` corpus 5,427 fns 0 bad.
 
+## AArch64 shifted-register folds for `orr`/`sub` with `ushr`/`sshr` (2026-12-26, `PLIRON_A64_SHIFTREG`)
+
+`isa/aarch64/lower.isle` (`sub_rs_shift` dispatched from `isub_base_case`,
+`bor_rs_shift` dispatched from `bor_fits_in_64`),
+`isa/aarch64/lower/isle.rs` (`pliron_a64_shiftreg`). Folds constant `ushr`/`sshr`
+operands into scalar `orr`/`sub` for `i32`/`i64` (HD §2-4, §2-5, §2-8, §3-2),
+matching the existing `band_*_op` and `bxor_*_op` rules. Narrow `i8`/`i16`
+types are excluded because they carry unspecified upper bits that `lsr`/`asr`
+would shift into the result. Dispatching from the base cases guarantees
+`bor_not`, `extr_32_or_64`, `bfi`, `ccmp`, `bor_lsr_op_narrow`, `isub_extend`,
+`isub_imm12*`, `isub_narrow_src`, and `isub_ishl` keep priority. Test
+`pliron-clif-opt/tests/aarch64_shiftreg.rs`. Opt-in (`PLIRON_A64_SHIFTREG=1`).
+
 ### `PLIRON_ELABKEEP_EXACT`: `ELABKEEP`'s operand rule by loops, not blocks
 
 `egraph/elaborate.rs` (`UseBlocks`, `elab_keep_exact_on`), `egraph/mod.rs`

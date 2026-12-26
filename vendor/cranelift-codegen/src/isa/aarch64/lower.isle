@@ -1471,7 +1471,24 @@
 
 ;; Base case, simply subtracting things in registers.
 (rule isub_base_case -4 (lower (isub (ty_int_ref_scalar_64_extract ty) x y))
+      (sub_rs_shift ty x y))
+
+;; PLIRON (`PLIRON_A64_SHIFTREG`, opt-in, HD §2-4 / §2-5 / §3-2): fold a
+;; constant logical or arithmetic right shift into `sub` (i32/i64 only:
+;; narrower values carry unspecified high bits that `lsr`/`asr` would shift in).
+;; Dispatched from `isub_base_case` so it never competes with `isub_extend`,
+;; `isub_imm12*`, `isub_narrow_src`, or `isub_ishl`.
+(decl sub_rs_shift (Type Value Value) Reg)
+(rule -1 (sub_rs_shift ty x y)
       (sub ty x y))
+(rule 1 (sub_rs_shift (ty_32_or_64 ty) x (ushr _ y (u8_from_iconst k)))
+      (if-let true (pliron_a64_shiftreg))
+      (if-let amt (lshr_from_u64 ty k))
+      (sub_shift ty x y amt))
+(rule 2 (sub_rs_shift (ty_32_or_64 ty) x (sshr _ y (u8_from_iconst k)))
+      (if-let true (pliron_a64_shiftreg))
+      (if-let amt (ashr_from_u64 ty k))
+      (sub_shift ty x y amt))
 
 ;; PLIRON (`PLIRON_A64_NARROWADD`): as `iadd_narrow_src`.
 (rule isub_narrow_src 25 (lower (isub (fits_in_16 ty) x y))
@@ -2316,7 +2333,7 @@
 ;;;; Rules for `bor` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule bor_fits_in_64 -4 (lower (bor (fits_in_64 (ty_int ty)) x y))
-      (alu_rs_imm_logic_commutative (ALUOp.Orr) ty x y))
+      (bor_rs_shift ty x y))
 
 ;; PLIRON (`PLIRON_CCMP`, default on): `bor` of two compares as a
 ;; value — `cmp; ccmp; cset` (3) vs `cmp; cset; cmp; cset; orr` (5).
@@ -2386,6 +2403,33 @@
   (if-let true (u64_gt xs 0))
   (if-let true (u64_gt ys 0))
   (a64_extr ty x y (imm_shift_from_u8 ys)))
+
+;; PLIRON (`PLIRON_A64_SHIFTREG`, opt-in, HD §2-8 / §3-2): fold a constant
+;; logical or arithmetic right shift into `orr` (i32/i64 only; mirrors the
+;; `band_*_op` and `bxor_*_op` rules below). Dispatched from `bor_fits_in_64`
+;; so `bor_not`, `extr_32_or_64`, `bfi`, `ccmp`, and `bor_lsr_op_narrow` all
+;; still take priority.
+(decl pure pliron_a64_shiftreg () bool)
+(extern constructor pliron_a64_shiftreg pliron_a64_shiftreg)
+(decl bor_rs_shift (Type Value Value) Reg)
+(rule -1 (bor_rs_shift ty x y)
+      (alu_rs_imm_logic_commutative (ALUOp.Orr) ty x y))
+(rule 1 (bor_rs_shift (ty_32_or_64 ty) x (ushr _ y (u8_from_iconst k)))
+      (if-let true (pliron_a64_shiftreg))
+      (if-let shift (lshr_from_u64 ty k))
+      (alu_rrr_shift (ALUOp.Orr) ty x y shift))
+(rule 2 (bor_rs_shift (ty_32_or_64 ty) (ushr _ x (u8_from_iconst k)) y)
+      (if-let true (pliron_a64_shiftreg))
+      (if-let shift (lshr_from_u64 ty k))
+      (alu_rrr_shift (ALUOp.Orr) ty y x shift))
+(rule 3 (bor_rs_shift (ty_32_or_64 ty) x (sshr _ y (u8_from_iconst k)))
+      (if-let true (pliron_a64_shiftreg))
+      (if-let shift (ashr_from_u64 ty k))
+      (alu_rrr_shift (ALUOp.Orr) ty x y shift))
+(rule 4 (bor_rs_shift (ty_32_or_64 ty) (sshr _ x (u8_from_iconst k)) y)
+      (if-let true (pliron_a64_shiftreg))
+      (if-let shift (ashr_from_u64 ty k))
+      (alu_rrr_shift (ALUOp.Orr) ty y x shift))
 
 ;;;; Rules for `bxor` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
