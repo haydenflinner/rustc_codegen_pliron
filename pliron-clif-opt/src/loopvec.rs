@@ -518,6 +518,17 @@ struct IvAff {
     off: Ins,
 }
 
+/// First-order recurrence (`PLIRON_VEC_FOR=1`): a `Param::Other` header param
+/// whose backedge value on every latch is the same pure lane-wise expression
+/// `next` (no dependence on this or any other `Param::Other`). In vector form
+/// a `vt` register carries the previous vector's lanes, and each group forms
+/// `[prev[vf-1], next[0], ..., next[vf-2]]` via one 128-bit `shuffle`.
+struct ForParam {
+    idx: usize,
+    param: Value,
+    next: Value,
+}
+
 struct Plan {
     /// Vector groups per iteration: `UNROLL`, or 1 for the remainder loop
     /// `PLIRON_VEC_REM` builds in front of a converted loop's scalar tail.
@@ -530,6 +541,8 @@ struct Plan {
     iv_idx: usize,
     /// Scalar accumulators vectorized lane-wise (empty for store loops).
     reducs: Vec<Reduc>,
+    /// First-order recurrence header params (`PLIRON_VEC_FOR=1`).
+    for_params: Vec<ForParam>,
     iv: Value,
     iv_ty: Type,
     iv0: Value,
@@ -1686,6 +1699,7 @@ fn plan(
     // different deltas can't be a single-block vector body), and `acc`'s
     // only in-body use must be that update.
     let mut reducs: Vec<Reduc> = Vec::new();
+    let mut for_params: Vec<ForParam> = Vec::new();
     let mut acc_like: FxHashSet<Value> = FxHashSet::default();
     let mut other_ok = true;
     for j in 0..kinds.len() {
@@ -1799,6 +1813,36 @@ fn plan(
             }
         }
         if !ok {
+            // `PLIRON_VEC_FOR=1`: a non-reduction `Param::Other` whose latches
+            // all feed back the same in-body SSA value `nv` (distinct from `p`)
+            // is a candidate first-order recurrence (`p_{i+1} = lane_expr(i)`).
+            // Acyclicity and lane-wiseness are proven below by checking that
+            // `nv` enters `can_vec` *before* `p` itself is added.
+            if for_on() && for_params.len() < 2 && !info.latches.is_empty() {
+                let first = func.dfg.resolve_aliases(
+                    *edge_args(func, info.latches[0]).get(j).unwrap_or(&p),
+                );
+                let same = first != p
+                    && info.latches[1..].iter().all(|&e| {
+                        func.dfg
+                            .resolve_aliases(*edge_args(func, e).get(j).unwrap_or(&p))
+                            == first
+                    });
+                let pty_ok = {
+                    let pt = func.dfg.value_type(p);
+                    !pt.is_vector() && pt.bits() <= 64
+                };
+                let in_body = matches!(func.dfg.value_def(first), ValueDef::Result(ni, _)
+                    if func.layout.inst_block(ni).is_some_and(|b| info.body.contains(&b) && !body_deadend(func, &info, b)));
+                if same && pty_ok && in_body {
+                    for_params.push(ForParam {
+                        idx: j,
+                        param: p,
+                        next: first,
+                    });
+                    continue;
+                }
+            }
             if pliron_cfg::tracing_on()
                 && tracing::enabled!(target: "pliron::loopvec", tracing::Level::DEBUG)
             {
@@ -2588,155 +2632,200 @@ fn plan(
             !t.is_vector() && t.bits() == elem.bits()
         })
     };
-    loop {
-        let mut grew = false;
-        for &i in &other {
-            let rs = func.dfg.inst_results(i);
-            if rs.is_empty() {
-                continue;
-            }
-            let rv = func.dfg.resolve_aliases(rs[0]);
-            if can_vec.contains(&rv) || masks.contains(&rv) {
-                continue;
-            }
-            let data = &func.dfg.insts[i];
-            if mixed {
-                // Every lane value of a mixed loop is `elem`-wide.
-                if func.dfg.value_type(rv).bits() != elem.bits() || func.dfg.value_type(rv).is_vector() {
+    let run_can_vec = |can_vec: &mut FxHashSet<Value>,
+                       masks: &mut FxHashSet<Value>,
+                       splat_cache: &mut FxHashMap<Value, bool>| {
+        loop {
+            let mut grew = false;
+            for &i in &other {
+                let rs = func.dfg.inst_results(i);
+                if rs.is_empty() {
                     continue;
                 }
-                if let InstructionData::Unary { opcode, arg } = *data
-                    && is_lane_cvt(opcode)
-                {
-                    let a = func.dfg.resolve_aliases(arg);
-                    if func.dfg.value_type(a).bits() == elem.bits() && can_vec.contains(&a) {
-                        can_vec.insert(rv);
-                        grew = true;
+                let rv = func.dfg.resolve_aliases(rs[0]);
+                if can_vec.contains(&rv) || masks.contains(&rv) {
+                    continue;
+                }
+                let data = &func.dfg.insts[i];
+                if mixed {
+                    // Every lane value of a mixed loop is `elem`-wide.
+                    if func.dfg.value_type(rv).bits() != elem.bits()
+                        || func.dfg.value_type(rv).is_vector()
+                    {
+                        continue;
                     }
-                    continue;
-                }
-            }
-            if !vec_op_ok(data.opcode(), elem) {
-                continue;
-            }
-            let ok = match data {
-                // Vector shifts take a *scalar* amount — per-lane amounts
-                // aren't expressible, so arg 1 must be loop-invariant.
-                InstructionData::Binary {
-                    opcode: Opcode::Ishl | Opcode::Ushr | Opcode::Sshr,
-                    args,
-                } => {
-                    let x = func.dfg.resolve_aliases(args[0]);
-                    let s = func.dfg.resolve_aliases(args[1]);
-                    (can_vec.contains(&x)
-                        || (is_splat(func, &info, &kinds, &mut splat_cache, x)
-                            && splat_lane_ok(func, x, elem)))
-                        && is_splat(func, &info, &kinds, &mut splat_cache, s)
-                }
-                // Mask-valued bitwise ops stay masks (e.g. the `bor` chain
-                // ifconv's br_table conversion builds); mixed with
-                // lane-replicable data they're still lane-exact — `band(m, 1)`
-                // yields {0,1} lanes, `bor(x, m & k)` a masked merge — so the
-                // result is a plain value.
-                InstructionData::Binary {
-                    opcode: Opcode::Band | Opcode::Bor | Opcode::Bxor,
-                    args,
-                } => {
-                    let mut all_mask = true;
-                    let ok = args.iter().all(|&a| {
-                        let a = func.dfg.resolve_aliases(a);
-                        if masks.contains(&a) {
-                            return true;
+                    if let InstructionData::Unary { opcode, arg } = *data
+                        && is_lane_cvt(opcode)
+                    {
+                        let a = func.dfg.resolve_aliases(arg);
+                        if func.dfg.value_type(a).bits() == elem.bits() && can_vec.contains(&a) {
+                            can_vec.insert(rv);
+                            grew = true;
                         }
-                        all_mask = false;
-                        can_vec.contains(&a)
-                            || (is_splat(func, &info, &kinds, &mut splat_cache, a)
-                                && splat_lane_ok(func, a, elem))
-                    });
-                    if ok {
-                        (if all_mask { &mut masks } else { &mut can_vec }).insert(rv);
-                        grew = true;
+                        continue;
                     }
+                }
+                if !vec_op_ok(data.opcode(), elem) {
                     continue;
                 }
-                InstructionData::Binary { args, .. } => args.iter().all(|&a| {
-                    let a = func.dfg.resolve_aliases(a);
-                    can_vec.contains(&a)
-                        || (is_splat(func, &info, &kinds, &mut splat_cache, a)
-                            && splat_lane_ok(func, a, elem))
-                }),
-                InstructionData::Unary { arg, .. } => {
-                    let a = func.dfg.resolve_aliases(*arg);
-                    can_vec.contains(&a)
-                        || (is_splat(func, &info, &kinds, &mut splat_cache, a)
-                            && splat_lane_ok(func, a, elem))
-                }
-                // `(a < c) == (c < b)` (png's Paeth): equality of two masks
-                // is a mask, lane by lane (all-ones or zero on both sides).
-                InstructionData::IntCompare { cond: IntCC::Equal | IntCC::NotEqual, args, .. }
-                    if maskcmp_on()
-                        && args.iter().all(|&a| masks.contains(&func.dfg.resolve_aliases(a))) =>
-                {
-                    masks.insert(rv);
-                    grew = true;
-                    continue;
-                }
-                InstructionData::IntCompare { args, .. }
-                | InstructionData::FloatCompare { args, .. } => {
-                    let ok = args.iter().all(|&a| {
+                let ok = match data {
+                    // Vector shifts take a *scalar* amount — per-lane amounts
+                    // aren't expressible, so arg 1 must be loop-invariant.
+                    InstructionData::Binary {
+                        opcode: Opcode::Ishl | Opcode::Ushr | Opcode::Sshr,
+                        args,
+                    } => {
+                        let x = func.dfg.resolve_aliases(args[0]);
+                        let s = func.dfg.resolve_aliases(args[1]);
+                        (can_vec.contains(&x)
+                            || (is_splat(func, &info, &kinds, splat_cache, x)
+                                && splat_lane_ok(func, x, elem)))
+                            && is_splat(func, &info, &kinds, splat_cache, s)
+                    }
+                    // Mask-valued bitwise ops stay masks (e.g. the `bor` chain
+                    // ifconv's br_table conversion builds); mixed with
+                    // lane-replicable data they're still lane-exact — `band(m, 1)`
+                    // yields {0,1} lanes, `bor(x, m & k)` a masked merge — so the
+                    // result is a plain value.
+                    InstructionData::Binary {
+                        opcode: Opcode::Band | Opcode::Bor | Opcode::Bxor,
+                        args,
+                    } => {
+                        let mut all_mask = true;
+                        let ok = args.iter().all(|&a| {
+                            let a = func.dfg.resolve_aliases(a);
+                            if masks.contains(&a) {
+                                return true;
+                            }
+                            all_mask = false;
+                            can_vec.contains(&a)
+                                || (is_splat(func, &info, &kinds, splat_cache, a)
+                                    && splat_lane_ok(func, a, elem))
+                        });
+                        if ok {
+                            (if all_mask { &mut *masks } else { &mut *can_vec }).insert(rv);
+                            grew = true;
+                        }
+                        continue;
+                    }
+                    InstructionData::Binary { args, .. } => args.iter().all(|&a| {
                         let a = func.dfg.resolve_aliases(a);
                         can_vec.contains(&a)
-                            || (is_splat(func, &info, &kinds, &mut splat_cache, a)
+                            || (is_splat(func, &info, &kinds, splat_cache, a)
                                 && splat_lane_ok(func, a, elem))
-                    });
-                    if ok {
+                    }),
+                    InstructionData::Unary {
+                        opcode: Opcode::Bnot,
+                        arg,
+                    } if masks.contains(&func.dfg.resolve_aliases(*arg)) => {
                         masks.insert(rv);
                         grew = true;
+                        continue;
                     }
-                    continue;
-                }
-                // A short-circuit `a || b` / `a && b` that ifconv flattened:
-                // `select(m, 1, m2)` / `select(m, m2, 0)` over 0/1 compare
-                // results. As lanes it is a mask (`emit_val` widens the
-                // constant 1 to all ones), so it can feed an early exit.
-                InstructionData::Ternary {
-                    args,
-                    opcode: Opcode::Select,
-                    ..
-                } if mask_select(func, &masks, args) => {
-                    masks.insert(rv);
-                    grew = true;
-                    continue;
-                }
-                InstructionData::Ternary {
-                    args,
-                    opcode: Opcode::Select,
-                    ..
-                } => {
-                    masks.contains(&func.dfg.resolve_aliases(args[0]))
-                        && args[1..].iter().all(|&a| {
+                    InstructionData::Unary { arg, .. } => {
+                        let a = func.dfg.resolve_aliases(*arg);
+                        can_vec.contains(&a)
+                            || (is_splat(func, &info, &kinds, splat_cache, a)
+                                && splat_lane_ok(func, a, elem))
+                    }
+                    // `(a < c) == (c < b)` (png's Paeth): equality of two masks
+                    // is a mask, lane by lane (all-ones or zero on both sides).
+                    InstructionData::IntCompare {
+                        cond: IntCC::Equal | IntCC::NotEqual,
+                        args,
+                        ..
+                    } if maskcmp_on()
+                        && args
+                            .iter()
+                            .all(|&a| masks.contains(&func.dfg.resolve_aliases(a))) =>
+                    {
+                        masks.insert(rv);
+                        grew = true;
+                        continue;
+                    }
+                    InstructionData::IntCompare { args, .. }
+                    | InstructionData::FloatCompare { args, .. } => {
+                        let ok = args.iter().all(|&a| {
                             let a = func.dfg.resolve_aliases(a);
                             can_vec.contains(&a)
-                                || (is_splat(func, &info, &kinds, &mut splat_cache, a)
+                                || (is_splat(func, &info, &kinds, splat_cache, a)
                                     && splat_lane_ok(func, a, elem))
-                        })
+                        });
+                        if ok {
+                            masks.insert(rv);
+                            grew = true;
+                        }
+                        continue;
+                    }
+                    // A short-circuit `a || b` / `a && b` that ifconv flattened:
+                    // `select(m, 1, m2)` / `select(m, m2, 0)` over 0/1 compare
+                    // results. As lanes it is a mask (`emit_val` widens the
+                    // constant 1 to all ones), so it can feed an early exit.
+                    InstructionData::Ternary {
+                        args,
+                        opcode: Opcode::Select,
+                        ..
+                    } if mask_select(func, masks, args) => {
+                        masks.insert(rv);
+                        grew = true;
+                        continue;
+                    }
+                    InstructionData::Ternary {
+                        args,
+                        opcode: Opcode::Select,
+                        ..
+                    } => {
+                        masks.contains(&func.dfg.resolve_aliases(args[0]))
+                            && args[1..].iter().all(|&a| {
+                                let a = func.dfg.resolve_aliases(a);
+                                can_vec.contains(&a)
+                                    || (is_splat(func, &info, &kinds, splat_cache, a)
+                                        && splat_lane_ok(func, a, elem))
+                            })
+                    }
+                    InstructionData::Ternary { args, .. } => args.iter().all(|&a| {
+                        let a = func.dfg.resolve_aliases(a);
+                        can_vec.contains(&a)
+                            || (is_splat(func, &info, &kinds, splat_cache, a)
+                                && splat_lane_ok(func, a, elem))
+                    }),
+                    _ => false,
+                };
+                if ok {
+                    can_vec.insert(rv);
+                    grew = true;
                 }
-                InstructionData::Ternary { args, .. } => args.iter().all(|&a| {
-                    let a = func.dfg.resolve_aliases(a);
-                    can_vec.contains(&a)
-                        || (is_splat(func, &info, &kinds, &mut splat_cache, a)
-                            && splat_lane_ok(func, a, elem))
-                }),
-                _ => false,
-            };
-            if ok {
-                can_vec.insert(rv);
-                grew = true;
+            }
+            if !grew {
+                break;
             }
         }
-        if !grew {
-            break;
+    };
+    run_can_vec(&mut can_vec, &mut masks, &mut splat_cache);
+    // Validate first-order recurrences before admitting their header params:
+    // because `for_params` are not yet in `can_vec`, membership of `fp.next`
+    // in `can_vec` proves `fp.next` is a pure lane-wise function of current
+    // iteration inputs with no cyclic dependence on any `Param::Other`.
+    if !for_params.is_empty() {
+        let first_st = mems2
+            .iter()
+            .position(|&(i, _)| matches!(func.dfg.insts[i], InstructionData::Store { .. }))
+            .unwrap_or(mems2.len());
+        let load_after_store = mems2[first_st..]
+            .iter()
+            .any(|&(i, _)| matches!(func.dfg.insts[i], InstructionData::Load { .. }));
+        if mixed || !early.is_empty() || load_after_store || streams.iter().any(|s| s.neg) {
+            why!(fname; "for_param unsupported loop shape {:?}", info.h);
         }
+        for fp in &for_params {
+            if func.dfg.value_type(fp.param) != elem || !can_vec.contains(&fp.next) {
+                why!(fname; "for_param not lane-wise {:?}", info.h);
+            }
+        }
+        for fp in &for_params {
+            can_vec.insert(fp.param);
+        }
+        run_can_vec(&mut can_vec, &mut masks, &mut splat_cache);
     }
     // Lane bools for `cnt += (pred as i64)` count-if reductions: masks,
     // 0/1 constants, and bitwise/select trees over them. `band v, 1` is a
@@ -3041,8 +3130,9 @@ fn plan(
             // qword lanes only at 512 (vpermq ymm is imm8-only under
             // AVX2); byte/word lanes aren't permutable at all.
             || streams.iter().any(|s| s.neg) && (ebytes < 4 || (ebytes == 8 && vb < 512))
-            // Interleave shuffles are `i8x16` shuffles.
-            || !igroups.is_empty();
+            // Interleave shuffles and FOR shifts are `i8x16` shuffles.
+            || !igroups.is_empty()
+            || !for_params.is_empty();
         if bad {
             vb = 128;
         }
@@ -3067,6 +3157,7 @@ fn plan(
         // 64-bit vectors.
         if !band1_full
             && !x64
+            && for_params.is_empty()
             && elem.bits() <= 32
             && streams.iter().all(|s| !s.neg && s.stride == 1)
             && mems.iter().all(|&i| matches!(func.dfg.insts[i].opcode(), Opcode::Load | Opcode::Store))
@@ -3267,7 +3358,9 @@ fn plan(
     // in `xb`'s forward cone must still dominate its use on the new path:
     // either its def dominates the loop entry (and therefore `vx`), or no
     // `xb`-successor can reach the use without passing the def first.
-    let exit_bare = {
+    let exit_bare = if !for_params.is_empty() && cnt.post_tested {
+        None
+    } else {
         let xb = edge_dest(func, exit);
         let mut latch_args: FxHashSet<Value> = FxHashSet::default();
         for &e in &info.latches {
@@ -3427,6 +3520,7 @@ fn plan(
         iv0: cnt.iv0,
         step: cnt.step,
         reducs,
+        for_params,
         iters,
         post_tested: cnt.post_tested,
         preds,
@@ -5871,6 +5965,11 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
             bp_aligned.push(false);
         }
     }
+    // First-order recurrences: carry a vector whose last lane is the
+    // previous iteration's scalar value (`splat(entry_arg)` initializes it).
+    for fp in &p.for_params {
+        v_arg_vals.push(pos.ins().splat(p.vt, p.entry_args[fp.idx]));
+    }
     let h_args: Vec<BlockArg> = p.entry_args.iter().map(|&v| BlockArg::Value(v)).collect();
     match vb0 {
         // `vb0` runs the first iteration's lane test and enters `vh` at
@@ -5922,6 +6021,12 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
                 .is_some_and(|bp| !bp.is_iv)
                 .then(|| pos.func.dfg.append_block_param(vh, types::I32))
         })
+        .collect();
+    // Carried first-order recurrence previous-vector params.
+    let for_vh: Vec<Value> = p
+        .for_params
+        .iter()
+        .map(|_| pos.func.dfg.append_block_param(vh, p.vt))
         .collect();
     let mut pos = FuncCursor::new(pos.func).at_bottom(vh);
     let c = if countdown {
@@ -6008,6 +6113,10 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
             epi.push(acc);
             continue;
         }
+        if let Some((fi, _)) = p.for_params.iter().enumerate().find(|(_, fp)| fp.idx == j) {
+            epi.push(pos.ins().extractlane(for_vh[fi], (p.vf - 1) as u8));
+            continue;
+        }
         match p.kinds[j] {
             Param::Inv => epi.push(p.entry_args[j]),
             Param::Step(_) if p.lagged.contains_key(&j) => {
@@ -6060,7 +6169,11 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
                 Param::Inv => {
                     xmap.insert(pv, p.entry_args[j]);
                 }
-                Param::Other => {}
+                Param::Other => {
+                    if p.for_params.iter().any(|fp| fp.idx == j) {
+                        xmap.insert(pv, epi[j]);
+                    }
+                }
             }
         }
         // Backedge args — the "next" values latch edges pass to `p.h`,
@@ -6202,6 +6315,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
         .enumerate()
         .map(|(k, _)| vaccs[k][0])
         .collect();
+    let mut for_prev: Vec<Value> = for_vh.clone();
         // Loads that precede the group's first store hoist into a shared
     // pass: batching `ldr`s across groups lets the CPU overlap their
     // latency (and pairs them for ldp fusion). A load behind a store on
@@ -6344,6 +6458,26 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
                 pos.ins().iadd(w, aff_gstep[ai][g - 1])
             };
             vmap.insert(a.res, wg);
+        }
+        // First-order recurrences: compute `v_next` (pure current-iteration
+        // lanes, using hoisted loads already in `vmap`), shift in `for_prev`'s
+        // last lane so lane `k` sees `next[k-1]` (lane 0 sees `prev[vf-1]`),
+        // then bind `fp.param` and `fp.next` before stores and reductions.
+        for (fi, fp) in p.for_params.iter().enumerate() {
+            let v_next = emit_val(
+                &mut pos,
+                p,
+                &mut vmap,
+                &mut splats,
+                &mut smemo,
+                &addrs,
+                fp.next,
+                0,
+            );
+            let v_cur = shift_in_prev(&mut pos, p.vt, for_prev[fi], v_next);
+            vmap.insert(fp.param, v_cur);
+            vmap.insert(fp.next, v_next);
+            for_prev[fi] = v_next;
         }
         // Loads eagerly in program order: a `store; load` pair on one
         // stream reads back the stored vector, so ordering is observable.
@@ -6703,6 +6837,8 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
             back.push(pos.ins().iadd_imm_s(sp, bp.dir * bp_w));
         }
     }
+    // Carry the last group's first-order recurrence vectors to the next iter.
+    back.extend(&for_prev);
     let bargs: Vec<BlockArg> = back.iter().map(|&v| BlockArg::Value(v)).collect();
     let latch = pos.ins().jump(vh, &bargs);
     // `PLIRON_VEC_ONETRIP=1`: a constant trip that is exactly one vector
@@ -6714,6 +6850,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
     if onetrip_on()
         && countdown
         && p.reducs.is_empty()
+        && p.for_params.is_empty()
         && resume.is_none()
         && p.iv_affines.is_empty()
         && let Some(t) = trip_eval(pos.func, &p.iters)
@@ -8224,6 +8361,150 @@ mod tests {
         );
         assert_eq!(n2, 1, "heavy gather+ordered must still vectorize:\n{f_heavy}");
     }
+
+    /// First-order recurrence (`PLIRON_VEC_FOR=1`):
+    /// 1) Word-count loop (`ws = b==' ' || b=='\n'; if !ws && !inw { n += 1 }; inw = !ws`).
+    /// 2) Byte delta loop (`out[i] = inp[i] - prev; prev = inp[i]`).
+    #[test]
+    fn for_param_vectorizes_word_count_and_delta() {
+        use cranelift_codegen::ir::AbiParam;
+        let build_ws = || {
+            let mut func = Function::new();
+            func.signature.params.push(AbiParam::new(types::I32));
+            func.signature.params.push(AbiParam::new(types::I32));
+            func.signature.returns.push(AbiParam::new(types::I32));
+            let mut bctx = FunctionBuilderContext::new();
+            {
+                let mut b = FunctionBuilder::new(&mut func, &mut bctx);
+                let entry = b.create_block();
+                let head = b.create_block();
+                let body = b.create_block();
+                let exit = b.create_block();
+                b.append_block_params_for_function_params(entry);
+                let ptr0 = b.block_params(entry)[0];
+                let end = b.block_params(entry)[1];
+                b.append_block_param(head, types::I32); // p
+                b.append_block_param(head, types::I32); // n
+                b.append_block_param(head, types::I8); // inw
+                b.append_block_param(exit, types::I32);
+
+                b.switch_to_block(entry);
+                let z32 = b.ins().iconst(types::I32, 0);
+                let z8 = b.ins().iconst(types::I8, 0);
+                b.ins().jump(head, &[ptr0.into(), z32.into(), z8.into()]);
+
+                b.switch_to_block(head);
+                let p = b.block_params(head)[0];
+                let n = b.block_params(head)[1];
+                let inw = b.block_params(head)[2];
+                let done = b.ins().icmp(IntCC::Equal, p, end);
+                b.ins().brif(done, exit, &[n.into()], body, &[]);
+
+                b.switch_to_block(body);
+                let ch = b
+                    .ins()
+                    .load(types::I8, MemFlagsData::new().with_notrap(), p, 0);
+                let c32 = b.ins().iconst(types::I8, 32);
+                let c10 = b.ins().iconst(types::I8, 10);
+                let is_sp = b.ins().icmp(IntCC::Equal, ch, c32);
+                let is_nl = b.ins().icmp(IntCC::Equal, ch, c10);
+                let one8 = b.ins().iconst(types::I8, 1);
+                let ws = b.ins().select(is_sp, one8, is_nl);
+                let inw_b = b.ins().band(inw, one8);
+                let one32 = b.ins().iconst(types::I32, 1);
+                let n_inc = b.ins().iadd(n, one32);
+                let s1 = b.ins().select(inw_b, n, n_inc);
+                let s2 = b.ins().select(is_nl, n, s1);
+                let s3 = b.ins().select(is_sp, n, s2);
+                let not_ws = b.ins().bnot(ws);
+                let inw1 = b.ins().band(not_ws, one8);
+                let p1 = b.ins().iadd_imm_s(p, 1);
+                b.ins().jump(head, &[p1.into(), s3.into(), inw1.into()]);
+
+                b.switch_to_block(exit);
+                let r = b.block_params(exit)[0];
+                b.ins().return_(&[r]);
+                b.seal_all_blocks();
+            }
+            func
+        };
+
+        let build_delta = || {
+            let mut func = Function::new();
+            func.signature.params.push(AbiParam::new(types::I32));
+            func.signature.params.push(AbiParam::new(types::I32));
+            func.signature.params.push(AbiParam::new(types::I32));
+            let mut bctx = FunctionBuilderContext::new();
+            {
+                let mut b = FunctionBuilder::new(&mut func, &mut bctx);
+                let entry = b.create_block();
+                let head = b.create_block();
+                let body = b.create_block();
+                let exit = b.create_block();
+                b.append_block_params_for_function_params(entry);
+                let inp = b.block_params(entry)[0];
+                let out = b.block_params(entry)[1];
+                let len = b.block_params(entry)[2];
+                b.append_block_param(head, types::I32); // i
+                b.append_block_param(head, types::I8); // prev
+
+                b.switch_to_block(entry);
+                let z32 = b.ins().iconst(types::I32, 0);
+                let z8 = b.ins().iconst(types::I8, 0);
+                b.ins().jump(head, &[z32.into(), z8.into()]);
+
+                b.switch_to_block(head);
+                let i = b.block_params(head)[0];
+                let prev = b.block_params(head)[1];
+                let go = b.ins().icmp(IntCC::UnsignedLessThan, i, len);
+                b.ins().brif(go, body, &[], exit, &[]);
+
+                b.switch_to_block(body);
+                let pi = b.ins().iadd(inp, i);
+                let po = b.ins().iadd(out, i);
+                let x = b
+                    .ins()
+                    .load(types::I8, MemFlagsData::new().with_notrap(), pi, 0);
+                let d = b.ins().isub(x, prev);
+                b.ins()
+                    .store(MemFlagsData::new().with_notrap(), d, po, 0);
+                let i1 = b.ins().iadd_imm_s(i, 1);
+                b.ins().jump(head, &[i1.into(), x.into()]);
+
+                b.switch_to_block(exit);
+                b.ins().return_(&[]);
+                b.seal_all_blocks();
+            }
+            func
+        };
+
+        let on = for_on();
+        for mut f in [build_ws(), build_delta()] {
+            let mut an = crate::pipeline::Analysis::default();
+            let n = run(
+                &mut f,
+                &mut an,
+                "for_test",
+                &FxHashSet::default(),
+                tcfg32(),
+                true,
+                false,
+                true,
+                &FxHashMap::default(),
+                WideCaps::BASE,
+            );
+            if on {
+                assert_eq!(n, 1, "must vectorize when PLIRON_VEC_FOR=1:\n{f}");
+                assert!(has_typed_inst(&f, types::I8X16), "expected i8x16:\n{f}");
+                let flags = cranelift_codegen::settings::Flags::new(
+                    cranelift_codegen::settings::builder(),
+                );
+                cranelift_codegen::verify_function(&f, &flags).unwrap();
+            } else {
+                assert_eq!(n, 0, "must stay scalar when PLIRON_VEC_FOR=0:\n{f}");
+            }
+        }
+    }
 }
 
 fn maskcmp_on() -> bool {
@@ -8254,6 +8535,41 @@ fn gather_cost_on() -> bool {
     static ON: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_GATHER_COST", "1"));
     *ON
+}
+
+fn for_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_FOR", "1"));
+    *ON
+}
+
+/// Build `[prev[vf-1], next[0], next[1], ..., next[vf-2]]` via one 128-bit
+/// `shuffle` (bytes `[16 - eb .. 16, 16 .. 32 - eb]`).
+fn shift_in_prev(pos: &mut FuncCursor, vt: Type, prev: Value, next: Value) -> Value {
+    let eb = vt.lane_type().bytes() as usize;
+    debug_assert_eq!(vt.bytes(), 16);
+    let mut mask = [0u8; 16];
+    for i in 0..eb {
+        mask[i] = (16 - eb + i) as u8;
+    }
+    for i in eb..16 {
+        mask[i] = (16 + i - eb) as u8;
+    }
+    let imm = pos.func.dfg.immediates.push(mask.as_slice().into());
+    let (a, b) = if vt == types::I8X16 {
+        (prev, next)
+    } else {
+        (
+            pos.ins().bitcast(types::I8X16, MemFlagsData::new(), prev),
+            pos.ins().bitcast(types::I8X16, MemFlagsData::new(), next),
+        )
+    };
+    let sh = pos.ins().shuffle(a, b, imm);
+    if vt == types::I8X16 {
+        sh
+    } else {
+        pos.ins().bitcast(vt, MemFlagsData::new(), sh)
+    }
 }
 
 fn bitpack_on() -> bool {

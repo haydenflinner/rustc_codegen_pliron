@@ -536,6 +536,77 @@ impl Flat {
             .get(&lp)
             .is_none_or(|s| s.iter().all(|&x| x == b))
     }
+
+    /// `PLIRON_IFCONV_CASCADE=1`: allow folding an interior diamond inside a
+    /// small pure short-circuit cascade (`<= 4` interior `brif`s in a leaf
+    /// loop, every non-header successor pure/cheap and within `SPEC_WIDE`
+    /// insts) so successive rounds collapse the whole loop body to one
+    /// branch-free block for `loopvec` (e.g. `if b == ' ' || b == '\n' ...
+    /// else if !inw { n += 1 }`).
+    fn flattenable(&self, func: &Function, b: Block, cascade: bool) -> bool {
+        if self.flat(b) {
+            return true;
+        }
+        if !cascade {
+            return false;
+        }
+        let Some(lp) = self.la.innermost_loop(b) else {
+            return true;
+        };
+        let Some(s) = self.interior.get(&lp) else {
+            return true;
+        };
+        if s.len() > 4 {
+            return false;
+        }
+        let h = self.la.loop_header(lp);
+        for &x in s {
+            if self.la.innermost_loop(x) != Some(lp) {
+                return false;
+            }
+            let Some(t) = func.layout.last_inst(x) else {
+                return false;
+            };
+            for bc in func.dfg.insts[t]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                let d = bc.block(&func.dfg.value_lists);
+                if d == h {
+                    continue;
+                }
+                if self.la.innermost_loop(d) != Some(lp) {
+                    return false;
+                }
+                let Some(dt) = func.layout.last_inst(d) else {
+                    return false;
+                };
+                if !matches!(func.dfg.insts[dt].opcode(), Opcode::Jump | Opcode::Brif) {
+                    return false;
+                }
+                let mut n_inst = 0usize;
+                for i in func.layout.block_insts(d) {
+                    if i == dt {
+                        break;
+                    }
+                    let op = func.dfg.insts[i].opcode();
+                    if op.can_load()
+                        || op.can_store()
+                        || op.can_trap()
+                        || op.is_call()
+                        || op.other_side_effects()
+                        || matches!(op, Opcode::Imul | Opcode::Umulhi | Opcode::Smulhi)
+                    {
+                        return false;
+                    }
+                    n_inst += 1;
+                    if n_inst > SPEC_WIDE {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Two resolved `br_table` targets feed `M` the same values. `args` alone
@@ -849,12 +920,29 @@ fn tri_on() -> bool {
     *ON
 }
 
+fn cascade_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_IFCONV_CASCADE", "1"));
+    *ON
+}
+
 pub fn run(
     func: &mut Function,
     derived: &mut VMap<Value>,
     cd: Option<(&mut ControlFlowGraph, &mut DominatorTree)>,
     tables: bool,
 ) -> usize {
+    run_with(func, derived, cd, tables, false)
+}
+
+pub fn run_with(
+    func: &mut Function,
+    derived: &mut VMap<Value>,
+    cd: Option<(&mut ControlFlowGraph, &mut DominatorTree)>,
+    tables: bool,
+    cascade: bool,
+) -> usize {
+    let cascade = cascade && cascade_on();
     let tables = match pliron_cfg::env_get("PLIRON_IFCONV_TABLE") {
         Some("0") => false,
         Some("1") => true,
@@ -1005,6 +1093,25 @@ pub fn run(
                     }
                     _ => (ta, ea),
                 }
+            } else if cascade && ta.m != ea.m && ta.chain.contains(&ea.m) {
+                // One arm walked past a shared pure forwarder `ea.m` while the
+                // other stopped at `ea.m` (e.g. `SPEC_WIDE` cap): meet at `ea.m`
+                // instead of cloning the shared suffix twice.
+                match resolve_arm_to(func, t, &t_edge, Some(ea.m)) {
+                    Some(x) if x.m == ea.m => {
+                        tri = true;
+                        (x, ea)
+                    }
+                    _ => (ta, ea),
+                }
+            } else if cascade && ta.m != ea.m && ea.chain.contains(&ta.m) {
+                match resolve_arm_to(func, e, &e_edge, Some(ta.m)) {
+                    Some(y) if y.m == ta.m => {
+                        tri = true;
+                        (ta, y)
+                    }
+                    _ => (ta, ea),
+                }
             } else {
                 (ta, ea)
             };
@@ -1075,7 +1182,7 @@ pub fn run(
                     dirty = false;
                 }
                 flat.ensure(func, cfg, domtree);
-                if !flat.flat(b) {
+                if !flat.flattenable(func, b, cascade) {
                     continue;
                 }
             }
@@ -1453,5 +1560,113 @@ mod tests {
             "hop bypassed despite escaped param {hop_p}: {}",
             func.display()
         );
+    }
+
+    /// 3-branch pure short-circuit cascade inside a loop (`k_split_ws` shape):
+    /// `if b == 32 || b == 10 { ws = 1 } else { ws = 0; if !inw { n += 1 } }`.
+    /// Must stay branchy without `PLIRON_IFCONV_CASCADE=1` and collapse all 3
+    /// interior `brif`s to `jump`s when enabled with `cascade = true`.
+    #[test]
+    fn cascade_flattens_nested_pure_loop() {
+        use cranelift_codegen::ir::AbiParam;
+        let build = || {
+            let mut func = Function::new();
+            func.signature.params.push(AbiParam::new(types::I32));
+            func.signature.params.push(AbiParam::new(types::I32));
+            func.signature.returns.push(AbiParam::new(types::I32));
+            let mut fb_ctx = FunctionBuilderContext::new();
+            let mut fb = FunctionBuilder::new(&mut func, &mut fb_ctx);
+            let entry = fb.create_block();
+            let head = fb.create_block();
+            let b11 = fb.create_block();
+            let b13 = fb.create_block();
+            let b14 = fb.create_block();
+            let b15 = fb.create_block();
+            let b16 = fb.create_block();
+            let b17 = fb.create_block();
+            let exit = fb.create_block();
+            fb.append_block_params_for_function_params(entry);
+            let p0 = fb.block_params(entry)[0];
+            let end = fb.block_params(entry)[1];
+            fb.append_block_param(head, types::I32); // p
+            fb.append_block_param(head, types::I32); // n
+            fb.append_block_param(head, types::I8); // inw
+            fb.append_block_param(b15, types::I8); // ws
+            fb.append_block_param(b15, types::I32); // n'
+
+            fb.switch_to_block(entry);
+            let z32 = fb.ins().iconst(types::I32, 0);
+            let z8 = fb.ins().iconst(types::I8, 0);
+            let one8 = fb.ins().iconst(types::I8, 1);
+            let one32 = fb.ins().iconst(types::I32, 1);
+            let c32 = fb.ins().iconst(types::I8, 32);
+            let c10 = fb.ins().iconst(types::I8, 10);
+            fb.ins()
+                .jump(head, &[p0, z32, z8].map(BlockArg::Value));
+
+            fb.switch_to_block(head);
+            let p = fb.block_params(head)[0];
+            let n = fb.block_params(head)[1];
+            let inw = fb.block_params(head)[2];
+            let done = fb.ins().icmp(IntCC::Equal, p, end);
+            fb.ins().brif(done, exit, &[], b11, &[]);
+
+            fb.switch_to_block(b11);
+            let ch = fb
+                .ins()
+                .load(types::I8, MemFlagsData::new().with_notrap(), p, 0);
+            let is_sp = fb.ins().icmp(IntCC::Equal, ch, c32);
+            fb.ins().brif(is_sp, b13, &[], b14, &[]);
+
+            fb.switch_to_block(b13);
+            fb.ins().jump(b15, &[one8, n].map(BlockArg::Value));
+
+            fb.switch_to_block(b14);
+            let is_nl = fb.ins().icmp(IntCC::Equal, ch, c10);
+            fb.ins()
+                .brif(is_nl, b15, &[one8, n].map(BlockArg::Value), b16, &[]);
+
+            fb.switch_to_block(b16);
+            let inw_b = fb.ins().band(inw, one8);
+            fb.ins()
+                .brif(inw_b, b15, &[is_nl, n].map(BlockArg::Value), b17, &[]);
+
+            fb.switch_to_block(b17);
+            let n1 = fb.ins().iadd(n, one32);
+            fb.ins().jump(b15, &[is_nl, n1].map(BlockArg::Value));
+
+            fb.switch_to_block(b15);
+            let ws = fb.block_params(b15)[0];
+            let n_out = fb.block_params(b15)[1];
+            let p1 = fb.ins().iadd(p, one32);
+            let nws = fb.ins().bnot(ws);
+            let inw1 = fb.ins().band(nws, one8);
+            fb.ins()
+                .jump(head, &[p1, n_out, inw1].map(BlockArg::Value));
+
+            fb.switch_to_block(exit);
+            fb.ins().return_(&[n]);
+            fb.seal_all_blocks();
+            (func, b11)
+        };
+
+        let (mut f, b11) = build();
+        let mut derived = VMap::default();
+        let k = run_with(&mut f, &mut derived, None, false, true);
+        let term = f.layout.last_inst(b11).unwrap();
+        if cascade_on() {
+            assert!(k >= 3, "expected all 3 cascade branches to fold, got {k}:\n{f}");
+            assert!(
+                matches!(f.dfg.insts[term], InstructionData::Jump { .. }),
+                "b11 must collapse to a jump:\n{f}"
+            );
+            let flags = cranelift_codegen::settings::Flags::new(
+                cranelift_codegen::settings::builder(),
+            );
+            cranelift_codegen::verify_function(&f, &flags).unwrap();
+        } else {
+            assert_eq!(k, 0, "must not fold cascade when PLIRON_IFCONV_CASCADE=0:\n{f}");
+            assert!(matches!(f.dfg.insts[term], InstructionData::Brif { .. }));
+        }
     }
 }

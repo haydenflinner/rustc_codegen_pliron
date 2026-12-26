@@ -3749,7 +3749,13 @@ fn s_ifconv2(p: &mut Pipe, an: &mut Analysis) -> usize {
         let mut cd = an.take_cd(&p.clctx.func);
         let k = pliron_cfg::asite!("ifconv2::run", || {
             let (c, d) = cd.get_mut(&p.clctx.func);
-            ifconv::run(&mut p.clctx.func, p.derived, Some((c, d)), /* tables */ !p.target.cheap_br_table())
+            ifconv::run_with(
+                &mut p.clctx.func,
+                p.derived,
+                Some((c, d)),
+                /* tables */ !p.target.cheap_br_table(),
+                /* cascade */ p.simd && p.flags.loopvec,
+            )
         });
         if k > 0 {
             cd.stale();
