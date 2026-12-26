@@ -2450,7 +2450,7 @@ fn plan(
     } else {
         (Vec::new(), vec![None; streams.len()], false)
     };
-    // `PLIRON_VEC_ILV_SSE2_GUARD` (opt-in `=1`): on baseline x86-64 (SSE2
+    // `PLIRON_VEC_ILV_SSE2_GUARD` (default on since 2026-12-26, `=0` off): on baseline x86-64 (SSE2
     // without SSSE3), arbitrary `shuffle`s emitted for narrow (`eb < 4`) or
     // `s >= 3` interleave groups (e.g. `RGB`/`RGBA` `ld3`/`st3`/`ld4`/`st4`,
     // including `f32x4` `st3`) lower to the 60-insn software helper

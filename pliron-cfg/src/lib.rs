@@ -42,6 +42,24 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-26 (`docs/history/2026-12-26-x64-image-wave2.md`):
+    // `PLIRON_VEC_ILV_SSE2_GUARD` refuses narrow (`eb < 4`) or `s >= 3`
+    // interleave groups on `sse2_only` x86-64 (avoiding the 60-insn software
+    // `__cranelift_x86_pshufb` libcall that cost +75.6M on `image`), keeping
+    // `s == 2, eb >= 4` (`fft_f64`'s `f64x2`) native SSE2 `punpck*` intact.
+    // `PLIRON_SELKNOWN_VEC_PROBE` speculatively folds exit-edge `select`s on
+    // a clone inside x86-64 `s_loopvec` and commits ONLY when `loopvec`
+    // actually vectorizes a loop (zero perturbation to non-vectorizable
+    // loops like `lz4` `compress_internal`, `regex_search`, `num-bigint-dig`).
+    // x86-64 exact callgrind: `image` 454.73M -> 434.09M (1.3103x -> 1.2509x,
+    // -20.64M: `cast_pixels_by_layout` -18.31M to 2.5% of LLVM,
+    // `make_arena_row` -2.26M, 0 `__cranelift_x86_pshufb` calls); `rayon`
+    // 79.39M -> 76.76M (-2.63M); `httparse` -0.36M, `arrow` -0.26M, `ripgrep`
+    // -0.18M, `sha2`/`zstd`/`csv` 0.00M; 8/8 checksums OK.
+    // Test `x64_selknown_ilv.rs`.
+    // Off switches: `PLIRON_VEC_ILV_SSE2_GUARD=0`, `PLIRON_SELKNOWN_VEC_PROBE=0`.
+    "PLIRON_VEC_ILV_SSE2_GUARD",
+    "PLIRON_SELKNOWN_VEC_PROBE",
     // 2026-12-26 (x86-64 image wave 2): `PLIRON_X64_FCVT_INRANGE` lowers
     // dominating-guarded in-range `fcvt_to_uint_sat.{i8,i16,i32}` (and the
     // widened `umax 0` / `umin 255|65535` / `ireduce` form) directly to

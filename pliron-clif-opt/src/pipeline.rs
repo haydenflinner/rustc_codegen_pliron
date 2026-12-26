@@ -3903,7 +3903,7 @@ fn s_loopvec(p: &mut Pipe, an: &mut Analysis) -> usize {
         p.prof,
         wc,
     );
-    // `PLIRON_SELKNOWN_VEC_PROBE=1` (opt-in): on x86-64 (where
+    // `PLIRON_SELKNOWN_VEC_PROBE` (default on since 2026-12-26, `=0` off): on x86-64 (where
     // `SELKNOWN_VEC` is scoped off globally because folding exit `select`s on
     // non-vectorizable loops like lz4 `compress_internal` perturbs
     // `indvars`/`ivrefold`), speculatively fold exit `select`s on a clone and
