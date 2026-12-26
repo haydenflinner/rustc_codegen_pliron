@@ -1130,10 +1130,10 @@ time, memory, code size, stack frames) in ~20 min and writes
   rematerialized base folds there: `[rsp + i*8 + off]`). Test
   `aarch64_remat_saddr_idx.rs`; `docs/history/2026-12-25-tokio-undefmemset.md`
   §16.
-- `PLIRON_IDIOM_PASSTHRU`, `PLIRON_INLINE_LEAN_WARM` (opt-in, 2026-12-25;
-  `=1` any target, `_A64=1` aarch64 when the plain one is unset) and
+- `PLIRON_IDIOM_PASSTHRU`, `PLIRON_INLINE_LEAN_WARM` (default on for an
+  aarch64 build since 2026-12-25 as `_A64`; `=0` off, `=1` any target) and
   `PLIRON_INLINE_LEAN_A64=<k>` (`PLIRON_INLINE_LEAN` on aarch64 when that is
-  unset). `PASSTHRU` (`loopidiom` only): a header param the latch passes back
+  unset; default `16` since then, `PLIRON_INLINE_LEAN=0` off). `PASSTHRU` (`loopidiom` only): a header param the latch passes back
   through body-block params (`brif c, body(a), exit(a)`, as lowering leaves
   values the loop never changes) is invariant, and an outside read of one
   reads the entry value once the loop is a `memset`/`memcpy`; the first

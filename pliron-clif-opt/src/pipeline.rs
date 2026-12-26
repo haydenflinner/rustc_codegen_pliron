@@ -3624,7 +3624,11 @@ fn s_revnorm(p: &mut Pipe, an: &mut Analysis) -> usize {
 }
 
 fn s_loopidiom(p: &mut Pipe, an: &mut Analysis) -> usize {
-    let passthru = on_or_a64(p, "PLIRON_IDIOM_PASSTHRU", "PLIRON_IDIOM_PASSTHRU_A64");
+    // `PLIRON_IDIOM_PASSTHRU=1|0` on any target, else `_A64` on aarch64.
+    let passthru = match pliron_cfg::env_get("PLIRON_IDIOM_PASSTHRU") {
+        Some(v) => v == "1",
+        None => p.target.is_aarch64() && pliron_cfg::env_is("PLIRON_IDIOM_PASSTHRU_A64", "1"),
+    };
     loopidiom::run_with(&mut p.clctx.func, an, p.noalias, p.tcfg, p.fname, Some(p.vfacts), passthru)
 }
 

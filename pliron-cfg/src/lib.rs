@@ -233,6 +233,16 @@ pub const DEFAULT_ON: &[&str] = &[
     "PLIRON_TZCMP_A64",
     "PLIRON_EDGESINK_NOBACK_A64",
     "PLIRON_TOPPAGE_LATE_A64",
+    // 2026-12-25 (`docs/history/2026-12-25-tokio-undefmemset.md` §17):
+    // with `PLIRON_INLINE_LEAN_A64=16` in `DEFAULT_VALUES`. `PASSTHRU` lets
+    // the first `loopidiom` take a fill whose invariant params ride the
+    // body's own params (zstd's `v[len..].fill(0)` once inlined), `WARM`
+    // keeps the lean waiver off sites that cannot return. tokio exact
+    // 1.1113x -> 1.0989x, csv -1.13M, arrow -0.26M, zstd +0.54M (LLVM's
+    // memset); held-out protobuf -0.81%, html -0.33%, regex -0.25%, json
+    // -0.22%. `PLIRON_IDIOM_PASSTHRU=0` / `PLIRON_INLINE_LEAN_WARM=0` off.
+    "PLIRON_IDIOM_PASSTHRU_A64",
+    "PLIRON_INLINE_LEAN_WARM_A64",
     // 2026-12-25 (`docs/history/2026-12-25-crc32-pmull.md`): crc32fast's
     // `calculate_pmull`. `BITCAST_CHAIN` folds the `p128` bitcast chain
     // around `vmull_p64` (no corpus function changes), `UNROLL_SYMSEL` and
@@ -2482,6 +2492,10 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // geomean against LLVM 1.026 -> 1.012.
     // docs/history/2026-12-14-wave4-specref.md, "Wave 5".
     ("PLIRON_INLINE_LEAN_X64", "32"),
+    // 2026-12-25: the aarch64 counterpart, with `PLIRON_IDIOM_PASSTHRU_A64`
+    // and `PLIRON_INLINE_LEAN_WARM_A64` (`DEFAULT_ON`; history
+    // 2026-12-25-tokio-undefmemset §17). `PLIRON_INLINE_LEAN=0` off.
+    ("PLIRON_INLINE_LEAN_A64", "16"),
     // 2026-12-22: `punroll` unrolls a counted loop of unknown length whose
     // body works on float vectors (`PLIRON_PUNROLL_COUNTED_VEC`, read on
     // x86-64 when that is unset; `=0` off, `=2` any vector: petgraph

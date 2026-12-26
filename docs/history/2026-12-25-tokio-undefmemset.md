@@ -483,5 +483,6 @@ compression flat. zstd's +0.54M is the memset (+0.31M, LLVM's instruction
 count for that fill) and +0.23M from `LEAN` itself (`compress_block` and the
 wrappers it now holds): accepted (logged here). The aarch64 names (`PLIRON_IDIOM_PASSTHRU_A64`,
 `PLIRON_INLINE_LEAN_A64`, `PLIRON_INLINE_LEAN_WARM_A64`) are read when the
-plain ones are unset and go default in the next commit; x86-64 and wasm not
-measured (x86-64 keeps `PLIRON_INLINE_LEAN_X64=32`).
+plain ones are unset and are default since the next commit
+(`DEFAULT_ON`, `DEFAULT_VALUES`); x86-64 and wasm not measured (x86-64 keeps
+`PLIRON_INLINE_LEAN_X64=32`). Crates matrix not run for the flip.

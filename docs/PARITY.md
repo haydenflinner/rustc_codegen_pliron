@@ -810,13 +810,13 @@ column; instructions take the minimum over rounds.
 | ripgrep | 1.032x | 0.991x | 1.093x |
 | rayon (1 worker) | 1.102x | 1.043x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
-| ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x (1.130x at `e3c71e43`, 1.125x♭, **1.121x**♭) |
+| ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x (1.130x at `e3c71e43`, 1.125x♭, 1.121x♭, **1.123x**♭) |
 | image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶) |
-| arrow (polars slot) | 1.355x | 1.010x | 1.311x (1.308x at `6e3202ec`, **1.300x**♯) |
+| arrow (polars slot) | 1.355x | 1.010x | 1.311x (1.308x at `6e3202ec`, 1.300x♯, **1.298x**♭) |
 | csv | 1.093x | 0.984x | 1.097x |
 | sha2 | 1.511x | 1.016x | 1.250x |
 | httparse | 1.173x | 0.943x | 1.187x |
-| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, **1.1113x**♭) |
+| tokio | 1.221x | 1.309x | 1.224x (1.218x at `af6ce1dc`, 1.196x♭, 1.185x♭, 1.186x♭, 1.174x♭, 1.1737x♭, 1.1113x♭, **1.0989x**♭) |
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
 (1.082x), exact **1.142x** (1.177x). Only image's code moved (exact
@@ -955,7 +955,13 @@ other seven popular crates equal, held-out html -72.6k, the rest flat.
 as an indexed base stays hoisted out of a loop that calls (zstd's
 `compress_block` histogram rebuilt `sp + 0x4080` per byte): zstd
 **1.1207x** (-1.12M), held-out compression -63.8k, blake3 +6.1k
-(accepted), the rest flat.
+(accepted), the rest flat. `PLIRON_INLINE_LEAN_A64=16` with
+`PLIRON_INLINE_LEAN_WARM_A64` and `PLIRON_IDIOM_PASSTHRU_A64` (default on
+for aarch64): wrapper callees (tokio's guard drops) inline, not at sites
+that cannot return, and a `v[len..].fill(0)` that inlining exposes is a
+`memset` as in LLVM: tokio **1.0989x** (-3.42M), csv -1.13M, arrow
+**1.298x**, zstd **1.123x** (+0.54M: the memset is LLVM's count, accepted);
+held-out protobuf -0.81%, html -0.33%, regex -0.25%, json -0.22%.
 tokio was 1.242x at the 2026-12-22 attribution. Left: `ResetGuard`'s
 glue (`PLIRON_INLINE_CAPSAVE=1` gets tokio -3.84M for csv +0.40%), the
 task-id and coop budget TLS rows.
