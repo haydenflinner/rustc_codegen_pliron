@@ -6374,7 +6374,7 @@ zeroing bits 32..63 so a subsequent `uextend.i64` emits no redundant
 
 `machinst/lower.rs` (`Lower::div_guarded_nonzero`), `isa/aarch64/lower.isle`
 (`put_nonzero_in_reg`), `isa/aarch64/lower/isle.rs` (`pliron_a64_div_nonzero`;
-opt-in `=1`, keyed in `stepcache.rs::VENDOR_KNOBS`). On AArch64, hardware
+default on since 2026-12-26, `=0` off, keyed in `stepcache.rs::VENDOR_KNOBS`). On AArch64, hardware
 `udiv`/`sdiv` do not trap, so Cranelift inserts `cbz y, trap; udf` before every
 non-constant division/remainder even when Rust already emitted a dominating
 div-by-zero panic check. Walks up to 8 immediate dominators checking whether a
