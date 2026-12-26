@@ -14,6 +14,7 @@ use cranelift_codegen::ir::FuncRef;
 use cranelift_codegen::ir::{
     Block, Function, Inst, InstBuilder, InstructionData, Opcode, StackSlot, Type, Value, ValueDef, types,
 };
+use cranelift_codegen::loop_analysis::LoopAnalysis;
 use crate::vmap::VMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
@@ -1953,6 +1954,9 @@ thread_local! {
     /// for (`vec_loadfwd_target` in the pipeline sets it per call; callers
     /// outside the pipeline keep the knob as is).
     pub static LF_VEC: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Whether the target is x86-64 (set per call by the pipeline for
+    /// `PLIRON_LOADPRE_X64_NORMW`).
+    pub static LF_X64: std::cell::Cell<bool> = const { std::cell::Cell::new(cfg!(target_arch = "x86_64")) };
 }
 
 /// `PLIRON_RSE` (opt-in): `transfer` removes a store of the value its
@@ -4378,9 +4382,97 @@ struct Pre<'a> {
     /// `PLIRON_LOADPRE_LOOPGUARD=1`: no compensating load on a back edge
     /// for a load outside that back edge's loop (see `edge_pre_inner`).
     loopguard: bool,
+    /// `PLIRON_LOADPRE_DEPTH=1`: refuse `edge_pre` when any missing
+    /// predecessor (or the merge block itself) sits at a deeper natural
+    /// loop nesting depth than the load's block (e.g. a post-loop exit
+    /// load whose merge has an inner-loop latch as a predecessor).
+    depth_guard: bool,
+    /// Lazy `LoopAnalysis` for `depth_guard`.
+    la: Option<LoopAnalysis>,
     /// The loop of each header the guard asked about (every block on a
     /// cycle through it); `None` past `LOOPGUARD_BLOCKS`.
     loops: FxHashMap<Block, Option<FxHashSet<Block>>>,
+}
+
+fn block_loop_depth(la: &LoopAnalysis, b: Block) -> u32 {
+    let mut d = 0;
+    let mut cur = la.innermost_loop(b);
+    while let Some(lp) = cur {
+        d += 1;
+        cur = la.loop_parent(lp);
+    }
+    d
+}
+
+/// True when `load_i` (`res = load.i{8,16,32,64} [arg + offset]`) feeds a
+/// same-block RMW `load + ALU + store` back to the exact same `(arg, offset)`
+/// with no intervening memory side effects — which x86-64 lowers to a single
+/// memory-operand ALU instruction (`inc`/`add`/`sub`/`and`/`or`/`xor [mem]`).
+fn is_x64_rmw_load(
+    func: &Function,
+    b: Block,
+    load_i: Inst,
+    arg: Value,
+    offset: cranelift_codegen::ir::immediates::Offset32,
+) -> bool {
+    let res = func.dfg.first_result(load_i);
+    let ty = func.dfg.value_type(res);
+    if !ty.is_int() || ty.is_vector() || ty.bytes() > 8 {
+        return false;
+    }
+    let arg_r = func.dfg.resolve_aliases(arg);
+    let mut alu_inst: Option<(Inst, Value)> = None;
+    let mut cur = func.layout.next_inst(load_i);
+    let mut steps = 0;
+    while let Some(j) = cur {
+        if func.layout.inst_block(j) != Some(b) || steps >= 16 {
+            break;
+        }
+        steps += 1;
+        let data = &func.dfg.insts[j];
+        match *data {
+            InstructionData::Store {
+                opcode: Opcode::Store,
+                args,
+                offset: soff,
+                ..
+            } => {
+                if let Some((_, alu_res)) = alu_inst
+                    && func.dfg.resolve_aliases(args[0]) == alu_res
+                    && func.dfg.resolve_aliases(args[1]) == arg_r
+                    && soff == offset
+                {
+                    return true;
+                }
+                return false;
+            }
+            _ => {
+                let op = data.opcode();
+                if op.can_store() || op.is_call() || op.is_terminator() {
+                    return false;
+                }
+                if alu_inst.is_none()
+                    && matches!(
+                        op,
+                        Opcode::Iadd
+                            | Opcode::Isub
+                            | Opcode::Band
+                            | Opcode::Bor
+                            | Opcode::Bxor
+                    )
+                    && func
+                        .dfg
+                        .inst_args(j)
+                        .iter()
+                        .any(|&a| func.dfg.resolve_aliases(a) == res)
+                {
+                    alu_inst = Some((j, func.dfg.first_result(j)));
+                }
+            }
+        }
+        cur = func.layout.next_inst(j);
+    }
+    false
 }
 
 /// Blocks a natural-loop walk for `PLIRON_LOADPRE_LOOPGUARD` may visit; a
@@ -5057,6 +5149,27 @@ fn edge_pre_inner(
     // `v.reverse()` reloaded `Vec`'s pointer and length on every swap, and
     // the two loop-carried values kept loopvec off the loop. LLVM's GVN
     // refuses a PRE insertion into a block hotter than the load's.
+    if pre.depth_guard {
+        if let Some(lb) = func.layout.inst_block(i) {
+            if dom.is_none() {
+                *dom = Some(DominatorTree::with_function(func, cfg));
+            }
+            let la = pre.la.get_or_insert_with(|| {
+                let mut la = LoopAnalysis::new();
+                la.compute(func, cfg, dom.as_ref().unwrap());
+                la
+            });
+            let lb_d = block_loop_depth(la, lb);
+            if block_loop_depth(la, b) > lb_d
+                || missing.iter().any(|&(p, _)| block_loop_depth(la, p) > lb_d)
+            {
+                if *LOADPRE_DEBUG {
+                    eprintln!("  bail: depth_guard {b} (load in {lb} depth {lb_d})");
+                }
+                return None;
+            }
+        }
+    }
     if pre.loopguard {
         let lb = func.layout.inst_block(i);
         for (&(p, _), c) in missing.iter().zip(&carried) {
@@ -5349,8 +5462,11 @@ fn pre(
         memo: std::cell::RefCell::new(FxHashMap::default()),
         failed: FxHashSet::default(),
         loopguard: pliron_cfg::env_is("PLIRON_LOADPRE_LOOPGUARD", "1"),
+        depth_guard: pliron_cfg::env_is("PLIRON_LOADPRE_DEPTH", "1"),
+        la: None,
         loops: FxHashMap::default(),
     };
+    let x64_normw = LF_X64.with(|c| c.get()) && pliron_cfg::env_is("PLIRON_LOADPRE_X64_NORMW", "1");
     let mut dom: Option<DominatorTree> = None;
     let mut fwd: Vec<(Inst, Value)> = Vec::new();
     // `PLIRON_LOADPRE_EXT`: `uloadN`/`sloadN` hits, rewritten to an
@@ -5493,6 +5609,7 @@ fn pre(
                             }
                         }
                     } else if !clobbered
+                        && !(x64_normw && is_x64_rmw_load(func, b, i, arg, offset))
                         && writes.iter().all(|&(w, ms)| !may_write_iso(w, ms, loc, iso, ncc))
                         && let Some(v) =
                             edge_pre(func, cfg, &mut dom, &out, &reach, &mut pre, b, i, loc, deref, Some(&preserves), Some(&carry), true)

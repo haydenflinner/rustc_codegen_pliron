@@ -3232,6 +3232,7 @@ fn s_loadfwd(p: &mut Pipe, an: &mut Analysis) -> usize {
         loadfwd::LF_DUMP.with(|c| c.set(p.dump));
         loadfwd::LF_SYM.with(|n| *n.borrow_mut() = p.fname.to_string());
         loadfwd::LF_VEC.with(|c| c.set(vec_loadfwd_target(p)));
+        loadfwd::LF_X64.with(|c| c.set(p.target.is_x64()));
         let breg_now = live_block_region(p);
         let uses = an.uses_cached(&p.clctx.func);
         let (cfg, pf, ps) = an.lf_inputs(&p.clctx.func);
@@ -4980,6 +4981,7 @@ fn s_cmpreconst(p: &mut Pipe, an: &mut Analysis) -> usize {
 
 fn s_loadfwd2(p: &mut Pipe, an: &mut Analysis) -> usize {
     loadfwd::LF_VEC.with(|c| c.set(vec_loadfwd_target(p)));
+    loadfwd::LF_X64.with(|c| c.set(p.target.is_x64()));
     let breg_now = live_block_region(p);
     let uses = an.uses_cached(&p.clctx.func);
     let (cfg, pf, ps) = an.lf_inputs(&p.clctx.func);
