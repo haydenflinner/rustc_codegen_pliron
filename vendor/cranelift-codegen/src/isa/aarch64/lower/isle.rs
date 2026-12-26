@@ -255,6 +255,14 @@ pub(crate) fn uext32_clean_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("PLIRON_UEXT32_CLEAN").as_deref() != Ok("0"))
 }
 
+/// PLIRON: `PLIRON_UEXT32_ALU=1` (opt-in) extends `i32_uext_clean` to
+/// 32-bit ALU ops whose AArch64 lowerings always write a W-register
+/// (architecturally zeroing bits 32..63).
+pub(crate) fn uext32_alu_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_UEXT32_ALU").as_deref() == Ok("1"))
+}
+
 fn i32_uext_clean(
     lctx: &Lower<'_, MInst>,
     v: Value,
@@ -307,6 +315,24 @@ fn i32_uext_clean(
             let [a, b] = *args;
             i32_uext_clean(lctx, a, budget, params) && i32_uext_clean(lctx, b, budget, params)
         }
+        InstructionData::Binary {
+            opcode:
+                Opcode::Iadd
+                | Opcode::Isub
+                | Opcode::Imul
+                | Opcode::Ishl
+                | Opcode::Ushr
+                | Opcode::Sshr
+                | Opcode::Udiv
+                | Opcode::Sdiv
+                | Opcode::Urem
+                | Opcode::Srem,
+            ..
+        }
+        | InstructionData::Unary {
+            opcode: Opcode::Ineg | Opcode::Bnot,
+            ..
+        } if uext32_alu_enabled() => true,
         InstructionData::Ternary {
             opcode: Opcode::Select | Opcode::SelectSpectreGuard,
             args,

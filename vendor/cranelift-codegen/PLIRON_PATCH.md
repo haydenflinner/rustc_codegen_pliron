@@ -6359,3 +6359,13 @@ multiple `K` of `W`:
 Also adds the `ineg` mirror rules to `PLIRON_ROTVAR`'s `rotr` patterns so
 variable rotates remain recognized when `W - s` folds to `-s`. Test
 `pliron-clif-opt/tests/shift_neg.rs`.
+
+### `PLIRON_UEXT32_ALU`: 32-bit W-register ALU ops are already zero-extended to `i64`
+
+`isa/aarch64/lower/isle.rs` (`uext32_alu_enabled`, `i32_uext_clean`; opt-in
+`=1`, keyed in `stepcache.rs::VENDOR_KNOBS`). Extends `PLIRON_UEXT32_CLEAN`
+to the 12 audited 32-bit integer ALU opcodes whose AArch64 lowering rules
+always write a 32-bit W-register (`Iadd`, `Isub`, `Ineg`, `Imul`, `Ishl`,
+`Ushr`, `Sshr`, `Bnot`, `Udiv`, `Sdiv`, `Urem`, `Srem`), architecturally
+zeroing bits 32..63 so a subsequent `uextend.i64` emits no redundant
+`mov w, w`. Test `pliron-clif-opt/tests/uext32_alu.rs`.
