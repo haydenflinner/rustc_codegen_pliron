@@ -2948,7 +2948,7 @@ fn s_unroll2(p: &mut Pipe, an: &mut Analysis) -> usize {
         // dominating `i < n` (`Some(p)` or `None`) is threaded first, so the
         // copy's `Option` test reads `base + k*i`, which the `ext` null
         // proof takes from its (deleted) inbounds base.
-        if vec_nnthread() {
+        if p.simd && vec_nnthread() {
             let (cfg, dt) = an.cfg_dt(&p.clctx.func);
             if crate::brthread::run(&mut p.clctx.func, cfg, dt) > 0 {
                 an.invalidate(&p.clctx.func);
@@ -4393,6 +4393,12 @@ fn s_brthread(p: &mut Pipe, an: &mut Analysis) -> usize {
 // unrolled inner loop passed around, now unused) are dropped: loopvec takes
 // every header param for a lane or an accumulator.
 fn s_vecprep(p: &mut Pipe, an: &mut Analysis) -> usize {
+    // Only run where vectorization exists: on scalar wasm32 (no `+simd128`),
+    // `brthread` restructures `tokenize::run`'s hot UTF-8 loop (+18 ops,
+    // +14% runtime) with no loopvec payoff.
+    if !p.simd {
+        return 0;
+    }
     let mut k = if an.shape_bits(&p.clctx.func) & shape::CONDBR != 0 { s_brthread(p, an) } else { 0 };
     let (hdrs, lblocks) = crate::edgeknown::lane_typed_headers(&p.clctx.func);
     if !lblocks.is_empty() {
@@ -8482,6 +8488,56 @@ block6:
             );
             assert_eq!(folds, 0, "discriminant branch must not fold via speculated !nonnull load");
             let _ = v6;
+        });
+    }
+
+    #[test]
+    fn vecprep_skips_non_simd_targets() {
+        let src = r#"
+function u0:0(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = icmp ult v0, v1
+    brif v2, block2, block1
+
+block2:
+    v3 = iconst.i32 7
+    v4 = icmp eq v0, v3
+    brif v4, block4, block1
+
+block1:
+    brif v2, block5, block6
+
+block4:
+    v5 = iconst.i32 1
+    return v5
+
+block5:
+    v6 = iconst.i32 2
+    return v6
+
+block6:
+    v7 = iconst.i32 3
+    return v7
+}
+"#;
+        let f_nosimd = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        with_test_pipe("vecprep_nosimd", f_nosimd, FxHashSet::default(), |p| {
+            p.target = pliron_cfg::target::Target::wasm32();
+            p.simd = false;
+            let before = p.clctx.func.display().to_string();
+            let mut an = Analysis::default();
+            let k = s_vecprep(p, &mut an);
+            assert_eq!(k, 0, "s_vecprep must not mutate non-SIMD targets");
+            assert_eq!(p.clctx.func.display().to_string(), before);
+        });
+
+        let f_simd = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        with_test_pipe("vecprep_simd", f_simd, FxHashSet::default(), |p| {
+            p.target = pliron_cfg::target::Target::wasm32();
+            p.simd = true;
+            let mut an = Analysis::default();
+            let k = s_vecprep(p, &mut an);
+            assert!(k > 0, "s_vecprep should still run when p.simd is true");
         });
     }
 }
