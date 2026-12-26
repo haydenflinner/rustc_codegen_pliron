@@ -3069,9 +3069,13 @@ pub fn run(
         Some(v) => v == "1",
         None => st.target.is_aarch64() && crate::env_is("PLIRON_INLINE_LEAN_WARM_A64", "1"),
     };
-    // `PLIRON_INLINE_LEAN_TP=1` (opt-in): the lean wrapper test after a
-    // two-pass (mode 2) refusal too.
-    let lean_tp: u8 = crate::env_get("PLIRON_INLINE_LEAN_TP").and_then(|s| s.parse().ok()).unwrap_or(0);
+    // `PLIRON_INLINE_LEAN_TP=1|2|3`: the lean wrapper test after a two-pass
+    // (mode 2) refusal too. `PLIRON_INLINE_LEAN_TP_A64` is read on aarch64
+    // when the plain name is unset (measured there only).
+    let lean_tp: u8 = crate::env_get("PLIRON_INLINE_LEAN_TP")
+        .or_else(|| if st.target.is_aarch64() { crate::env_get("PLIRON_INLINE_LEAN_TP_A64") } else { None })
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let lean_k: usize = if always_only {
         0
     } else if let Some(k) = TEST_LEAN.with(|c| c.get()) {
@@ -4474,6 +4478,8 @@ pub fn run(
                     // 8 lean ops, one call, 28 against 23).
                     // `=2`: only where the site passes the callee constants by
                     // reference (`ref_consts_in`: the default built in a slot).
+                    // `=3`: only where the first argument is a caller slot of
+                    // at most 16 bytes (the inline is what lets sroa split it).
                     if lean_tp > 0
                         && twopass_active
                         && twopass_mode == 2
@@ -4484,7 +4490,10 @@ pub fn run(
                         && !f.cold
                         && !(lean_warm && doomed.get_or_insert_with(|| doomed_blocks(ctx, st, caller)).contains(&b))
                         && (lean_tp == 1
-                            || !crate::inline_cost::ref_consts_in(
+                            || lean_tp == 3
+                                && args.first().is_some_and(|a| st.allocas.get(*a).is_some_and(|&(sz, _)| sz <= 16))
+                            || lean_tp == 2
+                                && !crate::inline_cost::ref_consts_in(
                                 ctx,
                                 st,
                                 &mut specref_images,

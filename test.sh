@@ -12,7 +12,7 @@
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean closurehint inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
 #   o0std mcrdwrap sretnosync shrinkwrap sibcall mergefn fnalign x18 halfclob vecfma regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
 #   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem repart memstride copyleaf undefmemset partslot
-#   partslotgep
+#   partslotgep leantp
 #   asmcfi asmextern debuginfo dbgnested dbgextpath nocapfields stackmove xfactsall
 #   wasm_smoke — wasm emit smoke, no sysroot build (~1 s)
 #   (sysroot/mold still need their flags)
@@ -2692,6 +2692,28 @@ t_partslotgep() {
   [ "$n" -ge 1 ] || { echo "partslotgep: no Restore drop glue guard copied into poll2" >&2; return 1; }
 }
 
+t_leantp() {
+  # PLIRON_INLINE_LEAN_TP=3: the lean wrapper test after a two-pass (mode 2)
+  # refusal, where the site's first argument is a caller slot of at most 16
+  # bytes: `Result::unwrap_or` dropping its unused `Poll::Ready(Restore(None))`
+  # default (tokio's coop `poll_proceed`). Output equal to stock with the
+  # knob 0, 3 and 1, 1 and 4 CGUs, -O and opt-level 0; with `=3` the trace
+  # names the `unwrap_or` site, with `=0` nothing.
+  rustc --edition 2021 -O tests/leantp/main.rs -o $out/leantp-stock$exe || return 1
+  local v o
+  for v in "PLIRON_INLINE_LEAN_TP=0 CGU=1" "PLIRON_INLINE_LEAN_TP=3 CGU=1" "PLIRON_INLINE_LEAN_TP=3 CGU=4" "PLIRON_INLINE_LEAN_TP=1 CGU=1"; do
+    for o in "-O" "-Copt-level=0"; do
+      env ${v% CGU=*} PLIRON_VERIFY=full rustc $BE --edition 2021 $o -C codegen-units=${v##*CGU=} tests/leantp/main.rs -o $out/leantp$exe || return 1
+      [[ -n "$exe" ]] && continue
+      diff <($out/leantp-stock$exe) <($out/leantp$exe) || { echo "leantp: output differs ($v $o)" >&2; return 1; }
+    done
+  done
+  local n0 n3
+  n3=$(PLIRON_INLINE_LEAN_TP=3 PLIRON_CGUCACHE=0 PLIRON_TRACE=pliron::inline=debug rustc $BE --edition 2021 -O --emit=obj tests/leantp/main.rs -o $out/leantp.o 2>&1 | grep -c "lean_tp .*unwrap_or" || true)
+  n0=$(PLIRON_INLINE_LEAN_TP=0 PLIRON_CGUCACHE=0 PLIRON_TRACE=pliron::inline=debug rustc $BE --edition 2021 -O --emit=obj tests/leantp/main.rs -o $out/leantp.o 2>&1 | grep -c "lean_tp " || true)
+  [ "$n3" -ge 1 ] && [ "$n0" -eq 0 ] || { echo "leantp: lean_tp sites =3/=0: $n3/$n0 (want >0/0)" >&2; return 1; }
+}
+
 t_vtablehome() {
   # PLIRON_XCGU_HOME_DATA=1 (opt-in): a shared mono item named by vtable
   # data still converts to its elected owner after inlining. Besides the
@@ -4017,6 +4039,7 @@ want vecfma && t_vecfma
 want partinline && t_partinline
 want partslot && t_partslot
 want partslotgep && t_partslotgep
+want leantp && t_leantp
 want vtablehome && t_vtablehome
 want solecopy && t_solecopy
 want srcfwd && t_srcfwd

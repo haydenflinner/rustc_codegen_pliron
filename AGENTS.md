@@ -1104,7 +1104,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   exact 1.0989x -> 1.0896x; the other seven popular crates equal to the
   instruction, held-out within 20k (blind-sig -19k). Stanza `partslotgep`;
   `docs/history/2026-12-25-tokio-undefmemset.md` §18.
-- `PLIRON_INLINE_LEAN_TP=1|2` (opt-in, 2026-12-25, measured mixed) — the
+- `PLIRON_INLINE_LEAN_TP=1|2|3` (opt-in, 2026-12-25; `=1` measured mixed;
+  `PLIRON_INLINE_LEAN_TP_A64` read on aarch64 when unset) — the
   lean wrapper test (`PLIRON_INLINE_LEAN`) also runs where the raw score
   passed and the two-pass rescore (`TWOPASS_MODE=2`) refused: the waiver
   ran only where the raw score failed, so tokio's `Result::unwrap_or`
@@ -1114,9 +1115,12 @@ time, memory, code size, stack frames) in ~20 min and writes
   held-out regex +0.30% (`drop_glue::<[Inst]>`), pulldown +0.19%
   (`scan_containers` no longer fits `parse_block`'s growth budget), html
   -0.15%, blind-sig -0.12%. `=2`: only sites passing constants by reference
-  (`ref_consts_in`): nothing on tokio. `PLIRON_TRACE=pliron::inline=debug`
-  prints `lean_tp` lines. `docs/history/2026-12-25-tokio-undefmemset.md`
-  §19.
+  (`ref_consts_in`): nothing on tokio. `=3`: only where the site's first
+  argument is a caller slot of at most 16 bytes (the inline is what lets
+  sroa split it): tokio the same -2.39M, the other popular crates equal,
+  held-out within 27k (blind-sig +26.5k, its build noise).
+  `PLIRON_TRACE=pliron::inline=debug` prints `lean_tp` lines. Stanza
+  `leantp`; `docs/history/2026-12-25-tokio-undefmemset.md` §19.
 - `PLIRON_A64_TLSOUT` (default on since 2026-12-25, `=0` off; vendored
   aarch64, `ElfTlsGetAddrOut`) — the ELF TLSDESC sequence adds the thread pointer
   into a free register, not x0 (a TLS address live past a call took a

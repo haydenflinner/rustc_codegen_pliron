@@ -544,3 +544,16 @@ constants passed by reference (the default built in a slot), takes nothing
 on tokio: the site is past the `match`'s join. Next: charge these inlines no
 growth (they replace a call with a test), or decide them with the caller's
 known slot bytes after the join.
+
+`=3`: only where the site's first argument is a caller alloca of at most
+16 bytes. The tokio win is that the glue's argument, a 3-byte
+`Poll<RestoreOnPending>` (or a 16-byte `Option<Waker>`), stops escaping, so
+sroa splits it and the byte stores go; regex's `Hole` (32 bytes) and
+pulldown's sites fall outside. tokio exact 297.30M (1.0809x, as `=1`); the
+other seven popular crates equal to the instruction; held-out exact against
+§18: blind-sig +26.5k (+0.087%, within its build-to-build noise: its hot
+functions are allocator and RNG paths), json -5.4k, protobuf -288, the rest
+within 140. Read on aarch64 as `PLIRON_INLINE_LEAN_TP_A64` when the plain
+name is unset (x86-64 has its own lean waiver, `LEAN_X64=32`, not measured
+with it). Stanza `leantp` (the `unwrap_or` site; output equal to stock at
+0, 3 and 1).
