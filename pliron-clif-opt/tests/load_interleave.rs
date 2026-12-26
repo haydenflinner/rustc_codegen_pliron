@@ -44,9 +44,6 @@ fn build_bunched_volatile_loads() -> Function {
 
 #[test]
 fn bunched_loads_interleave_with_pure_consumers() {
-    if std::env::var_os("PLIRON_LOAD_INTERLEAVE").is_none() {
-        unsafe { std::env::set_var("PLIRON_LOAD_INTERLEAVE", "1") };
-    }
     let func = build_bunched_volatile_loads();
     let mut b = settings::builder();
     b.set("opt_level", "speed").unwrap();

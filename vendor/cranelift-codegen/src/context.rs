@@ -1292,7 +1292,7 @@ impl Context {
         use alloc::vec::Vec;
 
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_LOAD_INTERLEAVE").as_deref() == Ok("1")) {
+        if !*ON.get_or_init(|| std::env::var("PLIRON_LOAD_INTERLEAVE").as_deref() != Ok("0")) {
             return;
         }
 
@@ -1323,11 +1323,43 @@ impl Context {
             if n_loads < 16 || m < 17 {
                 continue;
             }
-            // Map in-block defining Inst -> index `0..n`.
+            // Map in-block defining Inst -> index `0..n`, and count total uses
+            // of each load result. Only single-use loads (`load_uses == 1`)
+            // can actually die when their consumer is interleaved immediately
+            // after them; interleaving multi-use loads (like blake3's 16
+            // message words reused across 7 rounds) cannot retire the load
+            // and only disrupts adjacent `ldp` load pairing.
             let mut idx_of: FxHashMap<Inst, usize> =
                 FxHashMap::with_capacity_and_hasher(n, Default::default());
             for (k, &inst) in insts.iter().enumerate() {
                 idx_of.insert(inst, k);
+            }
+            let mut load_uses = vec![0u32; n];
+            for b in self.func.layout.blocks() {
+                for inst in self.func.layout.block_insts(b) {
+                    for a in self.func.dfg.inst_values(inst) {
+                        let a = self.func.dfg.resolve_aliases(a);
+                        if let ValueDef::Result(def, _) = self.func.dfg.value_def(a)
+                            && let Some(&dk) = idx_of.get(&def)
+                            && is_load[dk]
+                        {
+                            load_uses[dk] = load_uses[dk].saturating_add(1);
+                        }
+                    }
+                }
+            }
+            let mut n_single_loads = 0usize;
+            for k in 0..n {
+                if is_load[k] {
+                    if load_uses[k] == 1 {
+                        n_single_loads += 1;
+                    } else {
+                        is_load[k] = false;
+                    }
+                }
+            }
+            if n_single_loads < 16 {
+                continue;
             }
             // Check whether loads are bunched ahead of their uses: count
             // pinned ops between each load and its first in-block use.

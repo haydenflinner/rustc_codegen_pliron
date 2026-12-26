@@ -6245,10 +6245,15 @@ under `PLIRON_VERIFY=full`.
 skeleton ops (e.g., 80 `read_volatile` round-constant loads in unrolled
 SHA-512) back-to-back ahead of pure computations that only feed trailing
 stores, making dozens of load results live simultaneously across the entire
-block and forcing heavy stack spilling. Under `PLIRON_LOAD_INTERLEAVE=1`
-(opt-in, keyed in `stepcache.rs::VENDOR_KNOBS`), in blocks with `>= 16` loads
-where a load's first use sits past `>= 8` other pinned ops, a strictly linear
-`O(N)` pass anchors direct pure consumers of pinned loads at their earliest
-ready epoch and schedules all other pure ops ALAP (`min_use`) while keeping
-every pinned instruction in its exact original order. Test
-`pliron-clif-opt/tests/load_interleave.rs`.
+block and forcing heavy stack spilling. Under `PLIRON_LOAD_INTERLEAVE`
+(default on since 2026-12-26, `=0` off; keyed in `stepcache.rs::VENDOR_KNOBS`),
+in blocks with `>= 16` single-use loads where a load's first use sits past
+`>= 8` other pinned ops, a strictly linear `O(N)` pass anchors pure consumers
+within 3 hops of a pinned single-use load at their earliest ready epoch and
+schedules all other pure ops ALAP (`min_use`) while keeping every pinned
+instruction in its exact original order (multi-use loads like `blake3`'s
+reused message words are left untouched so `ldp` pairing is preserved). Test
+`pliron-clif-opt/tests/load_interleave.rs`. Validated: `sha2` exact
+`1.0528x -> 0.9951x` (`-12.54M` insns; `sha512::soft::unroll::compress`
+`-3.44M` below LLVM), 8/8 popular crates flat or better, checksums equal,
+smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`.
