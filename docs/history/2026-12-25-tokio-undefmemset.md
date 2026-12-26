@@ -417,3 +417,71 @@ With it, `LEAN=16` (plus a cold-site exclusion, `PLIRON_INLINE_LEAN_WARM`,
 measured and not committed: tokio -3.41M) still costs zstd +0.54M: a
 vectorized fill loop in `MatchGenerator::add_data` loses its 16-way unroll
 (512 B a trip -> 64 B) once the function grows, and `compress_block` +0.28M.
+
+## 17. `PLIRON_IDIOM_PASSTHRU`, `PLIRON_INLINE_LEAN_WARM`, `PLIRON_INLINE_LEAN_A64=16`
+
+The fill loop of §16 is `v[len..len + n].fill(0)` from `Vec::extend_with`,
+which `LEAN=16` inlines into `add_data`. LLVM makes it a `memset`; our
+`loopidiom` bailed ("exit args"), loopvec took it, and the vector loop had
+two shapes depending on what `indvars` had done first:
+
+- default: the counter became a pointer (`base` was live past the loop, so
+  `evicts_base` let it convert), loopvec kept the pointer bound, and
+  `punroll` unrolled the 64-byte body 8 times: 22 instructions per 512 B;
+- `LEAN=16`: `base = ptr + (len << 3)` is computed in the loop body (licm
+  hoists it, but only after `indvars`), `indvars` stepped `i * 8` with no
+  base, `ivelim` could not drop `i`, loopvec emitted a countdown loop (`n -=
+  8; cbnz`), and `punroll` reads only up-counting tests: 4 instructions per
+  64 B, +0.92M.
+
+(Moving such a base to the preheader before `indvars` was tried and is not
+committed: with the base invariant, aarch64's amode rule keeps `[base, i, lsl
+#3]` and nothing converts; zstd unchanged.)
+
+Why loopidiom bailed: lowering passes the values the loop never changes
+through the arms' own params, `brif c, body(a, b, c), exit(a, b, c)`, and
+the latch passes `body`'s params back. `param_kinds` called the header params
+`Other` (the latch argument is not the param itself), so the exit edge's
+arguments were not invariant; and the exit block read another header param
+directly, a "loop def in edge arg". `cparm` removes both, but after the first
+`loopidiom` (the case `PLIRON_IDIOM2` covers when nothing else intervenes;
+here loopvec did).
+
+`PLIRON_IDIOM_PASSTHRU=1` (`loopidiom` only; loopvec and revnorm keep the
+plain classification): a latch argument that is a copy of the param through
+body-block params whose every incoming edge passes one value (at most four
+deep, loops of at most 64 blocks) counts as the param; an outside read of an
+invariant header param is allowed and rewritten to the entry value on
+conversion (the entry argument dominates the header, so every block it
+dominated). The fill is a `memset`, LLVM's form: musl's `dc zva` loop, 3.0M
+instructions on both sides, against 2.03M for our unrolled stores. Alone:
+zstd 326.89M -> 327.20M, csv +0.21M (one `mov x26, x1` per record in
+`csv_core::Reader::read_record`, a register choice next to a call; the memset
+list of the csv crate is the same, the conversions only happen a step
+earlier), the other six popular crates and the eight held-out programs
+unchanged; std corpus no function changes, clcg 49 functions, -1,944
+instructions (`vec![x; n]` fills). Test `idiom_passthru.rs` (fails with the
+knob off).
+
+`PLIRON_INLINE_LEAN_WARM=1`: no lean waiver at a site that cannot reach a
+`return` (§16's exclusion).
+
+All three (`PASSTHRU=1 LEAN=16 WARM=1`) against main (exact, per iteration):
+
+| crate | main | all three |
+|---|---|---|
+| tokio | 305.67M (1.1113x) | **302.25M (1.0989x)** |
+| csv | 572.49M | 571.36M |
+| arrow | 181.10M | 180.84M |
+| httparse | 119.64M | 119.62M |
+| zstd | 326.89M | 327.43M (+0.54M) |
+| rayon, sha2, blake3 | | equal |
+
+Held-out exact against `PASSTHRU` alone: protobuf -0.806%, html -0.327%,
+regex -0.245%, json -0.215%, pulldown -0.039%, blind-sig +0.017%, blake3 and
+compression flat. zstd's +0.54M is the memset (+0.31M, LLVM's instruction
+count for that fill) and +0.23M from `LEAN` itself (`compress_block` and the
+wrappers it now holds): accepted (logged here). The aarch64 names (`PLIRON_IDIOM_PASSTHRU_A64`,
+`PLIRON_INLINE_LEAN_A64`, `PLIRON_INLINE_LEAN_WARM_A64`) are read when the
+plain ones are unset and go default in the next commit; x86-64 and wasm not
+measured (x86-64 keeps `PLIRON_INLINE_LEAN_X64=32`).

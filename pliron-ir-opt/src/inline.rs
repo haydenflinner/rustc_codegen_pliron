@@ -3013,7 +3013,10 @@ pub fn run(
     // `PLIRON_INLINE_LEAN` is unset: the target records where a value was
     // measured (the 8-app bench on Linux and Windows), not a property of
     // the architecture. The held-out aarch64 programs have a number for 32
-    // only, and pulldown-cmark lost there.
+    // only, and pulldown-cmark lost there. `PLIRON_INLINE_LEAN_A64` is the
+    // aarch64 counterpart (16, with `PLIRON_INLINE_LEAN_WARM_A64` and
+    // `PLIRON_IDIOM_PASSTHRU_A64`: tokio's guard drops, held-out protobuf,
+    // html, regex, json).
     // `PLIRON_INLINE_LEAN_DISC=1` (opt-in): a callee that has absorbed lean
     // wrappers is tested for leanness as it was before it absorbed them
     // (its `lean_cost` less theirs), and also when it passes the plain
@@ -3055,6 +3058,17 @@ pub fn run(
             None => st.target.is_x64() && crate::env_is("PLIRON_INLINE_LOOPENG_LEAF_X64", "1"),
         }
     });
+    // `PLIRON_INLINE_LEAN_WARM=1` (opt-in, `=0` off on every target), or
+    // `PLIRON_INLINE_LEAN_WARM_A64=1` on aarch64 when the first is unset:
+    // the lean waiver is not given to a site in a block that cannot reach a
+    // `return` (cleanup pads, panic paths): such a site runs at most once
+    // per frame, and the inlined body still costs the frame registers and
+    // code (zstd's `compress_block`: 18 drop glue sites, most on unwind
+    // paths, one more callee-saved pair at `PLIRON_INLINE_LEAN_A64=16`).
+    let lean_warm = match crate::env_get("PLIRON_INLINE_LEAN_WARM") {
+        Some(v) => v == "1",
+        None => st.target.is_aarch64() && crate::env_is("PLIRON_INLINE_LEAN_WARM_A64", "1"),
+    };
     let lean_k: usize = if always_only {
         0
     } else if let Some(k) = TEST_LEAN.with(|c| c.get()) {
@@ -3062,6 +3076,7 @@ pub fn run(
     } else {
         crate::env_get("PLIRON_INLINE_LEAN")
             .or_else(|| if st.target.is_x64() { crate::env_get("PLIRON_INLINE_LEAN_X64") } else { None })
+            .or_else(|| if st.target.is_aarch64() { crate::env_get("PLIRON_INLINE_LEAN_A64") } else { None })
             .and_then(|s| s.parse().ok())
             .unwrap_or(0)
     };
@@ -4244,7 +4259,11 @@ pub fn run(
                         }
                         _ => true,
                     };
-                    let lean = lean_k > 0 && !f.cold && (cost > t || lean_dn + lean_dc > 0 || fanin_bites) && {
+                    let lean = lean_k > 0
+                        && !f.cold
+                        && (cost > t || lean_dn + lean_dc > 0 || fanin_bites)
+                        && !(lean_warm && doomed.get_or_insert_with(|| doomed_blocks(ctx, st, caller)).contains(&b))
+                        && {
                         // Only `lean_n <= lean_k && lean_calls <= 1` is asked:
                         // a walk that proves the callee over stops early and
                         // is remembered as a bound (`lean_over`).

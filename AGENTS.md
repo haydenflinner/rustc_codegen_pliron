@@ -1130,6 +1130,22 @@ time, memory, code size, stack frames) in ~20 min and writes
   rematerialized base folds there: `[rsp + i*8 + off]`). Test
   `aarch64_remat_saddr_idx.rs`; `docs/history/2026-12-25-tokio-undefmemset.md`
   §16.
+- `PLIRON_IDIOM_PASSTHRU`, `PLIRON_INLINE_LEAN_WARM` (opt-in, 2026-12-25;
+  `=1` any target, `_A64=1` aarch64 when the plain one is unset) and
+  `PLIRON_INLINE_LEAN_A64=<k>` (`PLIRON_INLINE_LEAN` on aarch64 when that is
+  unset). `PASSTHRU` (`loopidiom` only): a header param the latch passes back
+  through body-block params (`brif c, body(a), exit(a)`, as lowering leaves
+  values the loop never changes) is invariant, and an outside read of one
+  reads the entry value once the loop is a `memset`/`memcpy`; the first
+  `loopidiom` bailed ("exit args", "loop def in edge arg") and loopvec took
+  the loop (zstd's `v[len..].fill(0)` once `Vec::extend_with` is inlined).
+  `WARM`: no lean waiver at a site that cannot reach a `return`. The three at
+  16: tokio exact 1.1113x -> 1.0989x, csv -1.13M, arrow -0.26M, zstd +0.54M
+  (the fill is LLVM's `memset` now, +0.31M against our unrolled stores:
+  accepted); held-out protobuf -0.81%, html -0.33%, regex -0.25%, json
+  -0.22%. `PASSTHRU` alone: zstd +0.31M, csv +0.21M (a register choice),
+  the rest unchanged. Test `idiom_passthru.rs`;
+  `docs/history/2026-12-25-tokio-undefmemset.md` §17.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
   measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is
   default on for aarch64 as `_A64` since 2026-12-25, see above). `NFOLD_EARLY`

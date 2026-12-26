@@ -339,6 +339,13 @@ pub struct Plan {
     len: Ins,
     src: Option<Ins>,
     fill: Option<Fill>,
+    /// `PLIRON_IDIOM_PASSTHRU`: instructions outside the loop that read an
+    /// invariant header param, and each such param's entry value. The fast
+    /// path skips the header, so they read the entry value instead (the
+    /// entry edge's argument dominates the header and so every block the
+    /// header dominated).
+    inv_fix: Vec<Inst>,
+    inv_map: Vec<(Value, Value)>,
 }
 
 #[derive(Clone, Copy)]
@@ -1216,7 +1223,73 @@ pub enum Param {
     Other,
 }
 
+/// PLIRON (`PLIRON_IDIOM_PASSTHRU=1`, opt-in, 2026-12-25): `v` is a copy of
+/// header param `p` through in-loop block params: a param of a body block
+/// (not the header) whose every incoming edge passes the same value, which is
+/// `p` or such a copy again. Lowering passes values the loop never changes
+/// through each arm's own params (`brif c, body(a, b), exit(a, b)`), and
+/// `cparm` drops them only after `loopidiom`: the header param was `Other`, the
+/// exit edge's argument not invariant, and zstd's `v[len..len + n].fill(0)`
+/// (once `Vec::extend_with` is inlined) stayed a loop. At most four blocks
+/// deep, in loops of at most 64 blocks (each step scans the body's
+/// terminators).
+fn passthru_on() -> bool {
+    static PASSTHRU: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_IDIOM_PASSTHRU", "1"));
+    *PASSTHRU
+}
+
+fn passthru_copy(func: &Function, info: &Info, mut v: Value, p: Value) -> bool {
+    if info.body.len() > 64 {
+        return false;
+    }
+    for _ in 0..4 {
+        v = func.dfg.resolve_aliases(v);
+        if v == p {
+            return true;
+        }
+        let ValueDef::Param(b, j) = func.dfg.value_def(v) else {
+            return false;
+        };
+        if b == info.h || !info.body.contains(&b) {
+            return false;
+        }
+        let mut src: Option<Value> = None;
+        for &pb in &info.body {
+            let Some(t) = func.layout.last_inst(pb) else {
+                continue;
+            };
+            for bc in func.dfg.insts[t].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables) {
+                if bc.block(&func.dfg.value_lists) != b {
+                    continue;
+                }
+                let Some(BlockArg::Value(a)) = bc.args(&func.dfg.value_lists).nth(j) else {
+                    return false;
+                };
+                let a = func.dfg.resolve_aliases(a);
+                if src.is_some_and(|s| s != a) {
+                    return false;
+                }
+                src = Some(a);
+            }
+        }
+        let Some(a) = src else {
+            return false;
+        };
+        v = a;
+    }
+    false
+}
+
 pub fn param_kinds(func: &Function, info: &Info) -> Vec<Param> {
+    param_kinds_pt(func, info, false)
+}
+
+/// [`param_kinds`]; with `passthru_on`, a latch argument that is a copy of
+/// the param through in-loop block params ([`passthru_copy`]) counts as the
+/// param. Only `loopidiom`'s own plan reads it that way: loopvec and revnorm
+/// keep the plain classification.
+fn param_kinds_pt(func: &Function, info: &Info, passthru_on: bool) -> Vec<Param> {
     let h = info.h;
     let params = func.dfg.block_params(h).to_vec();
     params
@@ -1233,7 +1306,7 @@ pub fn param_kinds(func: &Function, info: &Info) -> Vec<Param> {
             for e in &info.latches {
                 let v = *edge_args(func, *e).get(idx).unwrap_or(&p);
                 let v = func.dfg.resolve_aliases(v);
-                if v == p {
+                if v == p || (passthru_on && passthru_copy(func, info, v, p)) {
                     passthru += 1;
                     continue;
                 }
@@ -2009,7 +2082,7 @@ pub fn plan(
     lp: Loop,
     noalias: &FxHashSet<Value>,
 ) -> Option<Plan> {
-    plan_with(func, ps, cfg, dt, la, lp, noalias, None)
+    plan_with(func, ps, cfg, dt, la, lp, noalias, None, passthru_on())
 }
 
 pub fn plan_with(
@@ -2021,9 +2094,10 @@ pub fn plan_with(
     lp: Loop,
     noalias: &FxHashSet<Value>,
     vfacts: Option<&crate::vfacts::VFacts>,
+    passthru: bool,
 ) -> Option<Plan> {
     let info = gather(func, cfg, dt, la, lp)?;
-    let kinds = param_kinds(func, &info);
+    let kinds = param_kinds_pt(func, &info, passthru);
     // Collect the store, any load, and reject everything else that is not a
     // speculatable side-effect-free instruction or a plain branch. Trap-
     // terminating dead ends (bounds-check panics) are skipped here and must
@@ -2261,6 +2335,19 @@ pub fn plan_with(
         })
         .map(|v| func.dfg.resolve_aliases(v))
         .collect();
+    let mut inv_map: Vec<(Value, Value)> = Vec::new();
+    let mut inv_fix: Vec<Inst> = Vec::new();
+    let mut defs = defs;
+    if passthru {
+        for (i, &hp) in func.dfg.block_params(info.h).iter().enumerate() {
+            if matches!(kinds.get(i), Some(Param::Inv))
+                && let Some(&ev) = info.entry_args.get(i)
+            {
+                defs.remove(&hp);
+                inv_map.push((hp, ev));
+            }
+        }
+    }
     for b in func.layout.blocks() {
         if info.body.contains(&b) || dead.contains(&b) {
             continue;
@@ -2272,6 +2359,14 @@ pub fn plan_with(
                 .any(|v| defs.contains(&func.dfg.resolve_aliases(v)))
             {
                 why!("loop def escapes: {:?}", la.loop_header(lp));
+            }
+            if !inv_map.is_empty()
+                && func.dfg.inst_values(i).any(|v| {
+                    let v = func.dfg.resolve_aliases(v);
+                    inv_map.iter().any(|&(hp, _)| hp == v)
+                })
+            {
+                inv_fix.push(i);
             }
             let t = func.layout.last_inst(b).unwrap_or(i);
             for bc in func.dfg.insts[t]
@@ -2355,6 +2450,8 @@ pub fn plan_with(
         len,
         src,
         fill,
+        inv_fix,
+        inv_map,
     })
 }
 
@@ -2384,6 +2481,21 @@ pub fn libcall(
 /// Rewrite `p`: route the entry edge through a check block running `preds`,
 /// emit the libcall on success and keep the loop as the fallback path.
 pub fn apply(func: &mut Function, p: &Plan, tcfg: cranelift_codegen::isa::TargetFrontendConfig) {
+    for &i in &p.inv_fix {
+        // Each operand (as written, alias or not) that resolves to an
+        // invariant header param, and its replacement.
+        let subst: Vec<(Value, Value)> = func
+            .dfg
+            .inst_values(i)
+            .filter_map(|v| {
+                let r = func.dfg.resolve_aliases(v);
+                p.inv_map.iter().find(|&&(hp, _)| hp == r).map(|&(_, ev)| (v, ev))
+            })
+            .collect();
+        func.dfg.map_inst_values(i, |v| {
+            subst.iter().find(|&&(w, _)| w == v).map_or(v, |&(_, ev)| ev)
+        });
+    }
     let pblock = func.layout.inst_block(p.entry.inst).unwrap();
     let nb = func.dfg.make_block();
     func.layout.insert_block_after(nb, pblock);
@@ -3440,7 +3552,7 @@ pub fn run(
     tcfg: cranelift_codegen::isa::TargetFrontendConfig,
     fname: &str,
 ) -> usize {
-    run_with(func, an, noalias, tcfg, fname, None)
+    run_with(func, an, noalias, tcfg, fname, None, passthru_on())
 }
 
 pub fn run_with(
@@ -3450,6 +3562,7 @@ pub fn run_with(
     tcfg: cranelift_codegen::isa::TargetFrontendConfig,
     fname: &str,
     vfacts: Option<&crate::vfacts::VFacts>,
+    passthru: bool,
 ) -> usize {
     // A libcall inside `memset`/`memcpy` itself would be an infinite call cycle.
     if ["memset", "memcpy", "memmove", "memcmp", "bcmp"]
@@ -3471,7 +3584,7 @@ pub fn run_with(
             if done.contains(&la.loop_header(lp)) {
                 continue;
             }
-            if let Some(p) = plan_with(func, &ps, cfg, dt, la, lp, noalias, vfacts) {
+            if let Some(p) = plan_with(func, &ps, cfg, dt, la, lp, noalias, vfacts, passthru) {
                 if debug {
                     if pliron_cfg::tracing_on() {
                         tracing::debug!(target: "pliron::loopidiom", "idiom {fname}: loop {:?} -> {}",

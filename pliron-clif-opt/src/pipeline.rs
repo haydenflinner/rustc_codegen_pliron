@@ -3624,7 +3624,8 @@ fn s_revnorm(p: &mut Pipe, an: &mut Analysis) -> usize {
 }
 
 fn s_loopidiom(p: &mut Pipe, an: &mut Analysis) -> usize {
-    loopidiom::run_with(&mut p.clctx.func, an, p.noalias, p.tcfg, p.fname, Some(p.vfacts))
+    let passthru = on_or_a64(p, "PLIRON_IDIOM_PASSTHRU", "PLIRON_IDIOM_PASSTHRU_A64");
+    loopidiom::run_with(&mut p.clctx.func, an, p.noalias, p.tcfg, p.fname, Some(p.vfacts), passthru)
 }
 
 // The Hacker's Delight trailing-zeros loop `lb=1; while n%(lb*2)==0
