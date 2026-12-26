@@ -808,7 +808,7 @@ column; instructions take the minimum over rounds.
 | crate | instr | cycles | exact (callgrind) |
 |---|---:|---:|---:|
 | ripgrep | 1.032x (**0.963x**††) | 0.991x (**0.985x**††) | 1.093x (**0.993x**††, **-3.05M**‡‡) |
-| rayon (1 worker) | 1.102x (**1.071x**☆) | 1.043x | 1.103x (1.102x‡‡, **1.0705x**☆) |
+| rayon (1 worker) | 1.102x (1.071x☆, **0.981x**★☆) | 1.043x (**1.009x**★☆) | 1.103x (1.102x‡‡, 1.0705x☆, **0.9811x**★☆) |
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
 | ruzstd (zstd slot) | 1.127x (**0.965x**☆) | 1.076x (**0.960x**☆) | 1.137x (1.130x at `e3c71e43`, 1.125x♭, 1.121x♭, 1.123x♭, 1.123x‡‡, **0.9774x**☆) |
 | image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶, **0.920x**☆) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, 0.976x‡, **0.943x**☆, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶, 0.963x‖, 0.950x‡‡, **0.9171x**☆) |
@@ -899,6 +899,17 @@ macOS `0.9202x` instr, `0.9430x` cycles), with `PLIRON_INLINE_COLDONCE_LOOP`,
 7/7 held-out benchmarks flat or better with `rust-html-rewriter` `-420k`,
 10/10 popular crates flat or better, checksums equal, smoke+std 8,581 fns
 0 bad under `PLIRON_VERIFY=full`).
+
+★☆ 2026-12-26 (`docs/history/2026-12-26-rayon.md`): `rayon` exact callgrind
+`1.0705x -> 0.9811x` (`147.01M -> 134.73M` per 2 iters vs LLVM `137.33M`,
+`-12.28M`, **`-2.60M` below LLVM**; macOS `run.py` `1.0728x -> 0.9807x` instr,
+`1.0581x -> 1.0087x` cycles; all 4 hot functions below LLVM: `sort::recurse`
+`-136k`, `insertion_sort_shift_left` `-356k`, `FilterConsumer` `-1.18M`,
+`SumConsumer<f64>` `-1.03M`), with `PLIRON_A64_TST_SHIFT`, `PLIRON_IVPTR_DEF`,
+and `PLIRON_LOAD_OFFCANCEL` (all default on, `=0` off; 10/10 popular crates
+flat or better with 10-crate macOS geomean `1.0053x` instr / `0.9557x` cycles,
+checksums equal, smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`). All
+10 aarch64 popular crates are now `<= 1.036x` exact (5 below `1.00x`).
 
 \* 2026-12-25 (`docs/history/2026-12-25-image-nfold.md`): that tap loop
 never runs 8 wide on this workload; ours was not counted (the
