@@ -5180,6 +5180,20 @@ fn s_loadsink_ret(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_maskbic(p: &mut Pipe, an: &mut Analysis) -> usize {
+    if !p.target.is_aarch64() {
+        return 0;
+    }
+    let k = crate::maskbic::run(&mut p.clctx.func);
+    if k > 0 {
+        an.invalidate(&p.clctx.func);
+        if p.dump {
+            p.dump("maskbic");
+        }
+    }
+    k
+}
+
 fn s_shareuext(p: &mut Pipe, an: &mut Analysis) -> usize {
     if !p.target.is_aarch64() {
         return 0;
@@ -8184,6 +8198,11 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // `egraph2` so the egraph does not fold `icmp (uextend v), k` back
         // to narrow `icmp v, k` (which re-materializes a `uxtb` per site).
         step("shareuext", "shareuext", Gate::Env("PLIRON_SHARE_UEXT"), s_shareuext),
+        // Rewrite `x & ((1 << n) - 1)` -> `x & ~(-1 << n)` on aarch64 so
+        // `band_not` lowers to `lsl; bic` (dropping `sub #1`). Runs after
+        // `egraph2` and before `constsink` so one `iconst -1` is shared per
+        // block and sunk cleanly. Opt-in: `PLIRON_A64_MASKBIC=1`.
+        step("maskbic", "maskbic", Gate::OptIn("PLIRON_A64_MASKBIC"), s_maskbic),
         step("constsink", "constsink", Gate::OptIn("PLIRON_CONSTSINK"), s_constsink)
             .needs(shape::ICONST),
         // Last: static branch hints for emission-time placement

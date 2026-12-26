@@ -123,6 +123,7 @@ pub mod rebase;
 pub mod lsr;
 pub mod hreassoc;
 pub mod revnorm;
+pub mod maskbic;
 pub mod shareuext;
 pub mod slotmerge;
 pub mod slotprov;
