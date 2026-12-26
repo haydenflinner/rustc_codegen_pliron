@@ -486,3 +486,37 @@ wrappers it now holds): accepted (logged here). The aarch64 names (`PLIRON_IDIOM
 plain ones are unset and are default since the next commit
 (`DEFAULT_ON`, `DEFAULT_VALUES`); x86-64 and wasm not measured (x86-64 keeps
 `PLIRON_INLINE_LEAN_X64=32`). Crates matrix not run for the flip.
+
+## 18. The coop budget guard through a `gep` (`PLIRON_PARTINLINE_SLOTGEP`)
+
+What is left of tokio's gap after §17 (1.0989x, +27.2M a iteration), by
+mnemonic against LLVM: `sturb` +8.6M (9.84M against 1.25M), `ldur`/`stur`
+to the stack +9.6M/+8.7M (but `str` to the stack -7.6M), `cmp` +8.0M, the
+LL/SC pairs +6.2M/+6.0M (LLVM calls the outline atomics). The byte stores
+are frame bytes (`[sp]`, `[sp, #1]`, `[sp, #2]`, `[sp, #8]`, `[sp, #9]`) in
+`batch_semaphore::Acquire::poll`, `PollFn::poll` (mpsc `recv`) and
+`chan::Rx::recv`: tokio's coop `Budget` (`Option<u8>`, two bytes) and the
+`RestoreOnPending` built from it, kept in memory because their address goes
+to `drop_glue::<RestoreOnPending>` (inliner: cost 38 against 34, lean 18).
+
+The glue is called 451k times and returns at once every time
+(`made_progress` set the budget to `None`): `ldrb; ldrb; tbz; ret`. It is
+drop glue whose entry test is a guard, but partinline refused it:
+`Cell::get` copies the budget into a two-byte temporary before sroa, and
+the test reads the tag back from it (`store tag, t; store v, gep t, 1; load
+t; trunc; icmp`). §5's slot rule takes stores and loads of the alloca
+itself; the `gep t, 1` was an unknown operand (`rule 7`; the trace now
+prints the op that refused it).
+
+`PLIRON_PARTINLINE_SLOTGEP=1`: a `gep` of an own alloca with constant
+indices is an own pointer at (alloca, byte offset); stores and loads key on
+that pair, and a store drops every entry of its alloca whose bytes it
+overlaps (a load must find the same offset and type). Nothing is cloned for
+them. tokio exact 302.26M -> 299.69M (1.0989x -> 1.0896x): `poll_acquire`
+-5.87M, `drop_glue::<RestoreOnPending>` -1.80M, `Acquire::poll` +2.48M (the
+copied guards). The other seven popular crates equal to the instruction;
+held-out exact blind-sig -19.4k, protobuf +339, regex +177, json +124, the
+rest within 10. Stanza `partslotgep` (a `Restore(Cell<Option<u8>>)` with a
+`try_with` body: output equal to stock off and on, 1 and 4 CGUs, -O and
+opt-level 0; the guard is copied into `poll2`; keying every `gep` at offset
+0 changes the output).

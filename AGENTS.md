@@ -1093,6 +1093,17 @@ time, memory, code size, stack frames) in ~20 min and writes
   instruction; held-out regex -17.9k, blind-sig +0.22% (placement: its
   hot functions are byte-identical). Stanza `partslot`;
   `docs/history/2026-12-25-tokio-undefmemset.md` §5.
+- `PLIRON_PARTINLINE_SLOTGEP=1` (opt-in, 2026-12-25; with
+  `PLIRON_PARTINLINE_SLOT`) — the slot rule keys a constant-offset `gep` of
+  the glue's own alloca as a slot too ((alloca, byte offset); a store drops
+  every entry of its alloca that it overlaps). tokio's
+  `drop_glue::<RestoreOnPending>` copies its two-byte `Budget` out of the
+  `Cell` into a temporary before sroa (`store tag, t; store v, gep t, 1;
+  load t`), so its `is_unconstrained` test was not a guard (`rule 7`; the
+  trace now names the op): 451k calls, every one returning at once. tokio
+  exact 1.0989x -> 1.0896x; the other seven popular crates equal to the
+  instruction, held-out within 20k (blind-sig -19k). Stanza `partslotgep`;
+  `docs/history/2026-12-25-tokio-undefmemset.md` §18.
 - `PLIRON_A64_TLSOUT` (default on since 2026-12-25, `=0` off; vendored
   aarch64, `ElfTlsGetAddrOut`) — the ELF TLSDESC sequence adds the thread pointer
   into a free register, not x0 (a TLS address live past a call took a

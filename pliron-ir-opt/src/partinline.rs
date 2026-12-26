@@ -655,6 +655,12 @@ fn slot_rule() -> bool {
     crate::env_is("PLIRON_PARTINLINE_SLOT", "1")
 }
 
+/// `PLIRON_PARTINLINE_SLOTGEP=1` (opt-in): the slot rule also keys
+/// constant-offset `gep`s of the callee's allocas.
+fn slotgep_rule() -> bool {
+    crate::env_is("PLIRON_PARTINLINE_SLOTGEP", "1")
+}
+
 fn guard_of_multi(ctx: &Context, st: &State, f: Ptr<Operation>) -> Option<Guard> {
     let bs = blocks(ctx, f);
     let Some(&entry) = bs.first() else { return None };
@@ -677,30 +683,54 @@ fn guard_of_multi(ctx: &Context, st: &State, f: Ptr<Operation>) -> Option<Guard>
     // either). Any other use of such an alloca is not a known operand and
     // refuses the guard; the allocas themselves are never copied.
     let slot_on = slot_rule();
-    let mut own: FxHashSet<Value> = FxHashSet::default();
-    let mut slots: FxHashMap<Value, Value> = FxHashMap::default();
+    // `PLIRON_PARTINLINE_SLOTGEP`: a constant-offset `gep` of such an
+    // alloca is a slot too, keyed by (alloca, byte offset): tokio's
+    // `RestoreOnPending` drop glue copies its 2-byte `Budget` into a temp
+    // before sroa (`store tag, t; store v, gep t, 1; load t; load gep t,
+    // 1`). A store drops every entry of its alloca that it overlaps.
+    let slotgep_on = slot_on && slotgep_rule();
+    // Pointer -> (alloca, byte offset).
+    let mut own: FxHashMap<Value, (Value, i64)> = FxHashMap::default();
+    // (alloca, offset) -> (size, stored value).
+    let mut slots: FxHashMap<(Value, i64), (u64, Value)> = FxHashMap::default();
 
     for _ in 0..MAX_WALK_BLOCKS {
         let os = ops(ctx, b);
         let Some((&t, rest)) = os.split_last() else { return nog(100) };
         for &o in rest {
             if slot_on && Operation::get_op::<AllocaOp>(o, ctx).is_some() {
-                own.insert(o.deref(ctx).get_result(ctx, 0));
+                let r = o.deref(ctx).get_result(ctx, 0);
+                own.insert(r, (r, 0));
+                continue;
+            }
+            if slotgep_on
+                && Operation::is_op::<GetElementPtrOp>(o, ctx)
+                && let Some(&(base, off)) = own.get(&o.deref(ctx).get_operand(ctx, 0))
+                && let Some(k) = crate::sroa::gep_offset(ctx, st, o)
+            {
+                own.insert(o.deref(ctx).get_result(ctx, 0), (base, off.wrapping_add(k)));
                 continue;
             }
             if slot_on && Operation::is_op::<StoreOp>(o, ctx) {
                 let val = o.deref(ctx).get_operand(ctx, 0);
                 let ptr = o.deref(ctx).get_operand(ctx, 1);
-                if st.volatile.contains(o) || !own.contains(&ptr) || !ok(&val, &known) {
+                let Some(&(base, off)) = own.get(&ptr) else { return nog(10) };
+                if st.volatile.contains(o) || !ok(&val, &known) {
                     return nog(10);
                 }
-                slots.insert(ptr, val);
+                let sz = crate::types::size_align(ctx, val.get_type(ctx)).0;
+                if slotgep_on {
+                    let end = off.saturating_add(sz as i64);
+                    slots.retain(|&(b, o2), &mut (s2, _)| b != base || o2 >= end || o2.saturating_add(s2 as i64) <= off);
+                }
+                slots.insert((base, off), (sz, val));
                 continue;
             }
             if slot_on
                 && Operation::get_op::<LoadOp>(o, ctx).is_some()
                 && !st.volatile.contains(o)
-                && let Some(&val) = slots.get(&o.deref(ctx).get_operand(ctx, 0))
+                && let Some(&key) = own.get(&o.deref(ctx).get_operand(ctx, 0))
+                && let Some(&(_, val)) = slots.get(&key)
             {
                 let r = o.deref(ctx).get_result(ctx, 0);
                 if r.get_type(ctx) != val.get_type(ctx) {
@@ -722,6 +752,10 @@ fn guard_of_multi(ctx: &Context, st: &State, f: Ptr<Operation>) -> Option<Guard>
                 return nog(1);
             }
             if !o.deref(ctx).operands(ctx).all(|v| ok(&v, &known)) {
+                if pliron_cfg::tracing_on() {
+                    use pliron::printable::Printable;
+                    tracing::trace!(target: "pliron::partinline", "rule 7 at {}", o.disp(ctx));
+                }
                 return nog(7);
             }
             scanned_ops += 1;
