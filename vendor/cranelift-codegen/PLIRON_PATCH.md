@@ -5903,3 +5903,17 @@ and stores of a slot are untouched (they fold `[sp, #off]`). Test
 `pliron-clif-opt/tests/aarch64_remat_saddr_idx.rs`. Default on for an AArch64
 build since 2026-12-25 (`pliron_aarch64_knob`; `=0` off, `=1` any target):
 zstd exact 1.1245x -> 1.1207x.
+
+## x86-64 `and`/`blsr` ZF flag-fusion (2026-12-25, `PLIRON_X64_ANDZF`)
+
+`isa/x64/inst.isle` (`x64_and_raw`, `x64_and_with_flags_paired`,
+`x64_blsr_with_flags_paired`, `is_nonzero` rules 7–10),
+`isa/x64/lower/isle.rs` (`pliron_x64_andzf_ok`). When a 32/64-bit `band`
+(including BMI1 `blsr`, HD §2-1 / §5-2) is both tested against zero and used
+again in the same block (e.g. `while (x &= x - 1) != 0`), emit `blsr` or
+`and` directly as the ZF flag producer with
+`produces_flags_opportunistic_def` so the separate value def is skipped and
+no redundant `test` (or dead `lea -1`) is emitted. Narrow `i8`/`i16` forms
+are excluded because widened `andl`/`blsrl` can reflect dirty upper bits in
+ZF. Single-use `band` values stay on `is_nonzero_band` (`test`/`bt`). Test
+`pliron-clif-opt/tests/x64_andzf.rs`. Opt-in (`PLIRON_X64_ANDZF=1`).

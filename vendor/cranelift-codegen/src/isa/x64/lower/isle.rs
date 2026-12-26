@@ -1024,6 +1024,23 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON
     }
 
+    /// PLIRON (`PLIRON_X64_ANDZF=1`, opt-in; HD §2-1 / §5-2): true when
+    /// `band_val` is defined in the current block and has another use
+    /// besides the zero-test, so `and`/`blsr` can set ZF directly via
+    /// `produces_flags_opportunistic_def` instead of emitting a redundant
+    /// `test` alongside the `and`/`blsr`.
+    #[inline]
+    fn pliron_x64_andzf_ok(&mut self, val: Value) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_ANDZF").is_ok_and(|v| v == "1")
+        });
+        if !*ON || !self.lower_ctx.value_has_multiple_uses(val) {
+            return false;
+        }
+        let cur = self.lower_ctx.cur_inst_block();
+        cur.is_some() && self.lower_ctx.value_def_block(val) == cur
+    }
+
     /// pliron: `PLIRON_X64_IMULEA=1` `imul` → `lea` for odd small
     /// multipliers — see `mul_lea_shift` below.
     fn pliron_mul_lea_d(&mut self, c: u64) -> Option<u8> {

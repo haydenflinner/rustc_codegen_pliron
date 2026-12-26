@@ -2535,6 +2535,27 @@
 (rule (x64_mul8_with_flags_paired signed src1 src2)
       (asm_produce_flags (x64_mul8_raw signed src1 src2)))
 
+;; Helper for emitting raw `and` instructions.
+;; PLIRON (`PLIRON_X64_ANDZF`): used by `x64_and_with_flags_paired` so `and`
+;; can satisfy an adjacent zero-test via ZF without a redundant `test`.
+(decl x64_and_raw (Type Gpr GprMemImm) AssemblerOutputs)
+(rule 5 (x64_and_raw $I64 src1 src2)
+      (if-let imm8 (pliron_pos_simm8 src2))
+      (x64_andl_mi_sxb_raw src1 imm8))
+(rule 4 (x64_and_raw $I64 src1 src2)
+      (if-let imm32 (pliron_pos_simm32 src2))
+      (x64_andl_mi_raw src1 imm32))
+(rule 3 (x64_and_raw $I32 src1 (is_simm8 src2))   (x64_andl_mi_sxb_raw src1 src2))
+(rule 3 (x64_and_raw $I64 src1 (is_simm8 src2))   (x64_andq_mi_sxb_raw src1 src2))
+(rule 2 (x64_and_raw $I32 src1 (is_imm32 src2))   (x64_andl_mi_raw src1 src2))
+(rule 2 (x64_and_raw $I64 src1 (is_simm32 src2))  (x64_andq_mi_sxl_raw src1 src2))
+(rule 0 (x64_and_raw ty @ $I32 src1 (is_gpr_mem src2)) (x64_andl_rm_raw src1 (gpr_mem_32_for_ty ty src2)))
+(rule 0 (x64_and_raw ty @ $I64 src1 (is_gpr_mem src2)) (x64_andq_rm_raw src1 (gpr_mem_64_for_ty ty src2)))
+
+(decl x64_and_with_flags_paired (Type Gpr GprMemImm) ProducesFlags)
+(rule (x64_and_with_flags_paired ty src1 src2)
+      (asm_produce_flags (x64_and_raw ty src1 src2)))
+
 ;; Helper for emitting `and` instructions.
 (decl x64_and (Type Gpr GprMemImm) Gpr)
 
@@ -3696,6 +3717,12 @@
 (rule (x64_blsr ty @ $I32 src) (x64_blsrl_vm (gpr_mem_32_for_ty ty src)))
 (rule (x64_blsr ty @ $I64 src) (x64_blsrq_vm (gpr_mem_64_for_ty ty src)))
 
+;; PLIRON (`PLIRON_X64_ANDZF`, HD §2-1 / §5-2): `blsr` sets ZF iff its
+;; result is zero (`i32`/`i64` only, so no dirty high bits).
+(decl x64_blsr_with_flags_paired (Type GprMem) ProducesFlags)
+(rule (x64_blsr_with_flags_paired ty @ $I32 src) (asm_produce_flags (x64_blsrl_vm_raw (gpr_mem_32_for_ty ty src))))
+(rule (x64_blsr_with_flags_paired ty @ $I64 src) (asm_produce_flags (x64_blsrq_vm_raw (gpr_mem_64_for_ty ty src))))
+
 ;; Helper for creating `bt` instructions.
 (decl x64_bt (Type GprMem Gpr) ProducesFlags)
 (rule (x64_bt ty @ $I16 src1 src2) (x64_btw_mr (gpr_mem_16_for_ty ty src1) src2))
@@ -4402,6 +4429,41 @@
 (rule 2 (is_nonzero (uextend _ (vany_true _ vec))) (is_vany_true vec))
 (rule 2 (is_nonzero (band _ a @ (value_type (ty_int (fits_in_64 ty))) b))
       (is_nonzero_band ty a b))
+
+;; PLIRON (`PLIRON_X64_ANDZF=1`, opt-in; HD §2-1 / §5-2): when a 32/64-bit
+;; `band` result is both tested against zero and used again in the same
+;; block (e.g. Kernighan/parity loop `while (x &= x - 1) != 0`), emit `blsr`
+;; or `and` as the flag producer with `produces_flags_opportunistic_def` so
+;; the value def is skipped and no redundant `test` (or dead `lea`) is
+;; emitted. Restricted to `i32`/`i64` because narrow `andl`/`blsrl` can
+;; read dirty upper bits into ZF.
+(decl pure pliron_x64_andzf_ok (Value) bool)
+(extern constructor pliron_x64_andzf_ok pliron_x64_andzf_ok)
+
+(rule 25 (is_nonzero band_val @ (band _ x @ (value_type (ty_32_or_64 ty)) y))
+      (if-let true (has_bmi1))
+      (if-let true (pliron_x64_andzf_ok band_val))
+      (if-let x (val_minus_one y))
+      (CondResult.CC
+        (produces_flags_opportunistic_def (x64_blsr_with_flags_paired ty x) band_val)
+        (CC.NZ)))
+(rule 24 (is_nonzero band_val @ (band _ y @ (value_type (ty_32_or_64 ty)) x))
+      (if-let true (has_bmi1))
+      (if-let true (pliron_x64_andzf_ok band_val))
+      (if-let x (val_minus_one y))
+      (CondResult.CC
+        (produces_flags_opportunistic_def (x64_blsr_with_flags_paired ty x) band_val)
+        (CC.NZ)))
+(rule 23 (is_nonzero band_val @ (band _ (simm32_from_value a) b @ (value_type (ty_32_or_64 ty))))
+      (if-let true (pliron_x64_andzf_ok band_val))
+      (CondResult.CC
+        (produces_flags_opportunistic_def (x64_and_with_flags_paired ty b a) band_val)
+        (CC.NZ)))
+(rule 22 (is_nonzero band_val @ (band _ a @ (value_type (ty_32_or_64 ty)) b))
+      (if-let true (pliron_x64_andzf_ok band_val))
+      (CondResult.CC
+        (produces_flags_opportunistic_def (x64_and_with_flags_paired ty a b) band_val)
+        (CC.NZ)))
 
 ;; Using the flags output of `uadd_overflow`, `usub_overflow`, `sadd_overflow`
 ;; or `ssub_overflow` can produce a `CC` and give an opportunistic def of the
