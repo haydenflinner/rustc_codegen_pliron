@@ -437,6 +437,19 @@ pub const DEFAULT_ON: &[&str] = &[
     // rayon -16, tokio -10, blake3 +1, rest 0 (9/9 exact checksums).
     // Off switch: `PLIRON_CMPPARAM_RECONST=0`.
     "PLIRON_CMPPARAM_RECONST",
+    // 2026-12-26 (`docs/history/2026-12-26-csv-x64-visit-map.md`):
+    // `PLIRON_SELORD_BSWAP`: evaluate `iadd`/`isub` of `0/1` bools in
+    // `clifpeep::eval_cmp` and unwrap `bswap` under `icmp eq/ne` (with
+    // `CmpReuse::eq_k` reusing dominating compares by constant bits so
+    // `edgeknown::retests` drops duplicate `memcmpk` checks).
+    // `PLIRON_ICMPK_KEEP_SHARED`: in `post_sweep`, keep multi-use `isub`
+    // under `icmp eq/ne (isub a, b), c` when `c != 0` instead of fanning
+    // out into N `iadd(a, -c)` instructions.
+    // 9-crate x86-64 sweep: csv -1,942,739 (-0.39%, -64 B, 1.0369x -> 1.0329x),
+    // total -1,940,795 Ir, -608 B .text (9/9 exact checksums).
+    // Off switches: `PLIRON_SELORD_BSWAP=0`, `PLIRON_ICMPK_KEEP_SHARED=0`.
+    "PLIRON_SELORD_BSWAP",
+    "PLIRON_ICMPK_KEEP_SHARED",
     // 2026-12-26 (HD §5-3 / §5-4): recognize guarded `ctz`/`clz` loops
     // (pre-tested, rotated, and pre-shifted rotated `clz`), placed before
     // `indvars`/`licm` so `x << 1` is not pipelined into chained `imul 2`
