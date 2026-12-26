@@ -359,6 +359,9 @@ and weak, four threads, checked against stock rustc with the knob off and
 on and LSE off and on; on an aarch64 host the `-lse` object's `drop_ref`
 must have an `ldaxr` and no x24-x28 (fails with the knob off).
 
+Default on (`=0` off) in the next commit: the vendored read is `!= "0"`,
+named in the `DEFAULT_ON` doc comment.
+
 Measured on the way and not taken:
 
 - `PLIRON_INLINE_LEAN=16` on aarch64 (the drop glue tokio calls where LLVM

@@ -1106,7 +1106,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   so it is still a non-leaf); the other popular crates are equal and the
   held-out `.text` is byte-identical. Stanza `a64isb`;
   `docs/history/2026-12-25-tokio-undefmemset.md` §14.
-- `PLIRON_A64_ATOMFREE=1` (opt-in, 2026-12-25; vendored aarch64) — the
+- `PLIRON_A64_ATOMFREE` (default on since 2026-12-25, `=0` off; vendored
+  aarch64) — the
   LL/SC atomic loops (`AtomicRMWLoop`/`AtomicCASLoop`: every atomic RMW
   and compare-exchange without LSE, so aarch64 Linux by default) take
   allocated registers instead of upstream's fixed callee-saved x24-x28.

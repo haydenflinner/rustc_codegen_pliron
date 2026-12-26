@@ -441,12 +441,12 @@ fn pairmemarg_operands(pairmemarg: &mut PairAMode, collector: &mut impl OperandV
     }
 }
 
-/// PLIRON: `PLIRON_A64_ATOMFREE=1` (opt-in): the LL/SC loop
+/// PLIRON: `PLIRON_A64_ATOMFREE` (default on, `=0` off): the LL/SC loop
 /// pseudo-instructions `AtomicRMWLoop` and `AtomicCASLoop` take allocated
 /// registers instead of the fixed callee-saved x24-x28.
 pub(crate) fn pliron_a64_atomfree() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_A64_ATOMFREE").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("PLIRON_A64_ATOMFREE").as_deref() != Ok("0"))
 }
 
 fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {

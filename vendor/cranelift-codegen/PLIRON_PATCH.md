@@ -5884,3 +5884,5 @@ defs, which is what the loop needs (`stlxr`'s status register must not be its
 data or address register; the address and operand must survive a retry). The
 128-bit loops keep their fixed registers (`casp` needs pairs). Stanza
 `a64atomfree` (`-Ctarget-feature=-lse` on an aarch64 host).
+Default on since 2026-12-25 (`PLIRON_A64_ATOMFREE=0` off): tokio exact
+1.1737x -> 1.1113x, the other popular crates equal.
