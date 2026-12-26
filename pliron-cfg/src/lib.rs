@@ -164,6 +164,15 @@ pub const DEFAULT_ON: &[&str] = &[
     // zstd -0.02M). Off switches: `=0` (`PLIRON_INLINE_DROPLIM=64` prior cap).
     "PLIRON_X64_ATOMIC_ORDER",
     "PLIRON_MASK01_NICHE",
+    // 2026-12-26 (`docs/history/2026-12-26-wasm-simd.md`): recognize `cparm`-
+    // collapsed `base + iv` exit tests in `loopidiom::count` / `trips_ptr` /
+    // `loopvec` so loops where `cparm` dropped a stepped pointer param in
+    // favor of a 0-based byte-offset IV still vectorize. wasm32 SIMD
+    // `k_sum_u32` 2.29x -> 0.27x, `k_dot_i32` 2.18x -> 0.26x (geomean
+    // 0.734x -> 0.606x, 0 mismatches), smoke+std 8,581 fns 0 bad under
+    // `PLIRON_VERIFY=full`, native `arrow` clean. Test `base_inv_count_vectorizes`.
+    // Off switch: `PLIRON_COUNT_BASEINV=0`.
+    "PLIRON_COUNT_BASEINV",
     // 2026-12-26 (`docs/history/2026-12-26-zstd.md`): extend AArch64 writeback
     // lowering (`try_postindex`) to pre-indexed `[base + wb]` loads/stores
     // paired with `base + wb` (`ldr`/`str [rn, #simm9]!`, rejecting self-store
