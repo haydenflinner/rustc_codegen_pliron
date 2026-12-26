@@ -1646,14 +1646,15 @@ pub fn kill(
     kill_inner(av, r, o, ty, ms, own_roots, iso, ncc, invs, cur, invreg, rpar, None);
 }
 
-/// `PLIRON_LOADFWD_STOPALT=1` (opt-in): in `kill_inner` / `kill_st`, compare
-/// an `ofrozen`/`sstops` stop pointer and a plain (or sibling stop) location
-/// through their `na0` plain base+offset (`n0`) when both resolve to the same
-/// base root, instead of wiping the whole availability map as cross-root
-/// may-alias (rustc's `small_sort_network` stores through `ofrozen` derived
-/// element pointers `v17+32`, wiping sibling slots `v17+0..28`).
+/// `PLIRON_LOADFWD_STOPALT` (default on since 2026-12-26; `=0` off): in
+/// `kill_inner` / `kill_st`, compare an `ofrozen`/`sstops` stop pointer and a
+/// plain (or sibling stop) location through their `na0` plain base+offset
+/// (`n0`) when both resolve to the same base root, instead of wiping the whole
+/// availability map as cross-root may-alias (rustc's `small_sort_network`
+/// stores through `ofrozen` derived element pointers `v17+32`, wiping sibling
+/// slots `v17+0..28`).
 static STOPALT: pliron_cfg::EnvMemo<bool> =
-    pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOADFWD_STOPALT", "1"));
+    pliron_cfg::EnvMemo::new(|| pliron_cfg::pass_enabled("PLIRON_LOADFWD_STOPALT"));
 
 #[inline]
 fn disjoint_bytes(o1: i64, w1: i64, o2: i64, w2: i64) -> bool {

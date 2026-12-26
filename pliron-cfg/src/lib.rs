@@ -159,6 +159,18 @@ pub const DEFAULT_ON: &[&str] = &[
     // 10/10 popular crates equal checksums and flat or better. Test
     // `loadfwd_extsrc.rs`. Off switch: `PLIRON_LOADFWD_EXTSRC=0`.
     "PLIRON_LOADFWD_EXTSRC",
+    // 2026-12-26: `PLIRON_LOADFWD_STOPALT` compares an `ofrozen`/`sstops` stop
+    // pointer and a plain (or sibling stop) location through their `na0` plain
+    // base+offset (`n0`) inside `kill_inner_alt` and `kill_st` when both
+    // resolve to the same base root, instead of wiping the availability map as
+    // cross-root may-alias. Fixes `small_sort_network<u32>` (wasm 1,755 ops /
+    // 103 loads / 99 stores -> 1,371 / 31 / 27 vs LLVM 1,261 / 30 / 28;
+    // `wasmreal` -912 B, `real.mjs` 1.185x -> 1.170x; `wasmbench` 98,442 ->
+    // 97,532 B = -1,029 B under LLVM, 16-kernel geomean 0.879x). Validated on
+    // smoke (4,634) + std (3,755) + clcg (36,745) = 45,134 fns under
+    // `PLIRON_VERIFY=full --check` (0 failures, 0 diffs) plus adversarial
+    // unit tests and full gate. Off switch: `PLIRON_LOADFWD_STOPALT=0`.
+    "PLIRON_LOADFWD_STOPALT",
     // 2026-12-26 (HD §5-3 / §5-4): recognize guarded `ctz`/`clz` loops
     // (pre-tested, rotated, and pre-shifted rotated `clz`), placed before
     // `indvars`/`licm` so `x << 1` is not pipelined into chained `imul 2`
