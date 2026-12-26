@@ -6120,5 +6120,8 @@ whose tied operand is the mask (`rd == c`), forcing a back-edge
 accumulators (and a mask copy when a mask drives multiple selects). Under
 `PLIRON_A64_BITBIF=1`, `bitselect(c, x, y)` lowers to `bif(rd=x, rn=y, rm=c)`
 or `bit(rd=y, rn=x, rm=c)` whenever an arm is a loop-carried block parameter
-updated in place or a single-use arm with a multi-use mask. Opt-in. Test
-`pliron-clif-opt/tests/aarch64_bitbif.rs`.
+updated in place or a single-use arm with a multi-use mask. Test
+`pliron-clif-opt/tests/aarch64_bitbif.rs`. Default on since 2026-12-26
+(`PLIRON_A64_BITBIF=0` off): arrow exact `1.0827x -> 1.0709x` (`-1.65M`
+across `Sum`/`Min`/`Max` nullable lanes), 9/9 popular crates flat or better,
+checksums equal.

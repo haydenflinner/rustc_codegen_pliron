@@ -52,11 +52,6 @@ block2(v11: f64x2):
 }";
 
 fn compile_code(clif: &str) -> (String, Vec<u8>) {
-    if std::env::var_os("PLIRON_A64_BITBIF").is_none() {
-        // SAFETY: `PLIRON_A64_BITBIF=0` overrides this to verify the test
-        // fails without the transform.
-        unsafe { std::env::set_var("PLIRON_A64_BITBIF", "1"); }
-    }
     let mut b = settings::builder();
     b.set("opt_level", "speed").unwrap();
     let isa = cranelift_codegen::isa::lookup_by_name("aarch64-apple-darwin")

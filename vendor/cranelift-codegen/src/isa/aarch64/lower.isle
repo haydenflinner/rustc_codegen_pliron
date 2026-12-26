@@ -3451,9 +3451,10 @@
             (res_hi Reg (orr $I64 tmp1_hi tmp2_hi)))
         (value_regs res_lo res_hi)))
 
-;; PLIRON (`PLIRON_A64_BITBIF`, opt-in): prefer `bif`/`bit` over `bsl` when
-;; tying `rd` to the true (`x`) or false (`y`) arm avoids a vector `mov`
-;; (loop-carried accumulator updates or multi-use masks with a single-use arm).
+;; PLIRON (`PLIRON_A64_BITBIF`, default on since 2026-12-26, `=0` off): prefer
+;; `bif`/`bit` over `bsl` when tying `rd` to the true (`x`) or false (`y`) arm
+;; avoids a vector `mov` (loop-carried accumulator updates or multi-use masks
+;; with a single-use arm).
 (decl pure pliron_a64_bitbif () bool)
 (extern constructor pliron_a64_bitbif pliron_a64_bitbif)
 (decl pure pliron_is_loop_param_update (Value) bool)
