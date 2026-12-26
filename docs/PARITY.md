@@ -188,6 +188,19 @@ rebuilt in the same harness for the comparison:
   locals `+7.6 KB`, structured control flow `+4.4 KB`, with LLVM's padded
   relocations `-3.4 KB` in our favour. Data `+1.6 KB` is the `-Zbuild-std` panic
   paths, a property of the measurement.
+- **wasm32 `+simd128` (`1138cac3`, 2026-12-26 — [`history/2026-12-26-wasm-simd.md`](history/2026-12-26-wasm-simd.md))**:
+  `tests/wasm/bench.sh --simd` (22 kernels, V8 TurboFan, 0 mismatches) moved from
+  `0.734x` (`26,439 B`, `2.533x`) to **`0.564x`** (**`23,280 B`**, **`2.231x`**
+  vs stock `10,437 B`) via four general default-on transforms:
+  `PLIRON_COUNT_BASEINV` (`k_sum_u32 2.29x -> 0.27x`, `k_dot_i32 2.18x -> 0.35x`),
+  `PLIRON_VEC_GATHER_COST` (`k_matmul64 1.37x -> 1.26x`, `120v -> 0v`, `-1,169 B`),
+  `PLIRON_IFCONV_CASCADE` + `PLIRON_VEC_FOR` (`k_split_ws 2.09x -> 0.34x`, `0v -> 59v`),
+  and `PLIRON_PUNROLL_NO_VECEPI` + `PLIRON_VEC_WASM_BIGU2` (`-3,606 B` at flat speed;
+  global `PLIRON_VEC_WASM_UNROLL` stays opt-in because V8 needs `U>=2` on tight 1-op loops).
+  All 11 LLVM-vectorized kernels are now vectorized and beat LLVM (`0.16x–0.93x`);
+  `35.4%` (`4,170 B`) of the remaining SIMD code-section delta is dead `core::panicking`/`fmt`/`Chars::count`
+  kept alive by 3 bounds checks in scalar `k_matmul64`/`k_sort_small`. Scalar `bench/wasm/run.sh`
+  remains **`0.897x`** (`wasmbench.wasm` `97,539 B` vs LLVM `98,561 B`, `0.9896x`).
 - **`dsa` large-workspace memory (`ae6f1aef`+retune, `big-vps` x86-64, default config,
   no env vars — `history/2026-12-21-chunked-partitioning-rollout.md`)**:
   `PLIRON_CHUNK` default-on. **`literate-eval-gen` `2,015.2 MB` = `0.930x` stock LLVM
