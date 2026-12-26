@@ -812,7 +812,7 @@ column; instructions take the minimum over rounds.
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
 | ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x (1.130x at `e3c71e43`, 1.125x♭, 1.121x♭, 1.123x♭, **1.123x**‡‡) |
 | image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, **0.976x**‡, see §, ¶) | **1.045x** (**1.026x**\*, **0.992x**\*\*, **0.980x**\*\*\*, **0.976x**\*\*\*\*, **0.974x**†, **0.972x**‡, **0.968x**§, **0.942x**¶, 0.963x‖, **0.950x**‡‡) |
-| arrow (polars slot) | 1.355x (**1.132x**⋄) | 1.010x (**0.942x**⋄) | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, 1.267x‖, 1.175x⋄, 1.095x⋄, **1.091x**‡‡) |
+| arrow (polars slot) | 1.355x (1.132x⋄, **1.058x**❖) | 1.010x (0.942x⋄, **0.905x**❖) | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, 1.267x‖, 1.175x⋄, 1.095x⋄, 1.091x‡‡, **1.0325x**❖) |
 | csv | 1.093x | 0.984x | 1.097x (**1.036x**‡‡) |
 | sha2 | 1.511x | 1.016x | 1.250x |
 | httparse | 1.173x (**1.016x**✦) | 0.943x (**0.768x**✦) | 1.187x (**1.028x**✦) |
@@ -1041,6 +1041,30 @@ size-diff fns and 10/10 checksums equal; `smoke`+`std` 8,581 fns 0 bad under
 `Sum`'s unrolled 32-iter inner loop +3.5M, `memchr` Rabin-Karp +3.1M,
 `take_native` +1.8M each, `count_ones` +1.7M, `cast i64->f64` +1.6M,
 `filter_bits_compress` +1.4M; no single genus dominates).
+
+❖ 2026-12-26 (`docs/history/2026-12-26-arrow-round2.md`): five general compiler
+genera closed 64% of arrow's remaining exact gap (**1.0903x -> 1.0325x**,
+151.84M -> 143.81M vs LLVM 139.27M; macOS **1.0583x** instr, **0.9051x** cycles,
+**0.9724x** wall), all landed opt-in with must-fail-off tests then flipped
+default-on: (1) `PLIRON_A64_ADDLSL1` — fold non-constant `x +/- (y + y)` (after
+egraph canonicalizes `y << 1`) to `add`/`sub ..., lsl #1` (-1.05M in
+`searcher_kind_neon`); (2) `PLIRON_A64_BITBIF` — emit `bit`/`bif` instead of
+`bsl` for vector `bitselect` loop-accumulator updates and multi-use masks
+(-1.65M across `Sum`/`Min`/`Max`); (3) `PLIRON_LATCH_EQ_INV` (`context.rs`) —
+shift header pre-bump `icmp eq/ne(x, end)` against loop-invariant bounds
+(dominating value, constant, or loop-invariant header param) when `x` dies at
+`x +/- K`, unlocking post-index `ldr q, [x], #K` and dropping pointer `mov`s
+(-3.35M: `Sum` 6.89M -> 5.67M, `Min`/`Max` 9.67M -> 8.60M each, **-2.57M below
+LLVM**); (4) `PLIRON_SLP_WIDEN2` (`slp.rs`) — pack 32-byte widening store groups
+(`16x i16`, `8x i32`, `4x i64`) from 128-bit narrow trees including
+`popcnt.i8x16` + non-escaping stack-slot reachability (`UnalignedBitChunk::count_ones`
+1.74M -> 74k, **-1.67M**, 23.6× faster; `image` -0.48M); (5)
+`PLIRON_BAND_NEGBOOL` (`opts/pliron.isle`) — non-subsuming `x & -cond ->
+select(cond, x, 0)` (-0.31M in `filter_bits_compress`). 9/9 popular crates flat
+or better, checksums equal, `smoke`+`std` 8,581 fns 0 bad under
+`PLIRON_VERIFY=full`. Remaining +4.53M is `searcher_kind_neon`'s `both_in`
+back-edge (+1.39M, irreducible if rotated in IR), `Sum`'s unrolled 32-iter inner
+loop (+1.64M), and `filter_bits_compress`'s 5-reg `mov` cycle (+0.77M).
 
 ✦ 2026-12-26 (`docs/history/2026-12-26-httparse.md`): five general compiler
 genera closed 85.2% of httparse's exact gap (**1.1914x -> 1.0283x**, 119.62M ->
