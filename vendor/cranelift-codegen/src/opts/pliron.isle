@@ -507,6 +507,23 @@
       (if-let c (pliron_bool_mask_cond ty m))
       (select ty c x y))
 
+;;;; PLIRON (`PLIRON_BAND_NEGBOOL`, opt-in):
+;; Branchless zero-or-value mask `x & -cond` -> `select(cond, x, 0)` when
+;; `cond` is a 0/1 `icmp` (`pliron_bool_mask_cond`). Lowers to `cmp/tst; csel`
+;; instead of `cmp; cset; neg; and` (e.g. arrow's `filter_bits_compress`).
+;; Non-subsuming so `PLIRON_XORSEL` still sees `band` in the eclass.
+(decl pure pliron_band_negbool_on () bool)
+(extern constructor pliron_band_negbool_on pliron_band_negbool_on)
+
+(rule (simplify (band (and (fits_in_64 ty) (ty_int _)) x m))
+      (if-let true (pliron_band_negbool_on))
+      (if-let c (pliron_bool_mask_cond ty m))
+      (select ty c x (iconst_u ty 0)))
+(rule (simplify (band (and (fits_in_64 ty) (ty_int _)) m x))
+      (if-let true (pliron_band_negbool_on))
+      (if-let c (pliron_bool_mask_cond ty m))
+      (select ty c x (iconst_u ty 0)))
+
 ;;;; PLIRON (`PLIRON_ROTVAR`, default on since 2026-12-26, `=0` off; HD §2-11):
 ;; Variable rotate recognition `(x << s) | (x >>u (W - s)) -> rotl(x, s)`
 ;; (and `isub 0, s` / `ineg s`, commuted `bor`, and `rotr` mirror).

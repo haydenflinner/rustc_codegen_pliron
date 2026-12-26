@@ -6146,3 +6146,15 @@ across `Sum`/`Min`/`Max` nullable lanes, `Min`/`Max` now `-2.57M` below LLVM),
 9/9 popular crates flat or better (`blake3` 0 changed fns, `ripgrep` 0 hot
 regressions), checksums equal, smoke+std 8,581 fns 0 bad under
 `PLIRON_VERIFY=full`.
+
+### `PLIRON_BAND_NEGBOOL`: fold `x & -cond` into `select(cond, x, 0)`
+
+`opts/pliron.isle` (`pliron_band_negbool_on` + 2 non-subsuming `band` rules
+reusing `pliron_bool_mask_cond`), `opts.rs` (`pliron_band_negbool_on`).
+Branchless zero-or-value masks `x & -(cond as T)` (e.g. bit-compress loops
+like arrow's `filter_bits_compress`) lowered to `cmp; cset; neg; and` (4 insns)
+instead of `cmp/tst; csel` (2 insns). Under `PLIRON_BAND_NEGBOOL=1` (keyed in
+`stepcache.rs::VENDOR_KNOBS`), `band(x, m)` where `m` is `ineg(uextend(icmp))`,
+`ineg(icmp)` (`i8`), or `bmask(icmp)` rewrites non-subsumingly to
+`select(c, x, 0)` (preserving `PLIRON_XORSEL`'s `band` match in the eclass).
+Opt-in. Test `pliron-clif-opt/tests/band_negbool.rs`.
