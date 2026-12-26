@@ -1007,6 +1007,19 @@ pub struct State {
     /// own adopt, and on 2026-12-25 a caller that adopted outside skipped
     /// them (tier-on objects no longer equal to tier-off ones).
     pub facts_adopted: bool,
+    /// Survivor-aware per-CGU copy dedup (`PLIRON_XDEDUP`): candidate symbol
+    /// -> `None` (crate-owned, export directly as `Hidden`) or `Some(alias)`
+    /// (upstream-primitive, owner keeps `Local` and emits hidden `alias`).
+    /// Candidates stay `Linkage::Local` through stage A with their ABI and
+    /// parameter specialization frozen (`spec`, `sret2reg`, `deadarg`,
+    /// `tailcc`, `scan_avx2_wide`).
+    pub xdedup_cands: SymMap<Option<String>>,
+    /// Pre-`iropt_head` signature hashes for `xdedup_cands`, checked at
+    /// `facts_build` so any unguarded stage-A ABI rewrite fails loudly.
+    pub xdedup_pre_sig: SymMap<u64>,
+    /// Populated at stage B on non-owners of aliased `xdedup_cands`: maps
+    /// the IR symbol to the crate-disambiguated symbol `lower.rs` imports.
+    pub xdedup_import_alias: SymMap<String>,
 }
 
 impl State {
@@ -1144,6 +1157,9 @@ impl State {
         self.xcgu_extra = Default::default();
         self.xcgu_made = Default::default();
         self.xcrate_body = Default::default();
+        self.xdedup_cands = Default::default();
+        self.xdedup_pre_sig = Default::default();
+        self.xdedup_import_alias = Default::default();
         self.dead_unopt = Default::default();
         self.dead_unopt_ops = Default::default();
         self.expect = Default::default();
@@ -1299,6 +1315,12 @@ struct CguFacts {
     /// Union of per-copy writefx dirty masks (`u64::MAX` poison for a copy
     /// without a summary: a param any copy may write is dirty).
     writefx: FxHashMap<CopyKey, u64>,
+    /// `PLIRON_XDEDUP`: candidate symbols that survived stage A as live
+    /// bodies (not in `dead_fns` or `dead_unopt`) in this CGU.
+    xdedup_live: FxHashSet<String>,
+    /// `PLIRON_XDEDUP`: canonical signature hash of each `xdedup_live` symbol
+    /// at the end of stage A, verified identical across all surviving holders.
+    xdedup_sigs: FxHashMap<String, u64>,
 }
 
 /// Process-global callee-contract facts merged across codegen units
@@ -1390,6 +1412,10 @@ impl CguFacts {
         for (s, &m) in &other.writefx {
             *self.writefx.entry(s.clone()).or_insert(0) |= m;
         }
+        self.xdedup_live.extend(other.xdedup_live.iter().cloned());
+        for (s, &sig) in &other.xdedup_sigs {
+            self.xdedup_sigs.entry(s.clone()).or_insert(sig);
+        }
         for (m, o) in [
             (&mut self.nowrite_strict, &other.nowrite_strict),
             (&mut self.nowrite_relaxed, &other.nowrite_relaxed),
@@ -1444,7 +1470,7 @@ impl State {
     /// Serial-codegen form of the xfacts merge: publish under a fresh
     /// ordinal, then adopt every earlier ordinal — the prefix semantics
     /// the parallel path reproduces with explicit ordinals.
-    pub fn share_facts(&mut self, ctx: &Context) {
+    pub fn share_facts(&mut self, ctx: &mut Context) {
         let mut g = GLOBAL_FACTS.lock().unwrap_or_else(|e| e.into_inner());
         let ord = g.next_ord;
         g.next_ord += 1;
@@ -1468,6 +1494,75 @@ impl State {
         GLOBAL_FACTS.lock().unwrap_or_else(|e| e.into_inner()).publishes
     }
 
+    /// Canonical hash of the ABI-relevant parts of `FuncInfo` for
+    /// `PLIRON_XDEDUP` freeze verification.
+    pub fn xdedup_sig_hash(ctx: &Context, f: &FuncInfo) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        f.ty.disp(ctx).to_string().hash(&mut h);
+        let ext_tag = |e: ArgExt| -> (u8, u32) {
+            match e {
+                ArgExt::None => (0, 0),
+                ArgExt::Zext => (1, 0),
+                ArgExt::Sext => (2, 0),
+                ArgExt::SRet => (3, 0),
+                ArgExt::ByVal(n) => (4, n),
+            }
+        };
+        f.exts.params.len().hash(&mut h);
+        for &p in &f.exts.params {
+            ext_tag(p).hash(&mut h);
+        }
+        ext_tag(f.exts.ret).hash(&mut h);
+        f.exts.sret_size.hash(&mut h);
+        f.tail_cc.hash(&mut h);
+        h.finish()
+    }
+
+    /// Snapshot `xdedup_cands` signatures before `iropt_head` runs so
+    /// `facts_build` can assert no stage-A pass mutated a candidate's ABI.
+    pub fn record_xdedup_pre_sigs(&mut self, ctx: &Context) {
+        if self.xdedup_cands.is_empty() {
+            return;
+        }
+        self.xdedup_pre_sig = Default::default();
+        for sym in self.xdedup_cands.keys() {
+            if let Some(f) = self.funcs.get(sym.as_str())
+                && crate::has_body(ctx, f.op)
+            {
+                self.xdedup_pre_sig
+                    .insert(sym.clone(), Self::xdedup_sig_hash(ctx, f));
+            }
+        }
+    }
+
+    /// True when `sym` is an `xdedup` candidate that survived stage A as a
+    /// live (non-`dead_fns`, non-`dead_unopt`) body in this CGU.
+    fn xdedup_live_one(&self, ctx: &Context, sym: &str, f: &FuncInfo) -> bool {
+        self.xdedup_cands.contains_key(sym)
+            && crate::has_body(ctx, f.op)
+            && !self.dead_fns.contains(sym)
+            && !self.dead_unopt.contains(sym)
+    }
+
+    /// Snapshot of every participant ordinal's published `PLIRON_XDEDUP`
+    /// survival set and signature hashes, for the end-of-crate verifier.
+    pub fn xdedup_published_facts(
+        &self,
+    ) -> std::collections::BTreeMap<u32, (FxHashSet<String>, FxHashMap<String, u64>)> {
+        let _ = self;
+        Self::xdedup_published_facts_global()
+    }
+
+    pub fn xdedup_published_facts_global()
+    -> std::collections::BTreeMap<u32, (FxHashSet<String>, FxHashMap<String, u64>)> {
+        let g = GLOBAL_FACTS.lock().unwrap_or_else(|e| e.into_inner());
+        g.by_ord
+            .iter()
+            .map(|(&ord, cf)| (ord, (cf.xdedup_live.clone(), cf.xdedup_sigs.clone())))
+            .collect()
+    }
+
     /// The facts [`State::facts_publish`] would publish for this CGU.
     fn facts_build(&self, ctx: &Context) -> CguFacts {
         let filt = pliron_cfg::env_get("PLIRON_STATS_XCGU").unwrap_or("");
@@ -1479,6 +1574,18 @@ impl State {
             }
             exported += 1;
             cf.publish(ctx, sym, f.ty, self, f.nounwind);
+            if self.xdedup_live_one(ctx, sym, f) {
+                let sig = Self::xdedup_sig_hash(ctx, f);
+                if let Some(&pre) = self.xdedup_pre_sig.get(sym.as_str()) {
+                    assert_eq!(
+                        sig, pre,
+                        "PLIRON_XDEDUP: stage A altered ABI of candidate {sym} in {}",
+                        self.cgu
+                    );
+                }
+                cf.xdedup_live.insert(sym.clone());
+                cf.xdedup_sigs.insert(sym.clone(), sig);
+            }
             if !filt.is_empty() && sym.contains(&filt) {
                 tracing::info!(target: "pliron::stats",
                     "xfacts {} publish {sym}", self.cgu);
@@ -1504,14 +1611,14 @@ impl State {
     /// scheduler the caller parks until that prefix is complete, giving
     /// the same adopt set serial codegen produces.
     // r[impl par.facts.prefix]
-    pub fn facts_adopt(&mut self, ctx: &Context, ord: u32) {
+    pub fn facts_adopt(&mut self, ctx: &mut Context, ord: u32) {
         self.facts_adopt_from(ctx, 0, ord, false);
     }
 
     /// [`State::facts_adopt_since`] that also returns
     /// [`State::adopt_digest_since`] of what it read, from the very merge
     /// it adopted (the CGU tier compares it with the digest in key B).
-    pub fn facts_adopt_digest(&mut self, ctx: &Context, lo: u32, ord: u32) -> Vec<u8> {
+    pub fn facts_adopt_digest(&mut self, ctx: &mut Context, lo: u32, ord: u32) -> Vec<u8> {
         let queries = self.adopt_queries(ctx);
         self.facts_adopt_from(ctx, lo, ord, false).digest(&queries)
     }
@@ -1520,7 +1627,7 @@ impl State {
     /// path (`finish_module_chunk`) numbers its chunks from 1 and adopts
     /// from 1: the allocator shim publishes ordinal 0 from a pool worker
     /// at a time no chunk waits for.
-    pub fn facts_adopt_since(&mut self, ctx: &Context, lo: u32, ord: u32) {
+    pub fn facts_adopt_since(&mut self, ctx: &mut Context, lo: u32, ord: u32) {
         self.facts_adopt_from(ctx, lo, ord, false);
     }
 
@@ -1528,12 +1635,12 @@ impl State {
     /// participant, not just the lower ordinals. Only deterministic once
     /// every CGU has published — the caller runs it behind rustc's
     /// thin-local LTO barrier, after every module's `optimize`.
-    pub fn facts_adopt_all(&mut self, ctx: &Context, ord: u32) {
+    pub fn facts_adopt_all(&mut self, ctx: &mut Context, ord: u32) {
         self.facts_adopt_from(ctx, 0, ord, true);
     }
 
     // r[impl par.facts.agree]
-    fn facts_adopt_from(&mut self, ctx: &Context, lo: u32, ord: u32, all: bool) -> CguFacts {
+    fn facts_adopt_from(&mut self, ctx: &mut Context, lo: u32, ord: u32, all: bool) -> CguFacts {
         self.facts_adopted = true;
         let filt = pliron_cfg::env_get("PLIRON_STATS_XCGU").unwrap_or("");
         let mut g = CguFacts::default();
@@ -1555,6 +1662,62 @@ impl State {
                     global.capsolved = Some(crate::nocapture::solve_capsum(&every.capsum));
                 }
                 solved = global.capsolved.clone();
+            }
+        }
+        // `PLIRON_XDEDUP`: apply surviving-copy election using the exact same
+        // merged facts `g` that adopt reads and key B digests. Runs ahead of
+        // the adopt loop so any newly erased non-owner immediately adopts
+        // contract facts from `g`.
+        if !all && !self.xdedup_cands.is_empty() {
+            let mut cands: Vec<(String, Option<String>)> = self
+                .xdedup_cands
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            cands.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let wrong_elect = pliron_cfg::unsafe_enabled("PLIRON_UNSAFE_XDEDUP_ELECT");
+            let mut erased = 0usize;
+            for (sym, alias_opt) in cands {
+                let Some(f) = self.funcs.get(sym.as_str()) else {
+                    continue;
+                };
+                if !self.xdedup_live_one(ctx, sym.as_str(), f) {
+                    continue;
+                }
+                let my_sig = Self::xdedup_sig_hash(ctx, f);
+                if let Some(&owner_sig) = g.xdedup_sigs.get(sym.as_str()) {
+                    assert_eq!(
+                        my_sig, owner_sig,
+                        "PLIRON_XDEDUP: ABI mismatch for candidate {sym} in {} (local {my_sig:#x} != earlier {owner_sig:#x})",
+                        self.cgu
+                    );
+                }
+                let has_earlier_live = g.xdedup_live.contains(sym.as_str());
+                let is_owner = if wrong_elect {
+                    has_earlier_live
+                } else {
+                    !has_earlier_live
+                };
+                let fop = f.op;
+                if is_owner {
+                    if let Some(alias) = alias_opt {
+                        self.aliases.push((alias, sym, false));
+                    } else if let Some(f) = self.funcs.get_mut(sym.as_str()) {
+                        f.linkage = Linkage::Hidden;
+                    }
+                } else {
+                    crate::inline::erase_body(ctx, fop);
+                    if let Some(f) = self.funcs.get_mut(sym.as_str()) {
+                        f.linkage = Linkage::Import;
+                    }
+                    if let Some(alias) = alias_opt {
+                        self.xdedup_import_alias.insert(sym, alias);
+                    }
+                    erased += 1;
+                }
+            }
+            if erased > 0 {
+                self.purge_dead(ctx);
             }
         }
         let mut imported = 0usize;
@@ -1761,6 +1924,19 @@ impl CguFacts {
         w.map(&self.nounwind, |w, v| w.u32(*v));
         w.map(&self.capsum, |w, v| w.capsum(v));
         w.map(&self.writefx, |w, v| w.u64(*v));
+        let mut xdl: Vec<&String> = self.xdedup_live.iter().collect();
+        xdl.sort_unstable();
+        w.u32(xdl.len() as u32);
+        for s in xdl {
+            w.str(s);
+        }
+        let mut xds: Vec<(&String, &u64)> = self.xdedup_sigs.iter().collect();
+        xds.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        w.u32(xds.len() as u32);
+        for (s, &sig) in xds {
+            w.str(s);
+            w.u64(sig);
+        }
         w.0
     }
 
@@ -1776,6 +1952,18 @@ impl CguFacts {
             nounwind: r.map(|r| r.u32())?,
             capsum: r.map(|r| r.capsum())?,
             writefx: r.map(|r| r.u64())?,
+            xdedup_live: {
+                let n = r.u32()?;
+                (0..n).map(|_| r.str()).collect::<Option<FxHashSet<String>>>()?
+            },
+            xdedup_sigs: {
+                let n = r.u32()?;
+                let mut m = FxHashMap::default();
+                for _ in 0..n {
+                    m.insert(r.str()?, r.u64()?);
+                }
+                m
+            },
         };
         r.0.is_empty().then_some(cf)
     }
@@ -1802,11 +1990,13 @@ impl State {
     }
 
     /// The keys [`State::facts_adopt`] looks up: each bodiless function's
-    /// `(symbol, type as this CGU declares it)`, in `funcs` order.
+    /// `(symbol, type as this CGU declares it)`, in `funcs` order, plus any
+    /// live `PLIRON_XDEDUP` candidate (which stage B may erase to an import
+    /// and therefore needs both its earlier survival bit and contract facts).
     pub fn adopt_queries(&self, ctx: &Context) -> Vec<(String, String)> {
         self.funcs
             .iter()
-            .filter(|(_, f)| !crate::has_body(ctx, f.op))
+            .filter(|(sym, f)| !crate::has_body(ctx, f.op) || self.xdedup_live_one(ctx, sym, f))
             .map(|(sym, f)| (sym.clone(), f.ty.disp(ctx).to_string()))
             .collect()
     }
@@ -1868,6 +2058,9 @@ impl CguFacts {
         w.u32(queries.len() as u32);
         for key in queries {
             w.key(key);
+            if !pliron_cfg::unsafe_enabled("PLIRON_UNSAFE_XDEDUP_NODIGEST") {
+                w.0.push(g.xdedup_live.contains(&key.0) as u8);
+            }
             if !g.copies.contains_key(key) {
                 w.0.push(0);
                 continue;
@@ -1976,6 +2169,9 @@ mod tests {
                 f.nounwind.remove(&ck("a"));
             })),
             ("writefx", Box::new(|f| *f.writefx.get_mut(&ck("a")).unwrap() ^= 1)),
+            ("xdedup_live", Box::new(|f| {
+                f.xdedup_live.insert("a".to_string());
+            })),
         ];
         for (what, e) in &edits {
             let mut f = sample(false);
@@ -1986,6 +2182,7 @@ mod tests {
         *f.copies.get_mut(&ck("c")).unwrap() += 5;
         f.nounwind.remove(&ck("c"));
         f.writefx.insert(ck("c"), 7);
+        f.xdedup_live.insert("c".to_string());
         assert_eq!(f.digest(&q), d0, "an unqueried key must not change the digest");
     }
     use pliron::builtin::op_interfaces::SymbolOpInterface;

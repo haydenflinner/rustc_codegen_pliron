@@ -310,6 +310,7 @@ fn internal_fns_with(
         .filter(|(n, f)| {
             f.linkage == Linkage::Local
                 && !taken.contains(n.as_str())
+                && !st.xdedup_cands.contains_key(n.as_str())
                 && !matches!(classify(ctx, f.ty), TyK::Func(_, _, true))
                 && has_body(ctx, f.op)
         })
@@ -2654,7 +2655,8 @@ fn scan_avx2_wide(
         if let TyK::Func(ret, args, _) = classify(ctx, f.ty) {
             let sig_ok = (avx2 || (avx1_on && avx1))
                 && f.linkage == Linkage::Local
-                && !taken.contains(name);
+                && !taken.contains(name)
+                && !st.xdedup_cands.contains_key(name.as_str());
             for t in args.into_iter().chain([ret]) {
                 note(ctx, &mut ok, t, sig_ok);
             }
@@ -3079,9 +3081,16 @@ pub fn lower_module(
         if pliron_cfg::tracing_on() {
             tracing::debug!(target: "pliron::lower", declfn = %n, ?l, ?sig);
         }
+        let decl_sym = if l == Linkage::Import {
+            st.xdedup_import_alias
+                .get(n.as_str())
+                .map_or(n.as_str(), String::as_str)
+        } else {
+            n.as_str()
+        };
         let id = m
-            .declare_function(crate::obj_sym(n), l, &sig)
-            .unwrap_or_else(|e| panic!("declare {n}: {e}"));
+            .declare_function(crate::obj_sym(decl_sym), l, &sig)
+            .unwrap_or_else(|e| panic!("declare {n} (as {decl_sym}): {e}"));
         if n.starts_with('\x01') {
             verbatim_syms.push(n.clone());
         }
@@ -3325,6 +3334,9 @@ pub fn lower_module(
             if let Some(init) = g.init {
                 const_syms(st, init, &mut data_refs);
             }
+        }
+        for (_, target, _) in &st.aliases {
+            data_refs.insert(target.as_str());
         }
         order.retain(|e| {
             let (n, _) = e.1;
@@ -4952,9 +4964,16 @@ pub fn lower_clif_wasm(
         if l == Linkage::Import && has_body(ctx, f.op) {
             l = Linkage::Export;
         }
+        let decl_sym = if l == Linkage::Import {
+            st.xdedup_import_alias
+                .get(n.as_str())
+                .map_or(n.as_str(), String::as_str)
+        } else {
+            n.as_str()
+        };
         let id = m
-            .declare_function(crate::obj_sym(n), l, &sig)
-            .unwrap_or_else(|e| panic!("declare {n}: {e}"));
+            .declare_function(crate::obj_sym(decl_sym), l, &sig)
+            .unwrap_or_else(|e| panic!("declare {n} (as {decl_sym}): {e}"));
         ids.insert(n.clone(), Sym::F(id, f.ty));
     }
     for (n, g) in &st.globals {

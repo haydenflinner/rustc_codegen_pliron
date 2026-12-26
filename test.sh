@@ -2029,6 +2029,79 @@ t_xcgulink() {
   PLIRON_XCGU_MONOMIN=0 rustc $BE --edition 2021 -O -C codegen-units=8 tests/xcgulink/main.rs --extern dep="$d/libdep.rlib" -o "$d/xcgulink$exe" && "$d/xcgulink$exe"
 }
 
+t_xdedup() {
+  # Survivor-aware per-CGU inline copy dedup (`PLIRON_XDEDUP=1`):
+  # - matches stock rustc output across dep rlib + main bin (both with
+  #   `Vec<u64>` upstream-primitive generics and crate-owned `#[inline]`
+  #   items below MONOMIN);
+  # - survives CGU cache cold + warm + CHECK replay identically;
+  # - works under legacy `PLIRON_REPART=0` as well as default `affinity`;
+  # - must-fail probe `PLIRON_UNSAFE_XDEDUP_ELECT=1` MUST make the independent
+  #   election verifier panic even under `PLIRON_CGUCACHE_CHECK=1`.
+  local d=$out/xdedup
+  rm -rf "$d"; mkdir -p "$d/cache" "$d/cache-bad" "$d/obj" "$d/obj-warm" "$d/obj-off"
+  rustc --edition 2021 -O -C codegen-units=4 --crate-type rlib --crate-name dep tests/xdedup/dep.rs -o "$d/libdep-stock.rlib" || return 1
+  rustc --edition 2021 -O -C codegen-units=8 tests/xdedup/main.rs --extern dep="$d/libdep-stock.rlib" -o "$d/stock$exe" || return 1
+  "$d/stock$exe" >"$d/expected" || return 1
+
+  # Default repart + PLIRON_XDEDUP=1 (cold, then warm CHECK, and inspect stats).
+  PLIRON_XDEDUP=1 PLIRON_TRACE=pliron::stats PLIRON_CACHE_DIR="$d/cache" \
+    rustc $BE --edition 2021 -O -C codegen-units=4 --crate-type rlib --crate-name dep tests/xdedup/dep.rs -o "$d/libdep.rlib" 2>"$d/dep.log" || return 1
+  PLIRON_XDEDUP=1 PLIRON_TRACE=pliron::stats PLIRON_CACHE_DIR="$d/cache" \
+    rustc $BE --edition 2021 -O -C codegen-units=8 tests/xdedup/main.rs --extern dep="$d/libdep.rlib" -o "$d/main$exe" 2>"$d/main.log" || return 1
+  "$d/main$exe" | diff --strip-trailing-cr - "$d/expected" || return 1
+  grep -Eq 'xdedup verified: cands=[1-9][0-9]* deduped=[1-9][0-9]*' "$d/main.log" || {
+    echo "xdedup: verifier did not report any deduped candidates" >&2
+    cat "$d/main.log" >&2
+    return 1
+  }
+  echo "xdedup: $(grep 'xdedup verified:' "$d/main.log" | tail -1)"
+
+  # Warm + CGU CHECK replay over emitted objects must equal tier-off cold XDEDUP.
+  # Use `--crate-type rlib` (multi-CGU) and extract `.rcgu.o` members.
+  local dabs
+  dabs=$(cd "$d" && pwd)
+  mkdir -p "$d/r-off" "$d/r-cold" "$d/r-warm"
+  PLIRON_XDEDUP=1 PLIRON_CGUCACHE=0 \
+    rustc $BE --edition 2021 -O -C codegen-units=8 --crate-type rlib --crate-name xdedup_lib tests/xdedup/main.rs --extern dep="$d/libdep.rlib" -o "$d/r-off/out.rlib" || return 1
+  PLIRON_XDEDUP=1 PLIRON_CACHE_DIR="$d/cache" \
+    rustc $BE --edition 2021 -O -C codegen-units=8 --crate-type rlib --crate-name xdedup_lib tests/xdedup/main.rs --extern dep="$d/libdep.rlib" -o "$d/r-cold/out.rlib" || return 1
+  PLIRON_XDEDUP=1 PLIRON_CGUCACHE_CHECK=1 PLIRON_CACHE_DIR="$d/cache" \
+    rustc $BE --edition 2021 -O -C codegen-units=8 --crate-type rlib --crate-name xdedup_lib tests/xdedup/main.rs --extern dep="$d/libdep.rlib" -o "$d/r-warm/out.rlib" || return 1
+  (cd "$d/obj-off" && rm -f *.o && "$llvmar" x "$dabs/r-off/out.rlib" >/dev/null 2>&1) || return 1
+  (cd "$d/obj" && rm -f *.o && "$llvmar" x "$dabs/r-cold/out.rlib" >/dev/null 2>&1) || return 1
+  (cd "$d/obj-warm" && rm -f *.o && "$llvmar" x "$dabs/r-warm/out.rlib" >/dev/null 2>&1) || return 1
+  local f b
+  for f in "$d"/obj-off/*.rcgu.o; do
+    b=$(basename "$f")
+    cmp "$f" "$d/obj/$b" || { echo "xdedup: obj mismatch (off vs cached): $b" >&2; return 1; }
+    cmp "$f" "$d/obj-warm/$b" || { echo "xdedup: obj mismatch (off vs check): $b" >&2; return 1; }
+  done
+
+  # No duplicate strong global bindings across all emitted CGU objects.
+  local dupbind
+  dupbind=$("$llvmnm" -A --defined-only "$d"/obj/*.rcgu.o 2>/dev/null | awk '$3 ~ /^[A-Z]$/ && $3 !~ /^[WU]$/ && $4 !~ /^_+pliron_/ {print $4}' | sort | uniq -d)
+  [[ -z "$dupbind" ]] || { echo "xdedup: duplicate strong object binding: $dupbind" >&2; return 1; }
+
+  # Must-fail probe: wrong deterministic election MUST make the verifier panic
+  # even under a self-consistent cache CHECK run.
+  if PLIRON_XDEDUP=1 PLIRON_UNSAFE_XDEDUP_ELECT=1 PLIRON_CACHE_DIR="$d/cache-bad" \
+    rustc $BE --edition 2021 -O -C codegen-units=8 tests/xdedup/main.rs --extern dep="$d/libdep.rlib" -o "$d/bad$exe" 2>"$d/bad.log"; then
+    echo "xdedup: PLIRON_UNSAFE_XDEDUP_ELECT=1 unexpectedly passed!" >&2
+    return 1
+  fi
+  grep -q 'PLIRON_XDEDUP election verifier FAILED' "$d/bad.log" || {
+    echo "xdedup: wrong-election probe failed for the wrong reason:" >&2
+    cat "$d/bad.log" >&2
+    return 1
+  }
+
+  # Legacy repart=0 path must also pass runtime + verifier.
+  PLIRON_REPART=0 PLIRON_XDEDUP=1 PLIRON_CACHE_DIR="$d/cache" \
+    rustc $BE --edition 2021 -O -C codegen-units=8 tests/xdedup/main.rs --extern dep="$d/libdep.rlib" -o "$d/legacy$exe" 2>"$d/legacy.log" || return 1
+  "$d/legacy$exe" | diff --strip-trailing-cr - "$d/expected" || return 1
+}
+
 t_cacheident() {
   # Byte-identity oracle for the stepcache disk pipe tier under multi-CGU
   # shared-generic instantiation — the shape of the 2026-12 grow_amortized
@@ -3992,6 +4065,7 @@ want xcgurot && t_xcgurot
 want xcgufnptr && t_xcgufnptr
 want xcguhome && t_xcguhome
 want xcgulink && t_xcgulink
+want xdedup && t_xdedup
 want repart && t_repart
 want chunk && t_chunk
 want selmul && t_selmul

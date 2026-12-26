@@ -2256,7 +2256,7 @@ fn build_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
     p
 }
 
-fn plan<'tcx>(tcx: TyCtxt<'tcx>) -> &'tcx Plan<'tcx> {
+pub(crate) fn plan<'tcx>(tcx: TyCtxt<'tcx>) -> &'tcx Plan<'tcx> {
     static P: std::sync::OnceLock<Plan<'static>> = std::sync::OnceLock::new();
     let p = P.get_or_init(|| unsafe {
         std::mem::transmute::<Plan<'tcx>, Plan<'static>>(build_plan(tcx))

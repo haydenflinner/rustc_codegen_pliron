@@ -70,7 +70,7 @@ use pliron_ir_opt::state::State;
 use crate::cgupool::{CrateCfg, Finished};
 
 /// Bump when an entry's layout or the key's composition changes.
-const VERSION: &[u8] = b"plcgu1";
+const VERSION: &[u8] = b"plcgu2";
 
 /// Knobs that make a compile write a report file, or print or time what it
 /// does, as it goes: a replay would skip the write or report nothing. The
@@ -392,6 +392,9 @@ pub(crate) fn residue(st: &State, h: &mut Sha, name_keyed: bool) -> Result<(), &
         xcgu_extra,
         xcgu_made,
         xcrate_body,
+        xdedup_cands,
+        xdedup_pre_sig,
+        xdedup_import_alias,
         xcgu_out,
         xcgufn_kill,
         unopt: _, // encoded
@@ -503,6 +506,12 @@ pub(crate) fn residue(st: &State, h: &mut Sha, name_keyed: bool) -> Result<(), &
         v.sort_unstable();
         v.hash(h);
     }
+    let mut xdc: Vec<(&String, Option<&str>)> = xdedup_cands
+        .iter()
+        .map(|(k, v)| (k, v.as_deref()))
+        .collect();
+    xdc.sort_unstable();
+    ("xdedup_cands", xdc).hash(h);
     let mut v: Vec<(&String, &bool)> = nowrite.iter().collect();
     v.sort_unstable();
     v.hash(h);
@@ -560,6 +569,8 @@ pub(crate) fn residue(st: &State, h: &mut Sha, name_keyed: bool) -> Result<(), &
         ("inline_carry", inline_carry.is_none()),
         ("inline_hot_copies", inline_hot_copies.is_empty()),
         ("xcgu_out", xcgu_out.is_none()),
+        ("xdedup_pre_sig", xdedup_pre_sig.is_empty()),
+        ("xdedup_import_alias", xdedup_import_alias.is_empty()),
         ("dead_unopt_ops", dead_unopt_ops.is_empty()),
         ("prof", prof.is_empty()),
         ("prof_bcount", prof_bcount.is_empty()),
