@@ -35,6 +35,14 @@ pub(crate) fn define() -> TargetIsa {
         "SSE4.2: CPUID.01H:ECX.SSE4_2[bit 20]",
         false,
     );
+    // PLIRON: PCLMULQDQ, used by `llvm.x86.pclmulqdq` through per-function
+    // `#[target_feature(enable = "pclmulqdq")]` ISAs.
+    let _has_pclmulqdq = settings.add_bool(
+        "has_pclmulqdq",
+        "Has support for PCLMULQDQ.",
+        "PCLMULQDQ: CPUID.01H:ECX.PCLMULQDQ[bit 1]",
+        false,
+    );
     // PLIRON: SHA-NI, used by the x86 sha256 LLVM intrinsics through
     // per-function `#[target_feature(enable = "sha")]` ISAs.
     let _has_sha = settings.add_bool(

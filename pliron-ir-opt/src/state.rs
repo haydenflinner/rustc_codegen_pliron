@@ -444,7 +444,17 @@ pub mod tf {
     #[inline]
     pub fn isa_key(mask: u64, x64: bool, aarch64: bool, vex_ok: bool) -> u64 {
         if x64 {
-            let base = SSE3 | SSSE3 | SSE41 | SSE42 | POPCNT | BMI1 | BMI2 | LZCNT | CMPXCHG16B | SHA;
+            let base = SSE3
+                | SSSE3
+                | SSE41
+                | SSE42
+                | POPCNT
+                | BMI1
+                | BMI2
+                | LZCNT
+                | CMPXCHG16B
+                | PCLMULQDQ
+                | SHA;
             let vex = AVX
                 | AVX2
                 | FMA
@@ -482,6 +492,7 @@ pub mod tf {
                 (BMI2, "has_bmi2"),
                 (LZCNT, "has_lzcnt"),
                 (CMPXCHG16B, "has_cmpxchg16b"),
+                (PCLMULQDQ, "has_pclmulqdq"),
                 (SHA, "has_sha"),
                 (AVX, "has_avx"),
                 (AVX2, "has_avx2"),

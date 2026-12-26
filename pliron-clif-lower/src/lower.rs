@@ -10271,6 +10271,24 @@ impl<'a, 'b> FnLower<'a, 'b> {
             "pliron.vshr.s" => self.b.ins().sshr(a[0], a[1]),
             // Native x86 / portable SIMD ops mapped directly to Cranelift vector insts.
             "pliron.vpshufb" => self.b.ins().x86_pshufb(a[0], a[1]),
+            "pliron.vpclmulqdq" => {
+                let (x, y) = (a[0], a[1]);
+                if let Some(k) = self.iconst_i64(a[2]) {
+                    self.b.ins().x86_pclmulqdq(x, y, (k & 0x11) as u8)
+                } else {
+                    let p00 = self.b.ins().x86_pclmulqdq(x, y, 0x00);
+                    let p01 = self.b.ins().x86_pclmulqdq(x, y, 0x01);
+                    let p10 = self.b.ins().x86_pclmulqdq(x, y, 0x10);
+                    let p11 = self.b.ins().x86_pclmulqdq(x, y, 0x11);
+                    let m0 = self.b.ins().iconst(clt::I8, 1);
+                    let m4 = self.b.ins().iconst(clt::I8, 0x10);
+                    let b0 = self.b.ins().band(a[2], m0);
+                    let b4 = self.b.ins().band(a[2], m4);
+                    let lo = self.b.ins().select(b0, p01, p00);
+                    let hi = self.b.ins().select(b0, p11, p10);
+                    self.b.ins().select(b4, hi, lo)
+                }
+            }
             "pliron.vsha256rnds2" => self.b.ins().x86_sha256rnds2(a[0], a[1], a[2]),
             "pliron.vsha256msg1" => self.b.ins().x86_sha256msg1(a[0], a[1]),
             "pliron.vsha256msg2" => self.b.ins().x86_sha256msg2(a[0], a[1]),

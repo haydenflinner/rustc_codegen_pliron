@@ -6533,3 +6533,14 @@ Lowers `(bor ty (ishl _ _ s) k)` (and symmetric) for `ty` in `{i32, i64}` when
 the shifted value is multi-use and `0 < k < (1 << (s & (bits - 1)))` fits in
 positive `i32`, emitting non-destructive `lea k(r), dst` instead of `mov + or`.
 Test `pliron-clif-opt/tests/x64_bor_shl_lea.rs`.
+
+### `x86_pclmulqdq`: inline `pclmulqdq` / AVX `vpclmulqdq`
+
+`cranelift-assembler-x64-meta` (`pclmulqdq` feature + `instructions/clmul.rs`),
+`cranelift-codegen-meta` (`has_pclmulqdq`, `x86_pclmulqdq` `TernaryImm8`),
+`isa/x64/{inst/mod.rs,inst.isle,lower.isle}`, `cranelift-interpreter/src/step.rs`.
+Adds inline 128-bit carryless multiply (`pclmulqdq` / `vpclmulqdq`) routed from
+`llvm.x86.pclmulqdq` under opt-in `PLIRON_X64_PCLMULQDQ=1` (`src/simd.rs`,
+`pliron-clif-lower/src/lower.rs`), replacing the out-of-line
+`__pliron_pliron_clmul64` stack-alloca stub. Test
+`pliron-clif-opt/tests/x64_pclmulqdq.rs`.

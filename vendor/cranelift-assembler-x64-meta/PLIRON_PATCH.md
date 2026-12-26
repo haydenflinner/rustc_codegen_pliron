@@ -69,3 +69,8 @@ Submit upstream once proven, then drop this copy.
     `vfmsubadd213pd` (`66 0F 38 A7 /r`, `W1`) Y forms (gated on `fma`), feeding
     opt-in `PLIRON_X64_FMADDSUB=1` for alternating `fma`/`fneg`/`fma`/`vblendpd`
     complex multiplies.
+
+11. `src/dsl/features.rs`, `src/instructions.rs`, `src/instructions/clmul.rs`:
+    `pclmulqdq` feature and `pclmulqdq` (`66 0F 3A 44 /r ib`) / AVX
+    `vpclmulqdq` (`VEX.128.66.0F3A.W0 44 /r ib`) encodings, feeding
+    `x86_pclmulqdq` (`PLIRON_X64_PCLMULQDQ=1`).

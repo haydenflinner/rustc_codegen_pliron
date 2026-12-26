@@ -2922,6 +2922,11 @@ impl asm::AvailableFeatures for &EmitInfo {
         self.isa_flags.has_sse42()
     }
 
+    // PLIRON: PCLMULQDQ assembler availability.
+    fn pclmulqdq(&self) -> bool {
+        self.isa_flags.has_pclmulqdq()
+    }
+
     // PLIRON: SHA-NI assembler availability.
     fn sha(&self) -> bool {
         self.isa_flags.has_sha()

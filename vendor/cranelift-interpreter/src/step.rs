@@ -1569,6 +1569,29 @@ where
         Opcode::X86Pmulhrsw => unimplemented!("X86Pmulhrsw"),
         Opcode::X86Pmaddubsw => unimplemented!("X86Pmaddubsw"),
         Opcode::X86Cvtt2dq => unimplemented!("X86Cvtt2dq"),
+        // PLIRON: vendored cranelift-codegen adds x86 `pclmulqdq`.
+        Opcode::X86Pclmulqdq => {
+            let (DataValue::V128(x), DataValue::V128(y)) = (arg(0), arg(1)) else {
+                unreachable!()
+            };
+            let imm = match inst {
+                InstructionData::TernaryImm8 { imm, .. } => imm,
+                _ => unreachable!(),
+            };
+            let q = |v: &[u8; 16], hi: bool| {
+                let off = if hi { 8 } else { 0 };
+                u64::from_le_bytes(v[off..off + 8].try_into().unwrap())
+            };
+            let a = q(&x, (imm & 0x01) != 0);
+            let b = q(&y, (imm & 0x10) != 0) as u128;
+            let mut prod: u128 = 0;
+            for i in 0..64 {
+                if (a >> i) & 1 != 0 {
+                    prod ^= b << i;
+                }
+            }
+            assign(DataValue::V128(prod.to_le_bytes()))
+        }
         // PLIRON: vendored cranelift-codegen adds the x86 SHA-NI ops.
         Opcode::X86Sha256msg1 | Opcode::X86Sha256msg2 | Opcode::X86Sha256rnds2 => {
             let lane = |v: &[u8; 16], i: usize| {

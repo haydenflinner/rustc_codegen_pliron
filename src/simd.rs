@@ -1416,6 +1416,12 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 Some(self.build_vec(ret, out))
             }
             "llvm.x86.pclmulqdq" | "llvm.x86.pclmulqdq.256" | "llvm.x86.pclmulqdq.512" => {
+                if name == "llvm.x86.pclmulqdq"
+                    && self.exact_128(ret)
+                    && pliron_cfg::env_is("PLIRON_X64_PCLMULQDQ", "1")
+                {
+                    return Some(self.intrinsic("pliron.vpclmulqdq", ret, &[a(0), a(1), a(2)]));
+                }
                 // Per 128-bit lane: carry-less multiply of the qwords picked by imm bits 0 and 4.
                 // At -O0 the immediate arrives as a runtime `IMM8 as u8`, so select on it.
                 let imm = a(2);

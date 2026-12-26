@@ -1393,6 +1393,22 @@ pub(crate) fn define(
             .build(),
     );
 
+    // PLIRON: x86 CLMUL (`pclmulqdq` / AVX `vpclmulqdq`). Carry-less
+    // multiply of the two 64-bit lanes selected by `imm` bits 0 and 4.
+    ig.push(
+        Inst::new(
+            "x86_pclmulqdq",
+            "Carry-less multiply of two 64-bit lanes selected by imm8 bits 0 and 4.",
+            &formats.ternary_imm8,
+        )
+        .operands_in(&[
+            Operand::new("x", I64x2),
+            Operand::new("y", I64x2),
+            Operand::new("imm", &imm.uimm8),
+        ])
+        .operands_out(&[Operand::new("a", I64x2)]),
+    );
+
     ig.push(
         Inst::new(
             "uload32x2",

@@ -3452,6 +3452,12 @@
 (rule (lower (x86_psadbw $I64X2 x y))
       (x64_psadbw (put_in_xmm x) (put_in_xmm_mem_128 y)))
 
+;; PLIRON: carryless multiply (`pclmulqdq` / AVX `vpclmulqdq`). Keep the
+;; second source in an xmm register so legacy 128-bit encoding never hits
+;; an unaligned spill slot (matches `sha256*`).
+(rule (lower (x86_pclmulqdq $I64X2 x y (u8_from_uimm8 imm)))
+      (x64_pclmulqdq (put_in_xmm x) (put_in_xmm y) imm))
+
 ;; PLIRON: SHA-NI. Keep the source in a register rather than folding a
 ;; stack slot: legacy 128-bit memory operands are alignment-sensitive while
 ;; spill slots are not guaranteed 16-byte aligned. In the sha2 inner loop all

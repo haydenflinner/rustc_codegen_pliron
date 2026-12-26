@@ -3521,6 +3521,15 @@
 (decl x64_psadbw (Xmm XmmMem128) Xmm)
 (rule (x64_psadbw src1 src2) (x64_psadbw_a_or_avx src1 src2))
 
+;; PLIRON: carryless multiply (`pclmulqdq` / AVX `vpclmulqdq`). Keep `src2`
+;; in a register so legacy 128-bit encoding never hits an unaligned spill slot.
+(decl x64_pclmulqdq (Xmm Xmm u8) Xmm)
+(rule 1 (x64_pclmulqdq src1 src2 imm)
+      (if-let true (has_avx))
+      (x64_vpclmulqdq_rvmi src1 (xmm_to_xmm_mem_128 src2) imm))
+(rule 0 (x64_pclmulqdq src1 src2 imm)
+      (x64_pclmulqdq_rmi src1 (xmm_to_xmm_mem_aligned_128 src2) imm))
+
 ;; PLIRON: SHA-NI two-round and message-schedule instructions. The round
 ;; instruction's third operand is fixed to xmm0 by the generated assembler
 ;; table; the first operand is the read-write destination state.
