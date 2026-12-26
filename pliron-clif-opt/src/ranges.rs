@@ -2127,6 +2127,53 @@ impl Ranges {
     pub fn implied(&mut self, func: &Function, dt: &DominatorTree, cc: IntCC, x: Value, y: Value, at: Block) -> Option<bool> {
         let x = func.dfg.resolve_aliases(x);
         let y = func.dfg.resolve_aliases(y);
+        if let Some(r) = self.implied_core(func, dt, cc, x, y, at) {
+            return Some(r);
+        }
+        static VRP_ULE: pliron_cfg::EnvMemo<bool> =
+            pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VRP_ULE", "1"));
+        if *VRP_ULE {
+            if let Some(r) = self.implied_ule_x(func, dt, cc, x, y, at) {
+                return Some(r);
+            }
+            if let Some(r) = self.implied_ule_x(func, dt, cc.swap_args(), y, x, at) {
+                return Some(r);
+            }
+        }
+        None
+    }
+
+    /// If `x <=u w` (via `uextend(ireduce(w))` or `band(w, k)`), use a proven
+    /// unsigned bound on `w` against `y` (`SparseSet::insert` checks
+    /// `i < dense.len()` then `StateID::new_unchecked(i) < dense.len()`).
+    fn implied_ule_x(
+        &mut self,
+        func: &Function,
+        dt: &DominatorTree,
+        cc: IntCC,
+        x: Value,
+        y: Value,
+        at: Block,
+    ) -> Option<bool> {
+        let (test_cc, result) = match cc {
+            IntCC::UnsignedLessThan => (IntCC::UnsignedLessThan, true),
+            IntCC::UnsignedLessThanOrEqual => (IntCC::UnsignedLessThanOrEqual, true),
+            IntCC::UnsignedGreaterThanOrEqual => (IntCC::UnsignedLessThan, false),
+            IntCC::UnsignedGreaterThan => (IntCC::UnsignedLessThanOrEqual, false),
+            _ => return None,
+        };
+        let mut cur = x;
+        for _ in 0..4 {
+            let Some(w) = unwrap_ule(func, cur) else { break };
+            if self.implied_core(func, dt, test_cc, w, y, at) == Some(true) {
+                return Some(result);
+            }
+            cur = w;
+        }
+        None
+    }
+
+    fn implied_core(&mut self, func: &Function, dt: &DominatorTree, cc: IntCC, x: Value, y: Value, at: Block) -> Option<bool> {
         // eq/ne: edge facts (`x != bound` on every way in, `x == y`
         // proven) decide what the intervals cannot.
         if matches!(cc, IntCC::Equal | IntCC::NotEqual)
@@ -2217,6 +2264,33 @@ impl Ranges {
             }
             _ => None,
         }
+    }
+}
+
+/// Return `w` when `v` is guaranteed unsigned `<=u w` of the same width
+/// (`uextend(ireduce(w))` or `band(w, k)`).
+fn unwrap_ule(func: &Function, v: Value) -> Option<Value> {
+    let v = func.dfg.resolve_aliases(v);
+    let ValueDef::Result(inst, _) = func.dfg.value_def(v) else { return None };
+    let vty = func.dfg.value_type(v);
+    match func.dfg.insts[inst] {
+        InstructionData::Unary { opcode: Opcode::Uextend, arg } => {
+            let a = func.dfg.resolve_aliases(arg);
+            let ValueDef::Result(ri, _) = func.dfg.value_def(a) else { return None };
+            let InstructionData::Unary { opcode: Opcode::Ireduce, arg: w } = func.dfg.insts[ri] else { return None };
+            let w = func.dfg.resolve_aliases(w);
+            (func.dfg.value_type(w) == vty).then_some(w)
+        }
+        InstructionData::Binary { opcode: Opcode::Band, args: [a, b] } => {
+            if iconst(func, b).is_some() {
+                Some(func.dfg.resolve_aliases(a))
+            } else if iconst(func, a).is_some() {
+                Some(func.dfg.resolve_aliases(b))
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -2523,5 +2597,46 @@ mod tests {
         let b1 = func.layout.blocks().nth(1).unwrap();
         let r = rs.at(&func, &dt, v0, b1);
         assert_eq!(r.uhi, u64::MAX);
+    }
+
+    #[test]
+    fn uext_ireduce_lt_bound_from_edge_fact() {
+        let src = "function %f(i64, i64) -> i8 {
+        block0(v0: i64, v1: i64):
+            v2 = icmp ult v0, v1
+            brif v2, block1, block2
+        block1:
+            v3 = ireduce.i32 v0
+            v4 = uextend.i64 v3
+            v5 = iconst.i64 0xffffffff
+            v6 = band v0, v5
+            return v2
+        block2:
+            v7 = iconst.i8 0
+            return v7
+        }";
+        let func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let cfg = ControlFlowGraph::with_function(&func);
+        let dt = DominatorTree::with_function(&func, &cfg);
+        let mut rs = Ranges::new(&func, &cfg);
+        let b0 = func.layout.entry_block().unwrap();
+        let v0 = func.dfg.block_params(b0)[0];
+        let v1 = func.dfg.block_params(b0)[1];
+        let b1 = func.layout.blocks().nth(1).unwrap();
+        let mut insts = func.layout.block_insts(b1);
+        let _ireduce = insts.next().unwrap();
+        let uext = func.dfg.first_result(insts.next().unwrap());
+        let _c = insts.next().unwrap();
+        let masked = func.dfg.first_result(insts.next().unwrap());
+        // With `PLIRON_VRP_ULE=1`, `uext(ireduce(v0)) <=u v0 <u v1` proves ult=true / uge=false.
+        // Without `PLIRON_VRP_ULE`, these return None.
+        assert_eq!(rs.implied_ule_x(&func, &dt, IntCC::UnsignedLessThan, uext, v1, b1), Some(true));
+        assert_eq!(rs.implied_ule_x(&func, &dt, IntCC::UnsignedGreaterThanOrEqual, uext, v1, b1), Some(false));
+        assert_eq!(rs.implied_ule_x(&func, &dt, IntCC::UnsignedLessThan, masked, v1, b1), Some(true));
+        assert_eq!(rs.implied_ule_x(&func, &dt, IntCC::UnsignedLessThanOrEqual, uext, v0, b1), Some(true));
+        // Wrong direction: `v0 <u v1` does NOT prove `uext(ireduce(v1)) >u v0` or `uext(ireduce(v0)) >=u v1`.
+        assert_eq!(rs.implied_ule_x(&func, &dt, IntCC::UnsignedGreaterThanOrEqual, uext, v1, b1), Some(false));
+        assert_eq!(rs.implied_ule_x(&func, &dt, IntCC::UnsignedLessThan, uext, v0, b1), None);
+        assert_eq!(rs.implied_ule_x(&func, &dt, IntCC::UnsignedGreaterThan, v1, uext, b1), None);
     }
 }
