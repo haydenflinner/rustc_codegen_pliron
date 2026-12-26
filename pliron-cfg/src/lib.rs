@@ -164,6 +164,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // zstd -0.02M). Off switches: `=0` (`PLIRON_INLINE_DROPLIM=64` prior cap).
     "PLIRON_X64_ATOMIC_ORDER",
     "PLIRON_MASK01_NICHE",
+    // 2026-12-26 (`docs/history/2026-12-26-wasm-simd.md`): reject `loopvec`
+    // candidates that combine strided lane-gather stream(s) (`splat` +
+    // `insertlane`) with ordered scalar-fold reduction(s) (`extractlane` +
+    // serial scalar fold) when lane-crossing overhead `>=` ops saved (e.g.
+    // `i-j-k` matmul `s += a[i*N+k] * b[k*N+j]`: 8 crossing ops vs 6 saved
+    // per 4 lanes). wasm32 SIMD `k_matmul64` interleaved 1.373x -> 1.320x
+    // (-3.8%) and -1,169 B (2,203 B -> 1,034 B); smoke+std 8,581 fns 0 bad
+    // under `PLIRON_VERIFY=full`. Test `gather_ordered_cost_rejects_matmul`.
+    // Off switch: `PLIRON_VEC_GATHER_COST=0`.
+    "PLIRON_VEC_GATHER_COST",
     // 2026-12-26 (`docs/history/2026-12-26-wasm-simd.md`): recognize `cparm`-
     // collapsed `base + iv` exit tests in `loopidiom::count` / `trips_ptr` /
     // `loopvec` so loops where `cparm` dropped a stepped pointer param in
