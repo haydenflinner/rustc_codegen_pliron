@@ -2390,6 +2390,19 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         *ON.get_or_init(|| std::env::var("PLIRON_ZRSTP").as_deref() == Ok("1"))
     }
 
+    /// PLIRON (`PLIRON_A64_STZERO_Q=1`, opt-in): store all-zero 128-bit
+    /// `vconst`/`splat(0)` via `stp xzr, xzr`.
+    fn pliron_a64_stzero_q(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_STZERO_Q").as_deref() == Ok("1"))
+    }
+
+    /// PLIRON (`PLIRON_BAND_EQ_BIT=1`, opt-in): `tbnz` for `icmp ne (band x, 2^k), 0`.
+    fn pliron_band_eq_bit_a64(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_BAND_EQ_BIT").as_deref() == Ok("1"))
+    }
+
     /// PLIRON (`PLIRON_CARRYCMP=1`, opt-in): the carry-check idiom
     /// `icmp ult (a+b), a` (and the `uge`/`ugt`/`ule` mirrors) is the
     /// carry-out of `a+b` — return the `Cond` that reads it off the `cmn`

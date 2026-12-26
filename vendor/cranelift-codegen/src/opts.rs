@@ -27,6 +27,11 @@ const MAX_ISLE_RETURNS: usize = 8;
 
 pub type ConstructorVec<T> = SmallVec<[T; MAX_ISLE_RETURNS]>;
 
+fn pliron_band_eq_bit_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_BAND_EQ_BIT").as_deref() == Ok("1"))
+}
+
 type TypeAndInstructionData = (Type, InstructionData);
 
 impl<T: smallvec::Array> generated_code::Length for SmallVec<T> {
@@ -513,6 +518,22 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
     fn pliron_rotvar_k_ok(&mut self, ty: Type, k: u64) -> bool {
         let b = u64::from(ty.bits());
         ty.is_int() && b <= 64 && (k & (b - 1)) == 0
+    }
+
+    /// PLIRON (`PLIRON_BAND_EQ_BIT=1`, opt-in): canonicalize
+    /// `(x & m) == m` / `(x & m) != m` to `(x & m) != 0` / `(x & m) == 0`
+    /// whenever `m` is guaranteed to be a single bit (`2^k` or `1 << b`).
+    fn pliron_band_eq_bit_const(&mut self, ty: Type, m: u64, n: u64) -> bool {
+        pliron_band_eq_bit_enabled()
+            && ty.is_int()
+            && ty.bits() <= 64
+            && m == n
+            && m.count_ones() == 1
+            && (ty.bits() == 64 || m < (1u64 << ty.bits()))
+    }
+
+    fn pliron_band_eq_bit_same(&mut self, a: Value, b: Value) -> bool {
+        pliron_band_eq_bit_enabled() && a == b
     }
 
     fn pliron_mincmp_on(&mut self) -> bool {

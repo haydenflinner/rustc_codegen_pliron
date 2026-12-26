@@ -4265,6 +4265,28 @@
        (aarch64_storep64 (pair_amode address offset) flags
                          (zero_reg) (put_in_reg_or_zr hi))))
 
+;; PLIRON (`PLIRON_A64_STZERO_Q=1`, opt-in): storing an all-zero 128-bit
+;; vector or splat(0) lowers to `stp xzr, xzr, [amode]` (1 GPR instruction,
+;; no `movi v, #0`, no GPR/SIMD crossing, and dead hoisted `movi`s vanish).
+(decl pure pliron_a64_stzero_q () bool)
+(extern constructor pliron_a64_stzero_q pliron_a64_stzero_q)
+
+(rule 2 (lower
+       (store (little_or_native_endian flags)
+              (vconst (ty_vec128 _) (u128_from_constant 0)) address offset))
+      (if-let true (pliron_a64_stzero_q))
+      (side_effect
+       (aarch64_storep64 (pair_amode address offset) flags
+                         (zero_reg) (zero_reg))))
+
+(rule 2 (lower
+       (store (little_or_native_endian flags)
+              (splat (ty_vec128 _) (iconst _ (u64_from_imm64 0))) address offset))
+      (if-let true (pliron_a64_stzero_q))
+      (side_effect
+       (aarch64_storep64 (pair_amode address offset) flags
+                         (zero_reg) (zero_reg))))
+
 (rule -1 (lower
        (store (little_or_native_endian flags) value @ (value_type (ty_float_or_vec (ty_16 _))) address offset))
       (side_effect
@@ -4929,6 +4951,21 @@
                      (two_targets taken not_taken))
   (if-let bit (test_and_compare_bit_const ty n))
   (emit_side_effect (tbz taken not_taken x bit)))
+
+;; PLIRON (`PLIRON_BAND_EQ_BIT=1`, opt-in): match `icmp ne (band x, 2^k), 0`
+;; as `tbnz` alongside `tbz` above (paired with the `opts/pliron.isle` rewrite
+;; of `(x & 2^k) == 2^k` to `(x & 2^k) != 0`).
+(decl pure pliron_band_eq_bit_a64 () bool)
+(extern constructor pliron_band_eq_bit_a64 pliron_band_eq_bit_a64)
+
+(rule 1 (lower_branch (brif (icmp _ (IntCC.NotEqual)
+                                  (band _ x @ (value_type (fits_in_64 ty))
+                                        (u64_from_iconst n))
+                                  (u64_from_iconst 0)) _ _)
+                     (two_targets taken not_taken))
+  (if-let true (pliron_band_eq_bit_a64))
+  (if-let bit (test_and_compare_bit_const ty n))
+  (emit_side_effect (tbnz taken not_taken x bit)))
 
 ;; PLIRON (`PLIRON_TBNZ_IREDUCE=0` off, default on): `brif (band (ireduce y), 2^k)` with
 ;; k inside the narrow type tests bit k of `y`'s own register: the `uxtb`/`uxth`
