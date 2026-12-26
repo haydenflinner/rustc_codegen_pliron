@@ -338,6 +338,17 @@ pub const DEFAULT_ON: &[&str] = &[
     // `PLIRON_VERIFY=full`. Test `burr_sched.rs`.
     // Off switch: `PLIRON_BURR_SCHED=0`.
     "PLIRON_BURR_SCHED",
+    // 2026-12-26 (`docs/history/2026-12-26-cubecl-throughput.md`): in
+    // `edgesink::push_to_use_blocks`, sink plain `notrap` non-volatile loads
+    // from high-load blocks (`>= 6` plain loads, e.g. CubeCL kernel metadata
+    // prologues) to the dominator-tree LCA of their use blocks (same loop
+    // depth, all intermediate paths store/call/side-effect free, 1 load -> 1
+    // load). Cuts 7-23 spills across all 8 cubek pool kernels (pool geomean
+    // 1.043x -> 0.990x, max_pool2d_forward_resnet_init 0.995x -> 0.841x,
+    // avg_pool2d_backward 1.292x -> 0.866x); cubecl-cpu 1068/1068; 6 popular
+    // crates flat/better; smoke 4,790 fns 0 bad under `PLIRON_VERIFY=full`.
+    // Test `edgesink_pushload.rs`. Off switch: `PLIRON_EDGESINK_PUSHLOAD=0`.
+    "PLIRON_EDGESINK_PUSHLOAD",
     // 2026-12-25 (HD §2-1 / §5-2): on x86-64, when a 32/64-bit `band`
     // (including BMI1 `blsr`) is both tested against zero and used again
     // in the same block (`while (x &= x - 1) != 0`), emit `blsr`/`and`
