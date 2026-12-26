@@ -6516,8 +6516,8 @@ Test `pliron-clif-opt/tests/shrinkwrap_retcall.rs`.
 
 ### `PLIRON_X64_SELCARRY_MEM`: sink exact-width loads into `adc_of_cmp`/`sbb_of_cmp`
 
-`isa/x64/lower.isle`, `isa/x64/lower/isle.rs` (opt-in `=1`; keyed in
-`stepcache.rs::VENDOR_KNOBS`).
+`isa/x64/lower.isle`, `isa/x64/lower/isle.rs` (default on since 2026-12-26,
+`=0` off; keyed in `stepcache.rs::VENDOR_KNOBS`).
 Adds `selcarry_cmp` so `adc_of_cmp` / `sbb_of_cmp` sink a `sinkable_load_exact`
 on either side of an unsigned compare directly into `x64_cmp_mem_reg`
 (`cmp %r, (%mem)`) or `x64_cmp` (`cmp (%mem), %r`), matching `emit_cmp` rules
@@ -6527,8 +6527,8 @@ loops such as `rayon::slice::sort::recurse`. Test
 
 ### `PLIRON_X64_BOR_SHL_LEA`: multi-use `(x << s) | k` -> `lea k(r), dst`
 
-`isa/x64/lower.isle`, `isa/x64/lower/isle.rs` (opt-in `=1`; keyed in
-`stepcache.rs::VENDOR_KNOBS`).
+`isa/x64/lower.isle`, `isa/x64/lower/isle.rs` (default on since 2026-12-26,
+`=0` off; keyed in `stepcache.rs::VENDOR_KNOBS`).
 Lowers `(bor ty (ishl _ _ s) k)` (and symmetric) for `ty` in `{i32, i64}` when
 the shifted value is multi-use and `0 < k < (1 << (s & (bits - 1)))` fits in
 positive `i32`, emitting non-destructive `lea k(r), dst` instead of `mov + or`.

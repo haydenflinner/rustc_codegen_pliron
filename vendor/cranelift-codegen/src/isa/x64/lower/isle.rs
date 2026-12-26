@@ -1578,21 +1578,22 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         )
     }
 
-    /// pliron (`PLIRON_X64_SELCARRY_MEM=1`, opt-in): sink an exact-width load
-    /// directly into `adc_of_cmp`/`sbb_of_cmp`'s `cmp`.
+    /// pliron (`PLIRON_X64_SELCARRY_MEM`, default on, `=0` off): sink an
+    /// exact-width load directly into `adc_of_cmp`/`sbb_of_cmp`'s `cmp`.
     #[inline]
     fn pliron_x64_selcarry_mem(&mut self) -> bool {
         static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_SELCARRY_MEM").as_deref() == Ok("1"));
+            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_SELCARRY_MEM").as_deref() != Ok("0"));
         *ON
     }
 
-    /// pliron (`PLIRON_X64_BOR_SHL_LEA=1`, opt-in): lower multi-use
-    /// `(x << s) | k` with disjoint bits (`0 < k < (1 << s)`) to `lea k(r)`.
+    /// pliron (`PLIRON_X64_BOR_SHL_LEA`, default on, `=0` off): lower
+    /// multi-use `(x << s) | k` with disjoint bits (`0 < k < (1 << s)`) to
+    /// `lea k(r)`.
     #[inline]
     fn pliron_x64_bor_shl_lea(&mut self) -> bool {
         static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_BOR_SHL_LEA").as_deref() == Ok("1"));
+            std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_BOR_SHL_LEA").as_deref() != Ok("0"));
         *ON
     }
 
