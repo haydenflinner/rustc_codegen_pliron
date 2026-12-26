@@ -6163,6 +6163,7 @@ Test `pliron-clif-opt/tests/band_negbool.rs`. Default on since 2026-12-26
 `csv`, `ripgrep` all down), checksums equal, smoke+std 8,581 fns 0 bad under
 `PLIRON_VERIFY=full`.
 
+<<<<<<< HEAD
 ### `PLIRON_A64_BIT_UBFX`: `icmp ne (band x, 2^k), 0` as `ubfx`
 
 `isa/aarch64/lower.isle` (`match_icmp_band_bit_ubfx`, `uextend_icmp_band_bit`,
@@ -6198,3 +6199,20 @@ combined with `PLIRON_A64_BIT_UBFX`).
   `orig_block` and `insert_block` inside the same loop so elaboration shares
   one computation instead of cloning the tree into every sibling arm.
   Tested in `pliron-clif-opt/tests/elabkeep_sib.rs`.
+
+### `PLIRON_SUBSUME_USES`: preserve `orig_use_count` across egraph `subsume` and GVN merges
+
+`egraph/mod.rs` (`pliron_subsume_uses_on`, `add_pure_enode`, `optimize_pure_enode`).
+When a rule rewrites an e-node via `(subsume new_val)`, `new_val` replaces
+`orig_value` without a `Union` link, leaving `orig_use_count[new_val] == 0`.
+Likewise when a newly synthesized e-node GVN-deduplicates onto an existing
+node, the new consumer was not reflected in `orig_use_count`. Multi-use
+subsumed sums (such as SHA-512's round `t1` used in both `a' = t1 + t2` and
+`e' = d + t1`, and message-schedule words `w[r]`) then passed
+`pliron_eclass_single_use` (`0 <= 1`) and `PLIRON_ADD_REASSOC_DOM` duplicated
+their entire addition sub-DAG into every consumer (+267 `add`s and +212 stack
+spills/reloads per SHA-512 block). Under `PLIRON_SUBSUME_USES=1` (opt-in,
+keyed in `stepcache.rs::VENDOR_KNOBS`), `subsume` propagates
+`orig_use_count[orig_value]` onto `subsuming_value` and new-node GVN hits bump
+`orig_use_count[orig_result]` to at least `2`. Test
+`pliron-clif-opt/tests/subsume_uses.rs`.

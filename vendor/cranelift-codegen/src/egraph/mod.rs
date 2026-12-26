@@ -95,6 +95,15 @@ impl Iterator for EgraphBlockIter<'_> {
 /// nodes. During the pass, Union nodes may exist, and instructions in
 /// the layout may refer to results of instructions that are not
 /// placed in the layout.
+/// PLIRON (`PLIRON_SUBSUME_USES=1`, opt-in): propagate `orig_use_count` across
+/// egraph `subsume` and new-node GVN deduplication so multi-use values cannot
+/// drop to `0` uses and be misclassified by `pliron_eclass_single_use`.
+#[inline]
+fn pliron_subsume_uses_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_SUBSUME_USES").as_deref() == Ok("1"))
+}
+
 pub struct EgraphPass<'a> {
     /// The function we're operating on.
     func: &'a mut Function,
@@ -274,6 +283,13 @@ where
                 self.available_block[result] = self.available_block[orig_result];
                 self.orig_use_count[orig_result] = self.orig_use_count[orig_result]
                     .saturating_add(self.orig_use_count[result])
+                    .min(2);
+            } else if pliron_subsume_uses_on() {
+                // PLIRON (`PLIRON_SUBSUME_USES`): a newly synthesized e-node
+                // that GVN-merges with an existing e-node adds a second consumer.
+                self.orig_use_count[orig_result] = self.orig_use_count[orig_result]
+                    .max(1)
+                    .saturating_add(1)
                     .min(2);
             }
             orig_result
@@ -466,6 +482,18 @@ where
         {
             optimized_values.clear();
             ctx.stats.pure_inst_subsume += 1;
+            // PLIRON (`PLIRON_SUBSUME_USES`): a subsumed node replaces
+            // `orig_value` without a `Union` link, so propagate `orig_value`'s
+            // saturated incoming use count onto `subsuming_value`; otherwise
+            // multi-use values drop to `orig_use_count == 0` and later
+            // `pliron_eclass_single_use` rules treat them as single-use and
+            // duplicate their sub-DAG into every consumer.
+            if pliron_subsume_uses_on() && subsuming_value != orig_value {
+                let orig_uses = ctx.orig_use_count[orig_value];
+                ctx.orig_use_count[subsuming_value] = ctx.orig_use_count[subsuming_value]
+                    .saturating_add(orig_uses)
+                    .min(2);
+            }
             subsuming_value
         } else {
             let mut union_value = orig_value;
