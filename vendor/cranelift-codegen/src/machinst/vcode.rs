@@ -147,6 +147,10 @@ std::thread_local! {
     /// region's calls.
     pub(crate) static PLIRON_SPLIT_SRET: core::cell::RefCell<Option<(crate::ir::Value, crate::FxHashSet<crate::ir::Block>)>> =
         const { core::cell::RefCell::new(None) };
+    /// PLIRON (`PLIRON_SHRINKWRAP_RETCALL`): teardown mode for a `RetCall`
+    /// emitted outside shrink-wrapping's save region (0 = full, 1 = frame
+    /// record only, 2 = bare jump).
+    pub(crate) static PLIRON_SW_RETCALL_MODE: core::cell::Cell<u8> = core::cell::Cell::new(0);
 }
 
 pub struct VCode<I: VCodeInst> {
@@ -782,6 +786,11 @@ impl<I: VCodeInst> VCode<I> {
         let clob: crate::FxHashSet<regalloc2::PReg> =
             fl.clobbered_callee_saves.iter().map(|r| regalloc2::PReg::from(r.to_reg())).collect();
         let bad = |a: regalloc2::Allocation| a.is_stack() || a.as_reg().is_some_and(|r| clob.contains(&r));
+        static RETCALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let sw_retcall = I::pliron_supports_sw_retcall()
+            && *RETCALL.get_or_init(|| {
+                std::env::var("PLIRON_SHRINKWRAP_RETCALL").as_deref() == Ok("1")
+            });
         let nb = self.num_blocks();
         let mut needs = vec![false; nb];
         let mut rets = vec![false; nb];
@@ -796,7 +805,16 @@ impl<I: VCodeInst> VCode<I> {
                         rets[b] = true;
                         continue;
                     }
-                    MachTerminator::RetCall => return None,
+                    MachTerminator::RetCall => {
+                        if !sw_retcall || fl.tail_args_size != 0 {
+                            return None;
+                        }
+                        rets[b] = true;
+                        if ra.inst_allocs(InsnIndex::new(i)).iter().any(|&a| bad(a)) {
+                            needs[b] = true;
+                        }
+                        continue;
+                    }
                     _ => {}
                 }
                 if !inst.pliron_frame_free() || ra.inst_allocs(InsnIndex::new(i)).iter().any(|&a| bad(a)) {
@@ -6730,12 +6748,25 @@ impl<I: VCodeInst> VCode<I> {
                                 if let Some(ref z) = alt_zero {
                                     do_emit(z, &mut disasm, &mut buffer, &mut state);
                                 } else {
+                                    let sw_rc = self.insts[iix.index()].is_term()
+                                        == MachTerminator::RetCall
+                                        && shrink
+                                            .as_ref()
+                                            .is_some_and(|(_, full)| !full[block.index()]);
+                                    if sw_rc {
+                                        PLIRON_SW_RETCALL_MODE.with(|c| {
+                                            c.set(if sw_frame.is_some() { 2 } else { 1 });
+                                        });
+                                    }
                                     do_emit(
                                         &self.insts[iix.index()],
                                         &mut disasm,
                                         &mut buffer,
                                         &mut state,
                                     );
+                                    if sw_rc {
+                                        PLIRON_SW_RETCALL_MODE.with(|c| c.set(0));
+                                    }
                                 }
                             }
 

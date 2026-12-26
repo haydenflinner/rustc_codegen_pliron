@@ -9942,7 +9942,11 @@ impl Context {
         };
         let insts: Vec<crate::ir::Inst> = f.layout.block_insts(b).collect();
         for (k, &i) in insts.iter().enumerate() {
-            if !f.dfg.insts[i].opcode().is_call() {
+            let iop = f.dfg.insts[i].opcode();
+            if !iop.is_call() {
+                continue;
+            }
+            if matches!(iop, Opcode::ReturnCall | Opcode::ReturnCallIndirect) {
                 continue;
             }
             let res: Vec<crate::ir::Value> = f.dfg.inst_results(i).to_vec();
@@ -10030,8 +10034,13 @@ impl Context {
             std::env::var("PLIRON_SHRINKWRAP_MAXLIVEIN").ok().and_then(|v| v.parse().ok()).unwrap_or(3)
         });
         let Some(entry) = self.func.layout.entry_block() else { return };
+        static SW_RETCALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let sw_retcall = *SW_RETCALL.get_or_init(|| {
+            std::env::var("PLIRON_SHRINKWRAP_RETCALL").as_deref() == Ok("1")
+        });
+        let is_retcall = |op: Opcode| matches!(op, Opcode::ReturnCall | Opcode::ReturnCallIndirect);
         let frame_op = |op: Opcode| {
-            op.is_call()
+            (op.is_call() && !(sw_retcall && is_retcall(op)))
                 || matches!(op, Opcode::StackAddr | Opcode::TlsValue | Opcode::DynamicStackAddr
                     | Opcode::GetFramePointer | Opcode::GetStackPointer | Opcode::GetReturnAddress)
         };
@@ -10101,8 +10110,10 @@ impl Context {
         // its callee-saved register from the entry on (pulldown's
         // `scan_nextline`: the end pointer, used after the SIMD loop rejoins).
         let small_ret = |f: &crate::ir::Function, b: crate::ir::Block| {
-            f.layout.last_inst(b).is_some_and(|t| f.dfg.insts[t].opcode().is_return())
-                && f.layout.block_insts(b).count() <= 4
+            f.layout.last_inst(b).is_some_and(|t| {
+                let op = f.dfg.insts[t].opcode();
+                op.is_return() || (sw_retcall && is_retcall(op))
+            }) && f.layout.block_insts(b).count() <= 4
         };
         let mut climbs = 0;
         loop {
@@ -10147,7 +10158,10 @@ impl Context {
         if !*COLD.get_or_init(|| std::env::var("PLIRON_SHRINKWRAP_COLD").as_deref() == Ok("1")) {
             let f = &self.func;
             let is_ret = |b: crate::ir::Block| {
-                f.layout.last_inst(b).is_some_and(|t| f.dfg.insts[t].opcode().is_return())
+                f.layout.last_inst(b).is_some_and(|t| {
+                    let op = f.dfg.insts[t].opcode();
+                    op.is_return() || (sw_retcall && is_retcall(op))
+                })
             };
             let warm_exit = f.layout.blocks().any(|b| {
                 !self.domtree.block_dominates(sb, b)
@@ -10170,7 +10184,10 @@ impl Context {
             .blocks()
             .filter(|&b| {
                 !self.domtree.block_dominates(sb, b)
-                    && self.func.layout.last_inst(b).is_some_and(|t| self.func.dfg.insts[t].opcode().is_return())
+                    && self.func.layout.last_inst(b).is_some_and(|t| {
+                        let op = self.func.dfg.insts[t].opcode();
+                        op.is_return() || (sw_retcall && is_retcall(op))
+                    })
                     && self.func.layout.block_insts(b).count() <= 4
             })
             .collect();

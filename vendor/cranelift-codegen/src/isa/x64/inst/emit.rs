@@ -2378,19 +2378,24 @@ fn emit_return_call_common_sequence<T>(
         state.ymm_dirty = false;
     }
 
-    for inst in
-        X64ABIMachineSpec::gen_clobber_restore(CallConv::Tail, &info.flags, state.frame_layout())
-    {
-        inst.emit(sink, info, state);
+    let sw_mode = crate::machinst::vcode::PLIRON_SW_RETCALL_MODE.with(|c| c.get());
+    if sw_mode == 0 {
+        for inst in
+            X64ABIMachineSpec::gen_clobber_restore(CallConv::Tail, &info.flags, state.frame_layout())
+        {
+            inst.emit(sink, info, state);
+        }
     }
 
-    for inst in X64ABIMachineSpec::gen_epilogue_frame_restore(
-        CallConv::Tail,
-        &info.flags,
-        &info.isa_flags,
-        state.frame_layout(),
-    ) {
-        inst.emit(sink, info, state);
+    if sw_mode < 2 {
+        for inst in X64ABIMachineSpec::gen_epilogue_frame_restore(
+            CallConv::Tail,
+            &info.flags,
+            &info.isa_flags,
+            state.frame_layout(),
+        ) {
+            inst.emit(sink, info, state);
+        }
     }
 
     let incoming_args_diff = state.frame_layout().tail_args_size - call_info.new_stack_arg_size;

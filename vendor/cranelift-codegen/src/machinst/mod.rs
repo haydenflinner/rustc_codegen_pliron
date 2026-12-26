@@ -609,6 +609,14 @@ pub trait MachInst: Clone + Debug {
         false
     }
 
+    /// PLIRON: whether this ISA's `ReturnCall` emitter honors
+    /// `vcode::PLIRON_SW_RETCALL_MODE` (skipping callee-save and/or
+    /// frame-record teardown for tail calls outside shrink-wrapping's
+    /// save region).
+    fn pliron_supports_sw_retcall() -> bool {
+        false
+    }
+
     /// PLIRON: the size of every instruction when the encoding is fixed
     /// (aarch64: 4), so emission can estimate a loop's byte size from its
     /// instruction count. `None` for variable-length encodings.

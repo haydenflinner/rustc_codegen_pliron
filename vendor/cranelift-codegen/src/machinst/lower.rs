@@ -804,6 +804,14 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
     /// LLVM gets the same effect from a `COPY` into the physical register
     /// at the call. `PLIRON_ARGCOPY=0` disables.
     fn arg_detach(&mut self, args: &[ValueRegs<Reg>]) -> Option<Vec<ValueRegs<Reg>>> {
+        self.arg_detach_inner(args, false)
+    }
+
+    fn arg_detach_inner(
+        &mut self,
+        args: &[ValueRegs<Reg>],
+        passthrough_tail: bool,
+    ) -> Option<Vec<ValueRegs<Reg>>> {
         static ARGCOPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ARGCOPY.get_or_init(|| std::env::var_os("PLIRON_ARGCOPY").is_none_or(|v| v != "0")) {
             return None;
@@ -811,6 +819,17 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         let inst = self.cur_inst?;
         let mut multi: SmallVec<[Reg; 8]> = smallvec![];
         let mut tys: SmallVec<[(Reg, Value); 8]> = smallvec![];
+        let tail_sig = if passthrough_tail {
+            match self.f.dfg.insts[inst] {
+                InstructionData::Call { func_ref, .. } => {
+                    Some((self.f.dfg.ext_funcs[func_ref].signature, 0usize))
+                }
+                InstructionData::CallIndirect { sig_ref, .. } => Some((sig_ref, 1usize)),
+                _ => None,
+            }
+        } else {
+            None
+        };
         // PLIRON (`PLIRON_ARGDIRECT=0` restores the old test): a value
         // used only by this call dies at the call — its fixed-arg pin
         // is free — so detach only on *direct* multi-use
@@ -821,7 +840,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         // a `movl` per call. Read per call inst so tests can toggle it
         // within one process.
         let argdirect = std::env::var("PLIRON_ARGDIRECT").as_deref() != Ok("0");
-        for &v in self.f.dfg.inst_args(inst) {
+        for (pos, &v) in self.f.dfg.inst_args(inst).iter().enumerate() {
             let v = self.f.dfg.resolve_aliases(v);
             let multi_use = match self.f.dfg.value_def(v) {
                 ValueDef::Result(..) => {
@@ -842,17 +861,30 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                 // instructions in sequence: a wrapper passing `(0, a, b,
                 // c, d)` on to a callee went through scratch registers and
                 // overwrote `x0` twice (9 moves for 5).
-                ValueDef::Param(b, _) => {
-                    !(argparam_mode() != 0
-                        && self.value_direct_uses[v] == 1
-                        && self.f.layout.inst_block(inst) == Some(b)
-                        && (argparam_mode() == 2 || self.f.layout.entry_block() == Some(b))
-                        && !self
-                            .f
-                            .layout
-                            .block_insts(b)
-                            .take_while(|&i| i != inst)
-                            .any(|i| self.f.dfg.insts[i].opcode().is_call()))
+                ValueDef::Param(b, pidx) => {
+                    let passthrough = tail_sig.is_some_and(|(sig_ref, off)| {
+                        pos >= off && {
+                            let arg_idx = pos - off;
+                            let csig = &self.f.dfg.signatures[sig_ref];
+                            self.f.layout.entry_block() == Some(b)
+                                && pidx == arg_idx
+                                && self.f.signature.call_conv == csig.call_conv
+                                && self.f.signature.params.len() > arg_idx
+                                && csig.params.len() > arg_idx
+                                && self.f.signature.params[..=arg_idx] == csig.params[..=arg_idx]
+                        }
+                    });
+                    !passthrough
+                        && !(argparam_mode() != 0
+                            && self.value_direct_uses[v] == 1
+                            && self.f.layout.inst_block(inst) == Some(b)
+                            && (argparam_mode() == 2 || self.f.layout.entry_block() == Some(b))
+                            && !self
+                                .f
+                                .layout
+                                .block_insts(b)
+                                .take_while(|&i| i != inst)
+                                .any(|i| self.f.dfg.insts[i].opcode().is_call()))
                 }
                 _ => false,
             };
@@ -1106,11 +1138,16 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         args: &[ValueRegs<Reg>],
         skip_uext: &[bool],
     ) -> CallArgList {
-        static TAILARGCOPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let copied = if *TAILARGCOPY.get_or_init(|| std::env::var("PLIRON_TAILARGCOPY").as_deref() != Ok("0")) {
-            self.arg_detach(args)
-        } else {
-            None
+        static TAILARGCOPY: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let mode = *TAILARGCOPY.get_or_init(|| match std::env::var("PLIRON_TAILARGCOPY").as_deref() {
+            Ok("0") => 0,
+            Ok("2") => 2,
+            _ => 1,
+        });
+        let copied = match mode {
+            0 => None,
+            2 => self.arg_detach_inner(args, true),
+            _ => self.arg_detach(args),
         };
         let args: &[ValueRegs<Reg>] = copied.as_deref().unwrap_or(args);
         let (uses, insts) = self.vcode.abi().gen_call_args(

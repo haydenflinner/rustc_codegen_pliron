@@ -220,12 +220,27 @@ enum Slot {
 
 /// Returns the number of stubs installed.
 pub fn run(func: &mut Function) -> usize {
-    run_with(func, pliron_cfg::env_is("PLIRON_TMPARAM_DEDUP", "1"))
+    run_with_skip(func, None)
+}
+
+pub fn run_with_skip(
+    func: &mut Function,
+    skip_loop_blocks: Option<&FxHashSet<Block>>,
+) -> usize {
+    run_with_opts(func, pliron_cfg::env_is("PLIRON_TMPARAM_DEDUP", "1"), skip_loop_blocks)
 }
 
 /// [`run`], with `dedup`: external operands that agree member by member
 /// share one param.
 pub fn run_with(func: &mut Function, dedup: bool) -> usize {
+    run_with_opts(func, dedup, None)
+}
+
+fn run_with_opts(
+    func: &mut Function,
+    dedup: bool,
+    skip_loop_blocks: Option<&FxHashSet<Block>>,
+) -> usize {
     // The text keys cost one `display_inst` per inst of every block, and
     // nearly every block is alone in its group. `coarse_key` is a function
     // of the text key, so a block alone under it is alone under the text
@@ -238,7 +253,11 @@ pub fn run_with(func: &mut Function, dedup: bool) -> usize {
     let ck: Vec<(Block, Option<u64>)> = func
         .layout
         .blocks()
-        .map(|b| (b, coarse_key(func, b)))
+        .map(|b| {
+            let skip = skip_loop_blocks
+                .is_some_and(|s| !func.layout.is_cold(b) && s.contains(&b));
+            (b, if skip { None } else { coarse_key(func, b) })
+        })
         .collect();
     for &(_, k) in &ck {
         if let Some(k) = k {
@@ -264,6 +283,9 @@ pub fn run_with(func: &mut Function, dedup: bool) -> usize {
     if merges.len() >= 2 {
         let mut groups: FxHashMap<String, Vec<Member>> = FxHashMap::default();
         for b in func.layout.blocks() {
+            if skip_loop_blocks.is_some_and(|s| !func.layout.is_cold(b) && s.contains(&b)) {
+                continue;
+            }
             if let Some((k, m)) = key_of(func, b) {
                 groups.entry(k).or_default().push(m);
             }

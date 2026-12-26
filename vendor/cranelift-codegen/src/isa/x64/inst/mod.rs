@@ -2506,6 +2506,10 @@ impl MachInst for Inst {
         }
     }
 
+    fn pliron_supports_sw_retcall() -> bool {
+        true
+    }
+
     fn pliron_frame_free(&self) -> bool {
         match self {
             // Control flow and no-code pseudo-instructions have no frame

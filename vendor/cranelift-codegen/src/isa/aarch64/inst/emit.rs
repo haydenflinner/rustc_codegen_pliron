@@ -5957,16 +5957,19 @@ fn emit_return_call_common_sequence<T>(
     state: &mut EmitState,
     info: &ReturnCallInfo<T>,
 ) {
-    for inst in AArch64MachineDeps::gen_clobber_restore(
-        CallConv::Tail,
-        &emit_info.flags,
-        state.frame_layout(),
-    ) {
-        inst.emit(sink, emit_info, state);
+    let sw_mode = crate::machinst::vcode::PLIRON_SW_RETCALL_MODE.with(|c| c.get());
+    if sw_mode == 0 {
+        for inst in AArch64MachineDeps::gen_clobber_restore(
+            CallConv::Tail,
+            &emit_info.flags,
+            state.frame_layout(),
+        ) {
+            inst.emit(sink, emit_info, state);
+        }
     }
 
     let setup_area_size = state.frame_layout().setup_area_size;
-    if setup_area_size > 0 {
+    if setup_area_size > 0 && sw_mode < 2 {
         // N.B.: sp is already adjusted to the appropriate place by the
         // clobber-restore code (which also frees the fixed frame). Hence, there
         // is no need for the usual `mov sp, fp` here.
@@ -5996,7 +5999,7 @@ fn emit_return_call_common_sequence<T>(
         }
     }
 
-    if (setup_area_size > 0 || info.sign_return_address_all)
+    if ((setup_area_size > 0 && sw_mode < 2) || info.sign_return_address_all)
         && let Some(key) = info.key
     {
         sink.put4(key.enc_auti_hint());

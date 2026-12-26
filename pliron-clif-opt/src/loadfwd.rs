@@ -2086,6 +2086,89 @@ fn load_only_dyn_owners(
         .collect()
 }
 
+/// True if `op` can read/write memory, synchronize, or invoke another function.
+#[inline]
+fn is_mem_or_call(op: Opcode) -> bool {
+    op.can_load()
+        || op.can_store()
+        || op.is_call()
+        || matches!(
+            op,
+            Opcode::Fence
+                | Opcode::AtomicRmw
+                | Opcode::AtomicCas
+                | Opcode::AtomicLoad
+                | Opcode::AtomicStore
+        )
+}
+
+/// Walk at most 16 instructions in `b` (starting strictly after `start_after`,
+/// or from the top if `None`). Returns:
+/// - `Some(None)` if `b` terminates in `Return`/`Trap` with zero mem/call ops;
+/// - `Some(Some(dst))` if `b` terminates in unconditional `Jump(dst)` (`dst != b`)
+///   with zero mem/call ops;
+/// - `None` otherwise.
+fn block_pure_to_exit(
+    func: &Function,
+    b: Block,
+    start_after: Option<Inst>,
+) -> Option<Option<Block>> {
+    let mut seen = start_after.is_none();
+    let mut steps = 0usize;
+    for inst in func.layout.block_insts(b) {
+        if !seen {
+            if Some(inst) == start_after {
+                seen = true;
+            }
+            continue;
+        }
+        steps += 1;
+        if steps > 16 {
+            return None;
+        }
+        let op = func.dfg.insts[inst].opcode();
+        if is_mem_or_call(op) {
+            return None;
+        }
+        if op.is_terminator() {
+            return match func.dfg.insts[inst] {
+                InstructionData::MultiAry {
+                    opcode: Opcode::Return,
+                    ..
+                }
+                | InstructionData::Trap {
+                    opcode: Opcode::Trap,
+                    ..
+                } => Some(None),
+                InstructionData::Jump { destination, .. } => {
+                    let dst = destination.block(&func.dfg.value_lists);
+                    (dst != b).then_some(Some(dst))
+                }
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// `PLIRON_LOADFWD_TERMCALL`: a non-exception call whose post-call path
+/// reaches `Return`/`Trap` (directly or via one pure `Jump` block) with zero
+/// intervening memory or call ops cannot leave a lasting alias visible to any
+/// subsequent instruction in this function (a stronger property than
+/// `nocapture`). `TryCall`/`TryCallIndirect` are excluded because their unwind
+/// edge re-enters this function.
+fn is_terminal_call(func: &Function, b: Block, i: Inst) -> bool {
+    match func.dfg.insts[i].opcode() {
+        Opcode::ReturnCall | Opcode::ReturnCallIndirect => true,
+        Opcode::Call | Opcode::CallIndirect => match block_pure_to_exit(func, b, Some(i)) {
+            Some(None) => true,
+            Some(Some(dst)) => matches!(block_pure_to_exit(func, dst, None), Some(None)),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 pub fn isolated_escapes_x(
     func: &Function,
     noalias: &FxHashSet<Value>,
@@ -2160,6 +2243,7 @@ fn isolated_escapes_dyn(
     if cand.is_empty() {
         return ((cand, escapes, ncc_bad), FxHashMap::default());
     }
+    let termcall = pliron_cfg::env_is("PLIRON_LOADFWD_TERMCALL", "1");
     let dyn_owner = if loadadd {
         load_only_dyn_owners(func, noalias, ps, &cand)
     } else {
@@ -2287,12 +2371,13 @@ fn isolated_escapes_dyn(
                     }
                     escapes.entry(r).or_default().push(b);
                     let bounded = data.opcode().is_call()
-                        && match data {
+                        && (match data {
                             InstructionData::CallIndirect { .. }
                             | InstructionData::TryCallIndirect { .. } => k.checked_sub(1),
                             _ => Some(k),
                         }
-                        .is_some_and(|ai| nocap.contains_key(&(i, ai as u32)));
+                        .is_some_and(|ai| nocap.contains_key(&(i, ai as u32)))
+                            || (termcall && is_terminal_call(func, b, i)));
                     if !bounded {
                         ncc_bad.insert(r);
                     }

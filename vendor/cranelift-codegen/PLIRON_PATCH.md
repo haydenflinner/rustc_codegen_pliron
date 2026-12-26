@@ -6467,3 +6467,20 @@ never accepted). When proven, lowers `fcvt_to_uint_sat.{i8,i16,i32}` and the
 widened `ireduce.{i8,i16}(umin(umax(fcvt_to_uint_sat.i32 val, 0), max_k))`
 forms directly to `x64_cvttss2si32`/`x64_cvttsd2si32` with no `maxss`/`minss`
 clamp or overflow repair. Test `pliron-clif-opt/tests/x64_fcvt_inrange.rs`.
+
+### `PLIRON_SHRINKWRAP_RETCALL`, `PLIRON_X30_NONPREF`, `PLIRON_TAILARGCOPY=2`
+
+`machinst/mod.rs`, `machinst/vcode.rs`, `context.rs`, `isa/aarch64/inst/{mod,emit}.rs`,
+`isa/x64/inst/{mod,emit}.rs`, `isa/aarch64/abi.rs`, `machinst/lower.rs`:
+- `PLIRON_SHRINKWRAP_RETCALL`: extends shrink-wrapping (`pliron_shrink_wrap` and
+  `shrink_split`) to functions with register-only `MachTerminator::RetCall`
+  (`tail_args_size == 0`, aarch64 and x64), emitting frame-free or
+  frame-record-only tail calls outside `S` and bailing out whenever a `RetCall`
+  is reachable from `S` without dominance. Keyed in `stepcache.rs::VENDOR_KNOBS`.
+- `PLIRON_X30_NONPREF`: puts `x30` (`lr`) in `non_preferred_regs_by_class[0]`
+  instead of `preferred_regs_by_class[0]` on aarch64 so regalloc2 exhausts
+  `x0..x18` before clobbering `lr` and preventing `PLIRON_SHRINKWRAP_FRAME=2`.
+- `PLIRON_TAILARGCOPY=2`: skips `arg_detach` on pass-through entry parameters
+  forwarded to a `return_call` at the exact same ABI argument position and
+  prefix signature.
+Test `pliron-clif-opt/tests/shrinkwrap_retcall.rs`.

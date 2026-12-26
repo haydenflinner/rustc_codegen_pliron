@@ -3101,8 +3101,20 @@ fn s_tailmerge(p: &mut Pipe, _an: &mut Analysis) -> usize {
     k
 }
 
-fn s_tailmergep(p: &mut Pipe, _an: &mut Analysis) -> usize {
-    let k = tailmergep::run(&mut p.clctx.func);
+fn s_tailmergep(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = if pliron_cfg::env_is("PLIRON_TMPARAM_NOLOOP", "1") {
+        let lp = an.cfg_dt_la(&p.clctx.func).la;
+        let skip: rustc_hash::FxHashSet<_> = p
+            .clctx
+            .func
+            .layout
+            .blocks()
+            .filter(|&b| lp.innermost_loop(b).is_some())
+            .collect();
+        tailmergep::run_with_skip(&mut p.clctx.func, Some(&skip))
+    } else {
+        tailmergep::run(&mut p.clctx.func)
+    };
     p.stats.merged += k;
     k
 }
@@ -7940,6 +7952,13 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
         },
+        // `PLIRON_LOADFWD3` (opt-in): post-`egraph2` load forwarding. `egraph2`
+        // GVN-merges address expressions that were distinct before `slotprom`/
+        // `jumpthread` (e.g. `lol_html` `tag_name_state` / `tag_open_state`
+        // `load.i8 v29` + `uload8.i64 v29`), exposing duplicate byte reloads
+        // that earlier `loadfwd`/`loadfwd2` could not match.
+        step("loadfwd3", "loadfwd2", Gate::OptIn("PLIRON_LOADFWD3"), s_loadfwd2)
+            .needs(shape::LOAD),
         // Demanded bits: masks nobody reads go, and narrow i8/i16 chains
         // that are extended or stored narrow are rebuilt wide (the
         // `ireduce` `uxtb`s and the root extend on aarch64, the per-op
