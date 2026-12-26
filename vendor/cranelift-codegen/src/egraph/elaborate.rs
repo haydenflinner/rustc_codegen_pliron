@@ -275,18 +275,19 @@ pub(crate) fn keep_vconst(func: &Function, inst: Inst) -> bool {
     elab_keep_vconst_on() && func.dfg.insts[inst].opcode() == crate::ir::Opcode::Vconst
 }
 
-/// PLIRON (`PLIRON_ELABKEEP_ADDR`, opt-in, `=1` on): an `iadd`/`isub` with
-/// one `iconst` operand (a hoisted struct-field/table base pointer) keeps the
-/// pipeline's out-of-loop placement across call-free loops. With
-/// `PLIRON_ELABPOP=1`, a popped loop stack leaves the `iconst` operand in
-/// the body block and sinks `v1 + 280` / `v1 + 354` back into the loop (in
-/// `csv_core::reader::Reader::read_record`, adding `+6.03M` `add`s next to
-/// `[x_base, x_idx]` byte loads). Stopping at `call_loops` avoids pinning
-/// extra values across calls. When hoisted, any in-loop `iconst` operand is
-/// cloned into the hoist block.
+/// PLIRON (`PLIRON_ELABKEEP_ADDR`, default on on aarch64, `=0` off, `=1` on):
+/// an `iadd`/`isub` with one `iconst` operand (a hoisted struct-field/table
+/// base pointer) keeps the pipeline's out-of-loop placement across call-free
+/// loops. With `PLIRON_ELABPOP=1`, a popped loop stack leaves the `iconst`
+/// operand in the body block and sinks `v1 + 280` / `v1 + 354` back into the
+/// loop (in `csv_core::reader::Reader::read_record`, adding `+6.03M` `add`s
+/// next to `[x_base, x_idx]` byte loads). Gated to aarch64 by default because
+/// x86-64 folds `[base + idx + disp]` directly. Stopping at `call_loops`
+/// avoids pinning extra values across calls. When hoisted, any in-loop
+/// `iconst` operand is cloned into the hoist block.
 pub(crate) fn elab_keep_addr_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_ADDR").as_deref() == Ok("1"))
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    crate::pliron_aarch64_knob(&ON, "PLIRON_ELABKEEP_ADDR")
 }
 
 fn is_iconst_val(func: &Function, v: Value) -> bool {

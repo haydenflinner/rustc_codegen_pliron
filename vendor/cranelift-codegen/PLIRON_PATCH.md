@@ -6087,4 +6087,6 @@ call-free loops (`!call_loops.contains(&l)`), cloning any non-dominating
 Test `pliron-clif-opt/tests/elabkeep_addr.rs`. On `csv` exact callgrind:
 `548.51M -> 542.86M` (`-5.65M`, `read_record` `208.48M -> 202.86M`);
 `tokio -0.54M`, `zstd -0.03M`, `blake3 -0.02M`, `ripgrep +0.03M`,
-`arrow +0.01M`, `image`/`httparse`/`rayon`/`sha2` `0.00M`.
+`arrow +0.01M`, `image`/`httparse`/`rayon`/`sha2` `0.00M`. Default on on
+aarch64 since 2026-12-26 (`pliron_aarch64_knob`; `PLIRON_ELABKEEP_ADDR=0` off,
+`=1` on on any target).
