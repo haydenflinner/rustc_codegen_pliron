@@ -1473,7 +1473,8 @@
 (rule isub_base_case -4 (lower (isub (ty_int_ref_scalar_64_extract ty) x y))
       (sub_rs_shift ty x y))
 
-;; PLIRON (`PLIRON_A64_SHIFTREG`, opt-in, HD §2-4 / §2-5 / §3-2): fold a
+;; PLIRON (`PLIRON_A64_SHIFTREG`, default on since 2026-12-26, `=0` off,
+;; HD §2-4 / §2-5 / §3-2): fold a
 ;; constant logical or arithmetic right shift into `sub` (i32/i64 only:
 ;; narrower values carry unspecified high bits that `lsr`/`asr` would shift in).
 ;; Dispatched from `isub_base_case` so it never competes with `isub_extend`,
@@ -2404,7 +2405,8 @@
   (if-let true (u64_gt ys 0))
   (a64_extr ty x y (imm_shift_from_u8 ys)))
 
-;; PLIRON (`PLIRON_A64_SHIFTREG`, opt-in, HD §2-8 / §3-2): fold a constant
+;; PLIRON (`PLIRON_A64_SHIFTREG`, default on since 2026-12-26, `=0` off,
+;; HD §2-8 / §3-2): fold a constant
 ;; logical or arithmetic right shift into `orr` (i32/i64 only; mirrors the
 ;; `band_*_op` and `bxor_*_op` rules below). Dispatched from `bor_fits_in_64`
 ;; so `bor_not`, `extr_32_or_64`, `bfi`, `ccmp`, and `bor_lsr_op_narrow` all

@@ -5932,7 +5932,11 @@ types are excluded because they carry unspecified upper bits that `lsr`/`asr`
 would shift into the result. Dispatching from the base cases guarantees
 `bor_not`, `extr_32_or_64`, `bfi`, `ccmp`, `bor_lsr_op_narrow`, `isub_extend`,
 `isub_imm12*`, `isub_narrow_src`, and `isub_ishl` keep priority. Test
-`pliron-clif-opt/tests/aarch64_shiftreg.rs`. Opt-in (`PLIRON_A64_SHIFTREG=1`).
+`pliron-clif-opt/tests/aarch64_shiftreg.rs`. Default on since 2026-12-26
+(`PLIRON_A64_SHIFTREG=0` off): `hd_prev_pow2_smear` 15 -> 8 (-7),
+`hd_next_pow2_smear` 15 -> 9 (-6), `hd_abs_hack` 4 -> 3 (-1), `hd_sign_hack`
+5 -> 4 (-1), `hd_avg_ceil_u64` 5 -> 4 (-1) — all 5 at LLVM parity;
+`appbench-ext` `lz4_roundtrip` 1.087x -> 1.086x, `chacha_arx` 1.012x -> 1.012x.
 
 ### `PLIRON_ELABKEEP_EXACT`: `ELABKEEP`'s operand rule by loops, not blocks
 

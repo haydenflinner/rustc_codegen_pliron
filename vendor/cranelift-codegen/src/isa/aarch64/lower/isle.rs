@@ -2343,11 +2343,11 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         *ON.get_or_init(|| std::env::var("PLIRON_A64_NEGSHL").as_deref() != Ok("0"))
     }
 
-    /// PLIRON (`PLIRON_A64_SHIFTREG`, opt-in, `=1` on): fold constant `ushr`/`sshr`
+    /// PLIRON (`PLIRON_A64_SHIFTREG`, default on, `=0` off): fold constant `ushr`/`sshr`
     /// into `orr`/`sub` (i32/i64).
     fn pliron_a64_shiftreg(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_A64_SHIFTREG").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_SHIFTREG").as_deref() != Ok("0"))
     }
 
     /// PLIRON (`PLIRON_A64_TLSOUT`, default on, `=0` off): the ELF TLSDESC sequence adds
