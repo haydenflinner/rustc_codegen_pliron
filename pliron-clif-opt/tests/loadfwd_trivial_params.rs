@@ -136,7 +136,12 @@ fn one_value_through_a_nest_adds_no_params() {
 fn a_value_that_changes_keeps_its_param() {
     let (before, f) = run(STORED);
     assert_eq!(loads(&f), 1, "{}", f.display());
-    // Entry value and stored value meet at the outer header.
-    assert_eq!(params(&f, 1), params(&before, 1) + 1, "{}", f.display());
+    // Entry value (`v3`) and stored back-edge value (`v14`) meet at the
+    // outer header (`block1`), where existing param `v6` already carries
+    // exactly `(v3, v14)` — `PLIRON_LF_DEDUPPHI` reuses `v6` instead of
+    // appending a duplicate param, while the inner loop header (`block2`)
+    // keeps its new param (`v19`, since `v11 != v19` on its back edge).
+    assert_eq!(params(&f, 1), params(&before, 1), "block1 should reuse existing v6:\n{}", f.display());
+    assert_eq!(params(&f, 2), params(&before, 2) + 1, "block2 must keep its real PRE param:\n{}", f.display());
     same(&before, &f);
 }
