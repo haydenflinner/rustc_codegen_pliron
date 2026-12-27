@@ -6647,3 +6647,40 @@ that fail to fall through and emit an unconditional `jmp`, even though
 successors (full parity with `layout_cost`, zero-alloc inline distinct count).
 Test `pliron-clif-opt/tests/place_opt_jmp.rs`. Measurements:
 `docs/history/2026-12-26-x64-place-opt-jmp.md`.
+
+### `PLIRON_DERIVED_LOOPPARAM`: drop loop-header derived scaled-pointer params
+
+`src/context.rs` (`Context::derived_loopparam`, called right after
+`exit_offparam`; keyed in `stepcache.rs::VENDOR_KNOBS`). At a loop header `h`,
+if block parameter `p_j` equals `base + (p_i << shift)` (`shift` in `0..=4`,
+`base` loop-invariant) on every incoming edge — including an entry edge passing
+`arg_i = 0, arg_j = base` — and `p_j` is used only inside `h` as a load/store
+address while at least one backedge computes `arg_j` inside the loop solely for
+that backedge, drops `p_j`, materializes `base + (p_i << shift)` right before
+`p_j`'s first use in `h`, and removes the dead backedge arithmetic. Eliminates
+duplicate loop-carried scaled pointers in loops with non-constant branchless
+index updates (e.g. `core::slice::sort::unstable::quicksort` `gap = base +
+(num_lt << 4)` where `num_lt += is_lt`), enabling in-place `shl` + SIB
+addressing and folded load-compares. Test
+`pliron-clif-opt/tests/derived_loopparam.rs`.
+
+### `PLIRON_X64_SELADD_IMM`: rewrite `iadd(p, select(cond, k, 0))` to `select(cond, iadd(p, k), p)`
+
+`src/context.rs` (`Context::x64_seladd_imm`, called right after
+`derived_loopparam`, x86-64 only; keyed in `stepcache.rs::VENDOR_KNOBS`).
+Rewrites single-use `iadd(p, select(cond, k, 0))` (`k` nonzero `simm32`,
+`i32`/`i64`, `select` in the same block) into `select(cond, iadd(p, k), p)`,
+lowering to `lea k(p), tmp; cmov tmp, p` (2 register-only instructions) instead
+of `mov $0, r; cmov [rip+const], r; add r, p` (constant-pool load + 3 insns).
+Targets conditional pointer steps such as `small_sort_general` and
+`sort8_stable`. Test `pliron-clif-opt/tests/x64_seladd_imm.rs`.
+
+### `PLIRON_BOOL_NE_XOR`: rewrite materialized `icmp.i8 ne` of two `{0, 1}` booleans to `bxor.i8`
+
+`src/context.rs` (`Context::bool_ne_xor`, called right after `x64_seladd_imm`;
+keyed in `stepcache.rs::VENDOR_KNOBS`). Rewrites materialized `icmp.i8 ne a, b`
+into `bxor.i8 a, b` when both operands are non-constant `{0, 1}` booleans
+(defined by `icmp`/`fcmp`/`band(_, 1)`) and the result is not consumed
+exclusively by `brif`/`select`. Turns `cmp; setne` (x86-64) or `cmp; cset`
+(aarch64) into a single `xor`/`eor` (e.g. `BooleanArray::from_unary` negate
+predicate). Test `pliron-clif-opt/tests/bool_ne_xor.rs`.
