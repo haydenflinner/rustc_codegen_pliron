@@ -112,13 +112,11 @@ pub struct Cleaned {
 }
 
 /// Erase unused side-effect-free ops of `f`, then merge single-`br`-pred
-/// blocks. Does nothing under `-g` (debug info keeps block-level maps).
+/// blocks. Runs identically with and without debug info (`Location::Dbg` lives
+/// on ops/blocks and `alloca_decls` keys allocas, which `pinned_val` skips).
 // r[impl iropt.cleanup]
 pub fn clean_fn(ctx: &mut Context, st: &mut State, pure: &Pure, f: Ptr<Operation>) -> Cleaned {
     let mut c = Cleaned::default();
-    if st.dbg.is_some() {
-        return c;
-    }
     c.ops = dce(ctx, st, pure, f);
     c.blocks = merge_blocks(ctx, st, pure, f);
     c

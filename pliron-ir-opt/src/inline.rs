@@ -877,7 +877,9 @@ struct CalleeTags {
     ob: (usize, usize, usize),
     bb: (usize, usize, usize),
     /// `PLIRON_INLINE_MOVE`: the body may be spliced into its last caller
-    /// instead of cloned (`move_blocks_into`): no debug info to rewrite,
+    /// instead of cloned (`move_blocks_into`). Debug info is rewritten in
+    /// place identically to cloning (`inline_call_impl`), so moving does not
+    /// depend on `-g`.
     /// no nested regions, no funclet rethrow (the one rewrite that erases
     /// a call op `Adj::inlined` still reads).
     movable: bool,
@@ -974,7 +976,7 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
     tags.blocks.reserve(nblk.min(16));
     tags.ops.reserve(nblk.saturating_mul(2).min(64));
     tags.ops_pos.reserve(nblk.saturating_mul(2).min(64));
-    let mut movable = st.dbg.is_none() && notes.is_none();
+    let mut movable = true;
     let vt = ValTabs::of(st, notes.is_some());
     if vt.any {
         tags.vals.reserve(nblk.saturating_mul(2).min(64));
@@ -7357,10 +7359,17 @@ fn inline_call_impl(
         if m & V_ALLOCAS != 0 {
             st.allocas.insert(nv, st.allocas[v]);
             locals.push(nv);
-            // The clone's variables are the inlined instance's.
-            if site != 0
-                && let Some(d) = st.dbg.as_deref_mut()
-                && let Some(&g) = d.alloca_decls.get(&v)
+            // The clone's variables are the inlined instance's. When moving
+            // (`mv && part.is_none()`, `nv == v`), take the entry out first so
+            // `d.declare` creates a fresh group instead of appending to the
+            // callee's (and drops it when `site == 0`, matching cloning).
+            if let Some(d) = st.dbg.as_deref_mut()
+                && let Some(g) = if mv && part.is_none() {
+                    d.alloca_decls.remove(&v)
+                } else {
+                    d.alloca_decls.get(&v).copied()
+                }
+                && site != 0
             {
                 for di in d.groups[g as usize].clone() {
                     let mut dc = d.decls[di as usize].clone();
@@ -7372,9 +7381,16 @@ fn inline_call_impl(
         if m & V_DBGNOTE != 0
             && let Some(d) = st.dbg.as_deref_mut()
         {
-            // The clone holds the inlined instance's pieces.
+            // The clone holds the inlined instance's pieces. When moving
+            // (`mv && part.is_none()`, `nv == v`), replace instead of
+            // appending to the callee's existing piece list.
             let mut notes = ctx.dbg_notes.borrow_mut();
-            if let Some(ids) = notes.get(&v).cloned() {
+            let ids = if mv && part.is_none() {
+                notes.remove(&v)
+            } else {
+                notes.get(&v).cloned()
+            };
+            if let Some(ids) = ids {
                 let mut nids = NoteIds::new();
                 for id in ids {
                     let mut pc = d.pieces.get_mut().unwrap().list[id as usize];

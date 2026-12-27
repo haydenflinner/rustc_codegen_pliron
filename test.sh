@@ -2219,6 +2219,43 @@ t_cacheident() {
   [[ "$ndiff" -eq 0 ]] || { echo "cacheident: $ndiff/$ncmp cached objects differ from uncached" >&2; return 1; }
 }
 
+t_dbginv() {
+  # Debug-invariance oracle: compiling the same crate at -O with
+  # -Cdebuginfo=none vs -Cdebuginfo=line-tables-only must emit identical
+  # machine code (modulo debug sections and symbol/relocation addresses).
+  # `PLIRON_PANICSTUB=0` excludes panicstub's intentional srcloc keying
+  # for `-g` backtraces (`panicstub.rs:223`).
+  local d="$out/dbginv"
+  rm -rf "$d" && mkdir -p "$d"
+  PLIRON_CGUCACHE=0 PLIRON_PANICSTUB=0 PLIRON_TRACE=pliron::stats \
+    rustc $BE --edition 2021 -O -Ccodegen-units=1 -Cdebuginfo=none --emit obj \
+    tests/dbginv/main.rs -o "$d/none.o" 2> "$d/none.log" || return 1
+  PLIRON_CGUCACHE=0 PLIRON_PANICSTUB=0 PLIRON_TRACE=pliron::stats \
+    rustc $BE --edition 2021 -O -Ccodegen-units=1 -Cdebuginfo=line-tables-only --emit obj \
+    tests/dbginv/main.rs -o "$d/lt.o" 2> "$d/lt.log" || return 1
+  grep -q "irunroll " "$d/none.log" || { echo "dbginv: irunroll did not fire (vacuous)" >&2; return 1; }
+  "$llvmod" -d --no-show-raw-insn "$d/none.o" | sed -E '
+    /file format/d;
+    s/^[[:space:]]*[0-9a-f]+:/ADDR:/;
+    s/<[^>]*>/<SYM>/g;
+    s/#.*$//;
+    s/[[:space:]]+$//;
+  ' | awk 'NF' > "$d/none.asm"
+  "$llvmod" -d --no-show-raw-insn "$d/lt.o" | sed -E '
+    /file format/d;
+    s/^[[:space:]]*[0-9a-f]+:/ADDR:/;
+    s/<[^>]*>/<SYM>/g;
+    s/#.*$//;
+    s/[[:space:]]+$//;
+  ' | awk 'NF' > "$d/lt.asm"
+  [[ -s "$d/none.asm" ]] || { echo "dbginv: empty disassembly" >&2; return 1; }
+  diff -u "$d/none.asm" "$d/lt.asm" > "$d/diff.txt" || {
+    echo "dbginv: -Cdebuginfo=none vs -Cdebuginfo=line-tables-only .text differs:" >&2
+    head -n 60 "$d/diff.txt" >&2
+    return 1
+  }
+}
+
 t_pardet() {
   # Parallel per-function compilation must not change object bytes: the
   # biggest-first scheduling order is a performance detail, never part of
@@ -4109,6 +4146,7 @@ want constcopy && t_constcopy
 want smallmem && t_smallmem
 want cacheident && t_cacheident
 want pardet && t_pardet
+want dbginv && t_dbginv
 want memfastcmp && t_memfastcmp
 want memstride && t_memstride
 want copyleaf && t_copyleaf

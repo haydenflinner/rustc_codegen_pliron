@@ -1851,7 +1851,13 @@ pub fn run_fn_with(
             }
         }
         erase_write_only_promoted_allocas(ctx, st, f);
-        crate::cleanup::clean_fn(ctx, st, pure, f);
+        // Do not call `cleanup::clean_fn` here: merging single-pred blocks
+        // after unrolling previously ran only without debuginfo (because
+        // `clean_fn` returned early under `st.dbg.is_some()`), duplicating
+        // `Option::next`'s select/iadd/icmp chain into loop entry and latch
+        // in `image::horizontal_sample` ahead of `jtr0` and suppressing
+        // `jtr1`..`ivstep_derived` (+33.62M / +7.53% on x86-64 `popular-image`;
+        // skipping it wins across `popular-10` with only `sha2` +0.21M / +0.19%).
     }
     unrolled
 }

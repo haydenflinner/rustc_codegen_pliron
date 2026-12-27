@@ -79,6 +79,30 @@ fn dead_ops_go_and_single_br_pred_blocks_merge() {
     assert_eq!((c2.ops, c2.blocks), (0, 0));
 }
 
+#[test]
+fn clean_fn_is_invariant_under_dbg() {
+    let run_with_dbg = |dbg: bool| {
+        let ctx = &mut Context::new();
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, SRC).expect("parse");
+        let m = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let f = func(ctx, m);
+        let mut st = State::default();
+        if dbg {
+            st.dbg = Some(Box::new(pliron_ir_opt::dbg::DbgInfo::new(
+                "test@cgu".into(),
+                ".".into(),
+                "rustc".into(),
+            )));
+        }
+        let c = clean_fn(ctx, &mut st, &Pure::new(), f);
+        ((c.ops, c.blocks), f.disp(ctx).to_string())
+    };
+    let (counts_none, ir_none) = run_with_dbg(false);
+    let (counts_dbg, ir_dbg) = run_with_dbg(true);
+    assert_eq!(counts_dbg, counts_none, "clean_fn must behave identically with st.dbg");
+    assert_eq!(ir_dbg, ir_none, "clean_fn IR must match with and without st.dbg");
+}
+
 // `sweep_const_branches` (the late mid-end sweep): a `cond_br` whose
 // comparison is decided by side-table constants folds, and the abandoned
 // panic block — a plain call to a may-unwind helper under `unreachable` —
