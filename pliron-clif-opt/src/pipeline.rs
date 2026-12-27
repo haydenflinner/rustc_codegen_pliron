@@ -781,6 +781,12 @@ pub struct Analysis {
     pub(crate) licm2_idle: Option<u64>,
     /// `change_ver` when `loadfwd2` returned 0 with no size change.
     pub(crate) lf2_idle: Option<u64>,
+    /// `change_ver` when `licm`, `webmerge`, or `memcmpk` returned 0 with
+    /// no size change (`PLIRON_REPEAT_GATE=1` skips their exact second
+    /// round while `change_ver` is unchanged).
+    pub(crate) licm_idle: Option<u64>,
+    pub(crate) webmerge_idle: Option<u64>,
+    pub(crate) memcmpk_idle: Option<u64>,
     pub(crate) change_ver: u64,
     /// Per step family (the step name without its round suffix: `dse2`
     /// -> `dse`), the `eff_ver` at which a member last ran without effect.
@@ -2314,11 +2320,33 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
             pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOADFWD3_GATE", "1"));
         *G
     };
+    let repeat_gate = {
+        static G: pliron_cfg::EnvMemo<bool> =
+            pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_REPEAT_GATE", "1"));
+        *G
+    };
+    if repeat_gate {
+        match s.name {
+            "licm2" if an.licm_idle.take() == Some(an.change_ver) => {
+                // `licm` was already idle at this exact `change_ver`, so
+                // `licm2` is guaranteed idle too; preserve that for `licm3`.
+                an.licm2_idle = Some(an.change_ver);
+                return;
+            }
+            "webmerge2" if an.webmerge_idle.take() == Some(an.change_ver) => return,
+            "memcmpk2" if an.memcmpk_idle.take() == Some(an.change_ver) => return,
+            _ => {}
+        }
+    }
     let sz0 = (s.mutates
         && (s.name == "licm2"
             || (lf3_gate && s.name == "loadfwd2")
+            || (repeat_gate && matches!(s.name, "licm" | "webmerge" | "memcmpk"))
             || an.licm2_idle.is_some()
-            || an.lf2_idle.is_some()))
+            || an.lf2_idle.is_some()
+            || an.licm_idle.is_some()
+            || an.webmerge_idle.is_some()
+            || an.memcmpk_idle.is_some()))
     .then(|| {
         let f = &p.clctx.func;
         (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks())
@@ -2349,12 +2377,29 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
             if s.name != "loadfwd2" {
                 an.lf2_idle = None;
             }
+            if s.name != "licm" {
+                an.licm_idle = None;
+            }
+            if s.name != "webmerge" {
+                an.webmerge_idle = None;
+            }
+            if s.name != "memcmpk" {
+                an.memcmpk_idle = None;
+            }
         }
         if s.name == "licm2" {
             an.licm2_idle = (!fired).then_some(an.change_ver);
         }
         if lf3_gate && s.name == "loadfwd2" {
             an.lf2_idle = (!fired).then_some(an.change_ver);
+        }
+        if repeat_gate {
+            match s.name {
+                "licm" => an.licm_idle = (!fired).then_some(an.change_ver),
+                "webmerge" => an.webmerge_idle = (!fired).then_some(an.change_ver),
+                "memcmpk" => an.memcmpk_idle = (!fired).then_some(an.change_ver),
+                _ => {}
+            }
         }
     }
     if s.name == "slotmerge" && k > 0 {
@@ -3586,10 +3631,12 @@ fn s_licm(p: &mut Pipe, an: &mut Analysis) -> usize {
     // which takes `q`; the dead call left `q` escaped, so none of its
     // fields were promoted and every loop iteration reloaded five of them.
     // `celim` folds the test, but only after the last LICM.
+    let mut dom_folds = 0usize;
     if pliron_cfg::env_is("PLIRON_LICM_DOMCOND", "1") && config().enabled("PLIRON_DOMCOND") {
         let (cfg, dt) = an.cfg_dt(&p.clctx.func);
         let folds = jumpthread::fold_dominated_conds_at(&mut p.clctx.func, cfg, dt);
         if folds > 0 {
+            dom_folds = folds;
             p.stats.dominated_folds += folds;
             if jumpthread::fold_const_branches(&mut p.clctx.func) > 0 {
                 jumpthread::remove_unreachable_blocks(&mut p.clctx.func);
@@ -3602,7 +3649,7 @@ fn s_licm(p: &mut Pipe, an: &mut Analysis) -> usize {
     // before finding the loop list empty and returning 0. 71% of
     // polars_core's functions have no loop.
     if an.cfg_dt_la(&p.clctx.func).la.loops().next().is_none() {
-        return 0;
+        return dom_folds;
     }
     let breg_now = live_block_region(p);
     let no_nocap = FxHashMap::default();
@@ -3649,7 +3696,7 @@ fn s_licm(p: &mut Pipe, an: &mut Analysis) -> usize {
     if k > 0 && p.dump {
         p.dump("licm");
     }
-    k
+    dom_folds + k
 }
 
 /// Skip `licm3` when `licm2` made no change and no mutating step between
@@ -3738,10 +3785,12 @@ fn s_ifconv2(p: &mut Pipe, an: &mut Analysis) -> usize {
     // the dispatch arms they drive die before flattening
     // (`PLIRON_CPARM`). The `CONDBR | BPARAM` step gate covers its
     // webmerge (BPARAM) and const-sweep (CONDBR) halves.
+    let mut cparm_k = 0usize;
     if config().enabled("PLIRON_CPARM") {
         let (k, pmap) = pliron_cfg::asite!("ifconv2::cparm", || {
             clifpeep::cparm(&mut p.clctx.func)
         });
+        cparm_k = k;
         if !pmap.is_empty() {
             carry_pmap(p, &pmap);
         }
@@ -3805,7 +3854,10 @@ fn s_ifconv2(p: &mut Pipe, an: &mut Analysis) -> usize {
             p.dump("ifconv2");
         }
     }
-    k
+    // Include `cparm`'s mutation count so exact fixed-point gates
+    // (`PLIRON_LICM3_GATE`, `PLIRON_LOADFWD3_GATE`, `PLIRON_REPEAT_GATE`)
+    // never treat a `cparm`-only mutation as idle.
+    cparm_k + k
 }
 
 // Unswitch invariant brifs before bcheck: the constant-folded
@@ -8887,6 +8939,40 @@ block6:
             let mut an = Analysis::default();
             let k = s_vecprep(p, &mut an);
             assert!(k > 0, "s_vecprep should still run when p.simd is true");
+        });
+    }
+
+    /// Regression test: `s_ifconv2` must include `clifpeep::cparm`'s mutation
+    /// count in its return value so exact fixed-point gates (`licm3`,
+    /// `loadfwd3`, `PLIRON_REPEAT_GATE`) never treat a `cparm`-only mutation
+    /// as idle (caught by `futures-util` `SharedPollState::stop_polling`).
+    #[test]
+    fn ifconv2_reports_cparm_mutations() {
+        let src = r#"
+function u0:0(i32) -> i32 {
+block0(v0: i32):
+    v1 = iconst.i32 1
+    jump block1(v1)
+
+block1(v2: i32):
+    v3 = iconst.i32 0
+    v4 = icmp ne v2, v3
+    brif v4, block2, block3
+
+block2:
+    v5 = iadd v0, v2
+    v6 = iconst.i32 1
+    jump block1(v6)
+
+block3:
+    return v0
+}
+"#;
+        let f = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        with_test_pipe("ifconv2_cparm_k", f, FxHashSet::default(), |p| {
+            let mut an = Analysis::default();
+            let k = s_ifconv2(p, &mut an);
+            assert!(k > 0, "s_ifconv2 must report cparm mutations even when ifconv returns 0");
         });
     }
 }

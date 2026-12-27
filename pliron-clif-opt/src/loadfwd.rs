@@ -5418,6 +5418,11 @@ fn pre(
     for &b in rpo {
         inq[b] = true;
     }
+    let empty_set: FxHashSet<Inst> = FxHashSet::default();
+    let empty_map: FxHashMap<Value, Vec<(u64, Region)>> = FxHashMap::default();
+    let empty_col: pliron::cols::ColMap<Region, Region> = pliron::cols::ColMap::default();
+    let invs_sc = std::cell::RefCell::new(FxHashSet::default());
+    let invreg_sc = std::cell::RefCell::new(FxHashMap::default());
     let mut nch: FxHashMap<Block, u32> = FxHashMap::default();
     let mut stable = true;
     // One root-walk memo for this whole fixpoint + the apply scan —
@@ -5428,6 +5433,14 @@ fn pre(
         let Some(mut av) = input(&out, b) else {
             continue;
         };
+        let mut invs = invs_sc.borrow_mut();
+        if !invs.is_empty() {
+            invs.clear();
+        }
+        let mut invreg = invreg_sc.borrow_mut();
+        if !invreg.is_empty() {
+            invreg.clear();
+        }
         transfer(
             func,
             ps,
@@ -5443,12 +5456,12 @@ fn pre(
             // marks and retains nothing extra here. `iso` is real:
             // `kill` needs it to keep locs disjoint from the store's
             // root, or every unrelated store empties the set.
-            &FxHashSet::default(),
-            &mut FxHashSet::default(),
+            &empty_set,
+            &mut invs,
             None,
-            &FxHashMap::default(),
-            &mut FxHashMap::default(),
-            &pliron::cols::ColMap::default(),
+            &empty_map,
+            &mut invreg,
+            &empty_col,
             nw,
             nocap,
             wclean,
@@ -5460,6 +5473,8 @@ fn pre(
             None,
             false,
         );
+        drop(invs);
+        drop(invreg);
         let same = out.get(&b).is_some_and(|prev| {
             prev.len() == av.len() && prev.keys().all(|k| av.contains_key(k))
         });
@@ -5482,6 +5497,14 @@ fn pre(
             }
         }
     }
+    static LOOPGUARD: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOADPRE_LOOPGUARD", "1"));
+    static BACKEDGE_DOM: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOADPRE_BACKEDGE_DOM", "1"));
+    static DEPTH_GUARD: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOADPRE_DEPTH", "1"));
+    static X64_NORMW: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOADPRE_X64_NORMW", "1"));
     let mut pre = Pre {
         cfg,
         end: BlockOut::default(),
@@ -5491,13 +5514,13 @@ fn pre(
         budget: std::cell::Cell::new(CARRY_BUDGET),
         memo: std::cell::RefCell::new(FxHashMap::default()),
         failed: FxHashSet::default(),
-        loopguard: pliron_cfg::env_is("PLIRON_LOADPRE_LOOPGUARD", "1"),
-        backedge_dom: pliron_cfg::env_is("PLIRON_LOADPRE_BACKEDGE_DOM", "1"),
-        depth_guard: pliron_cfg::env_is("PLIRON_LOADPRE_DEPTH", "1"),
+        loopguard: *LOOPGUARD,
+        backedge_dom: *BACKEDGE_DOM,
+        depth_guard: *DEPTH_GUARD,
         la: None,
         loops: FxHashMap::default(),
     };
-    let x64_normw = LF_X64.with(|c| c.get()) && pliron_cfg::env_is("PLIRON_LOADPRE_X64_NORMW", "1");
+    let x64_normw = LF_X64.with(|c| c.get()) && *X64_NORMW;
     let mut dom: Option<DominatorTree> = None;
     let mut fwd: Vec<(Inst, Value)> = Vec::new();
     // `PLIRON_LOADPRE_EXT`: `uloadN`/`sloadN` hits, rewritten to an
@@ -5516,11 +5539,6 @@ fn pre(
     // Scratch reused across `carry` and `preserves` checks (non-reentrant:
     // `transfer` never invokes either closure).
     let av_sc = std::cell::RefCell::new(Avail::default());
-    let empty_set: FxHashSet<Inst> = FxHashSet::default();
-    let empty_map: FxHashMap<Value, Vec<(u64, Region)>> = FxHashMap::default();
-    let empty_col: pliron::cols::ColMap<Region, Region> = pliron::cols::ColMap::default();
-    let invs_sc = std::cell::RefCell::new(FxHashSet::default());
-    let invreg_sc = std::cell::RefCell::new(FxHashMap::default());
     let carry = |f: &Function, x: Block, loc: Loc, seed: Value| -> Option<Value> {
         let mut av = av_sc.borrow_mut();
         av.clear();

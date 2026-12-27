@@ -1305,12 +1305,47 @@ fn evict_cap() -> usize {
     *CAP
 }
 
+/// Cooldown for LRU mtime refreshes on cache hits: eviction orders files
+/// across builds, so skipping `set_modified` when a file was written or
+/// refreshed within the last hour avoids per-hit APFS metadata writes and
+/// duplicate `open()` syscalls while keeping LRU ordering intact.
+const TOUCH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// Best-effort mtime refresh — the LRU input eviction reads. Failure
 /// (locking, permissions) is fine: the file merely ages.
 pub(crate) fn touch(p: &Path) {
+    if let Ok(m) = std::fs::metadata(p)
+        && let Ok(mt) = m.modified()
+        && std::time::SystemTime::now()
+            .duration_since(mt)
+            .is_ok_and(|d| d < TOUCH_COOLDOWN)
+    {
+        return;
+    }
     if let Ok(f) = std::fs::OpenOptions::new().write(true).open(p) {
         let _ = f.set_modified(std::time::SystemTime::now());
     }
+}
+
+/// Read `p` once, returning `(bytes, needs_touch)` so cache hits check
+/// mtime on the already-open file descriptor instead of doing a second
+/// `open()` / `metadata()` syscall.
+fn read_with_mtime_check(p: &Path) -> Option<(Vec<u8>, bool)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(p).ok()?;
+    let meta = f.metadata().ok();
+    let needs_touch = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .is_some_and(|mt| {
+            std::time::SystemTime::now()
+                .duration_since(mt)
+                .is_ok_and(|d| d >= TOUCH_COOLDOWN)
+        });
+    let cap = meta.map_or(0, |m| m.len() as usize);
+    let mut buf = Vec::with_capacity(cap.saturating_add(1));
+    f.read_to_end(&mut buf).ok()?;
+    Some((buf, needs_touch))
 }
 
 fn walk_files(d: &Path, out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>) {
@@ -1497,9 +1532,11 @@ fn read_set_pairs(d: &[u8; 32]) -> Option<Vec<(String, Option<String>)>> {
         return Some(p.iter().map(|(k, v)| (k.to_string(), v.map(str::to_string))).collect());
     }
     let path = file_path("reads", d)?;
-    let bytes = std::fs::read(&path).ok()?;
+    let (bytes, stale) = read_with_mtime_check(&path)?;
     let v = postcard::from_bytes::<Vec<(String, Option<String>)>>(&bytes).ok()?;
-    touch(&path);
+    if stale {
+        touch(&path);
+    }
     Some(v)
 }
 
@@ -1853,7 +1890,7 @@ fn lookup_inner(p: &mut Pipe, an: &mut Analysis, rk: Rk<'_>) -> PipeLookup {
                     }
                     let path = file_path("pipe", &k)?;
                     let tr = crate::pipeline::hk_t0();
-                    let bytes = std::fs::read(&path).ok()?;
+                    let (bytes, stale) = read_with_mtime_check(&path)?;
                     crate::pipeline::hk_add(&crate::pipeline::HK_READ, tr);
                     let td = crate::pipeline::hk_t0();
                     let vs = postcard::from_bytes::<Vec<PipeVariant>>(&bytes).ok()?;
@@ -1861,12 +1898,14 @@ fn lookup_inner(p: &mut Pipe, an: &mut Analysis, rk: Rk<'_>) -> PipeLookup {
                     let ta = crate::pipeline::hk_t0();
                     let ok = pipe_apply(p, &vs, &ran, rk);
                     crate::pipeline::hk_add(&crate::pipeline::HK_APPLY, ta);
-                    ok.then_some((vs, path))
+                    ok.then_some((vs, path, stale))
                 })();
-                if let Some((vs, path)) = disk_hit
+                if let Some((vs, path, stale)) = disk_hit
                 {
                     mem_fill(k, &t, vs);
-                    touch(&path);
+                    if stale {
+                        touch(&path);
+                    }
                     log("pipe-hit");
                     crate::pipeline::HK_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return PipeLookup::Hit;
@@ -1884,7 +1923,7 @@ fn lookup_inner(p: &mut Pipe, an: &mut Analysis, rk: Rk<'_>) -> PipeLookup {
         }
         let path = file_path("pipe", &k)?;
         let tr = crate::pipeline::hk_t0();
-        let bytes = std::fs::read(&path).ok()?;
+        let (bytes, stale) = read_with_mtime_check(&path)?;
         crate::pipeline::hk_add(&crate::pipeline::HK_READ, tr);
         let td = crate::pipeline::hk_t0();
         let vs = postcard::from_bytes::<Vec<PipeVariant>>(&bytes).ok()?;
@@ -1892,11 +1931,13 @@ fn lookup_inner(p: &mut Pipe, an: &mut Analysis, rk: Rk<'_>) -> PipeLookup {
         let ta = crate::pipeline::hk_t0();
         let ok = pipe_apply(p, &vs, &ran, rk);
         crate::pipeline::hk_add(&crate::pipeline::HK_APPLY, ta);
-        ok.then_some(path)
+        ok.then_some((path, stale))
     })();
-    if let Some(path) = disk_hit
+    if let Some((path, stale)) = disk_hit
     {
-        touch(&path);
+        if stale {
+            touch(&path);
+        }
         log("pipe-hit");
         crate::pipeline::HK_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return PipeLookup::Hit;
