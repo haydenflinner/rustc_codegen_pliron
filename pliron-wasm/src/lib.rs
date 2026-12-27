@@ -11489,6 +11489,9 @@ mod clif_emit {
         /// forward to or from this access" (see `sfwd`). wasm's
         /// `black_box` is a plain store and a volatile reload.
         vol: bool,
+        /// `PLIRON_WASM_GOTCSE=1` (opt-in): per-function cache of immutable
+        /// `GOT.mem`/`GOT.func` addresses hoisted to `entry`.
+        gots: FxHashMap<(bool, String, i64), WV>,
     }
 
     impl<'o, 'a> CX<'o, 'a> {
@@ -11516,6 +11519,7 @@ mod clif_emit {
                 frame_align: 16,
                 vol: false,
                 name: String::new(),
+                gots: FxHashMap::default(),
             };
             let cur = cx.b.entry;
             cx.cur = cur;
@@ -11814,6 +11818,28 @@ mod clif_emit {
 
         /// `symbol_value`/`func_addr`-style symbol resolution to a wasm value.
         fn sym_got(&mut self, func: bool, name: &str, off: i64) -> WV {
+            if pliron_cfg::env_is("PLIRON_WASM_GOTCSE", "1") {
+                let key = (func, name.to_owned(), off);
+                if let Some(&v) = self.gots.get(&key) {
+                    return v;
+                }
+                let g = self.o.got_at(func, name);
+                let entry = self.b.entry;
+                let base = self.b.add_op(entry, O::GlobalGet { global_index: g }, &[], &[WT::I32]);
+                let v = if off == 0 {
+                    base
+                } else {
+                    let c = self.b.add_op(
+                        entry,
+                        O::I32Const { value: off as u32 },
+                        &[],
+                        &[WT::I32],
+                    );
+                    self.b.add_op(entry, O::I32Add, &[base, c], &[WT::I32])
+                };
+                self.gots.insert(key, v);
+                return v;
+            }
             let g = self.o.got_at(func, name);
             let base = self.op(O::GlobalGet { global_index: g }, &[], WT::I32);
             // Pointer values are i32 (wasm CLIF pointer width).

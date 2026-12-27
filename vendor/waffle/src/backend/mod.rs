@@ -509,6 +509,59 @@ impl<'a> WasmFuncBackend<'a> {
                     }
                     needed.push((from_r, to_ty, to));
                 }
+                // PLIRON (`PLIRON_WASM_DUPTEE=1`, opt-in): when the same
+                // value (or single local) feeds multiple destinations on one
+                // edge, push it once and fan out with `local.tee` for extra
+                // destinations and `local.set` for the last. All pushes
+                // happen before any `local.tee`/`local.set`, so aliasing
+                // between any `from` and `to` stays exact with 0 temps.
+                let dup_tee = std::env::var_os("PLIRON_WASM_DUPTEE").is_some_and(|v| v == "1");
+                if dup_tee && needed.len() >= 2 {
+                    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+                    enum SrcKey {
+                        Loc(Local, Type),
+                        Val(Value, Type),
+                    }
+                    let mut order: Vec<(SrcKey, Value, Vec<(Type, Value)>)> = Vec::new();
+                    let mut idx_of: HashMap<SrcKey, usize> = HashMap::default();
+                    for &(from, to_ty, to) in &needed {
+                        let fl = &ctx.locals.values[from];
+                        let key = if fl.len() == 1 && !ctx.trees.remat.contains(&from) {
+                            SrcKey::Loc(fl[0], to_ty)
+                        } else {
+                            SrcKey::Val(from, to_ty)
+                        };
+                        if let Some(&idx) = idx_of.get(&key) {
+                            order[idx].2.push((to_ty, to));
+                        } else {
+                            idx_of.insert(key, order.len());
+                            order.push((key, from, vec![(to_ty, to)]));
+                        }
+                    }
+                    if order.len() < needed.len() {
+                        for &(_, from, _) in &order {
+                            self.lower_value(ctx, from, func);
+                        }
+                        for (_, _, dsts) in order.into_iter().rev() {
+                            for (i, &(to_ty, to)) in dsts.iter().enumerate() {
+                                if ctx.locals.values[to].len() == 1 {
+                                    assert_eq!(to_ty, ctx.locals.locals[ctx.locals.values[to][0]]);
+                                }
+                                let local = ctx.locals.values[to][0];
+                                if i + 1 < dsts.len() {
+                                    func.instruction(&wasm_encoder::Instruction::LocalTee(
+                                        local.index() as u32,
+                                    ));
+                                } else {
+                                    func.instruction(&wasm_encoder::Instruction::LocalSet(
+                                        local.index() as u32,
+                                    ));
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
                 for &(from, _, _) in &needed {
                     self.lower_value(ctx, from, func);
                 }

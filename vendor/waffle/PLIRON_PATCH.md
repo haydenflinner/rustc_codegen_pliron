@@ -473,3 +473,14 @@ is treated as its end.
 Wasm bench module 106,554 -> 105,660 B (with `PLIRON_WBACKBRIF`); tail
 `br`s that only fall through 16 -> 0, `br` -> `end` 69 -> 3; real.sh
 174,410 -> 172,693 B. Run time within noise.
+
+## `PLIRON_WASM_DUPTEE=1` (opt-in, `src/backend/mod.rs`)
+
+In `WasmBlock::BlockParams`, when the same value (or single non-remat local)
+feeds multiple destinations on one edge, push it once and emit `local.tee`
+for extra destinations and `local.set` for the last. All pushes happen
+before any `local.tee`/`local.set`, so aliasing between any `from` and `to`
+stays exact with 0 temps. On `ripgrep`, shrinks module size `1,933,084 ->
+1,928,821 B` (`-4,263 B`) and `PikeVM::search_imp` `6,146 -> 6,058` lines
+(`local.get` `1,747 -> 1,660`). Warm V8 TurboFan ARM64 output is identical
+(`6,316` insns, `mov=939`). Kept opt-in.

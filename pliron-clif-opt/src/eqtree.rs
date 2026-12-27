@@ -184,6 +184,15 @@ pub fn run_with_opts(
     target: &pliron_cfg::target::Target,
     table_on: bool,
 ) -> usize {
+    // `PLIRON_EQBRTAB=1` (opt-in, `cheap_br_table()` targets only): lower
+    // small 2..=5-case equality chains spanning <16 values (e.g. httparse's
+    // `\n`/`\r` and `\0`/`\n`/`\r` byte checks) to a single `br_table`
+    // without touching native `MIN_CASES = 6`.
+    let eqbrtab_on = target.cheap_br_table()
+        && !target.opt_size
+        && crate::env_is("PLIRON_EQBRTAB", "1");
+    let table_on = table_on || eqbrtab_on;
+    let min_cases = if eqbrtab_on { 2 } else { MIN_CASES };
     let cfg = ControlFlowGraph::with_function(func);
     let single_pred = |b: Block, p: Block| -> bool {
         let mut it = cfg.pred_iter(b);
@@ -239,7 +248,7 @@ pub fn run_with_opts(
         }
         let default = links.last().unwrap().next;
         let default_args = links.last().unwrap().next_args.clone();
-        if links.len() < MIN_CASES || members.contains(&default) {
+        if links.len() < min_cases || members.contains(&default) {
             continue;
         }
         let mset: FxHashSet<Block> = members.iter().copied().collect();
@@ -267,8 +276,26 @@ pub fn run_with_opts(
         // Distinct constants, first hit kept.
         let mut seen = FxHashSet::default();
         links.retain(|l| seen.insert(l.k));
-        if links.len() < MIN_CASES {
+        if links.len() < min_cases {
             continue;
+        }
+        // Small 2..=5-case chains only qualify when they fit a compact
+        // `br_table` (`span < 16`); never turn them into a search tree.
+        if links.len() < MIN_CASES {
+            let ty = func.dfg.value_type(x);
+            let bits = ty.bits();
+            if !ty.is_int() || bits == 0 || bits > 64 {
+                continue;
+            }
+            let norm = |k: i64| -> u64 {
+                if bits >= 64 { k as u64 } else { (k as u64) & ((1u64 << bits) - 1) }
+            };
+            let mut ks: Vec<u64> = links.iter().map(|l| norm(l.k)).collect();
+            ks.sort_unstable();
+            let (lo, hi) = (ks[0], *ks.last().unwrap());
+            if hi < lo || hi.wrapping_sub(lo) >= 16 {
+                continue;
+            }
         }
         // `x` and every surviving hit/default argument must come from outside
         // the removed tail blocks (local `iconst`s in `members[1..]` are
@@ -351,9 +378,12 @@ pub fn run_with_opts(
         }
         if table_on
             && !target.opt_size
-            && emit_dense_table(func, head, x, ty, &links, default, &default_args, norm)
+            && emit_dense_table(func, head, x, ty, &links, default, &default_args, eqbrtab_on, norm)
         {
             n += 1;
+            continue;
+        }
+        if links.len() < MIN_CASES {
             continue;
         }
         emit(func, head, x, ty, &links, default, &default_args, norm);
@@ -376,21 +406,24 @@ fn emit_dense_table(
     links: &[Link],
     default: Block,
     default_args: &[BlockArg],
+    allow_small_wasm: bool,
     norm: impl Fn(i64) -> u64 + Copy,
 ) -> bool {
     use cranelift_codegen::ir::{BlockCall, JumpTableData, types};
 
-    if links.len() < MIN_CASES || !ty.is_int() || ty.bits() == 0 || ty.bits() > 64 {
+    let min = if allow_small_wasm { 2 } else { MIN_CASES };
+    if links.len() < min || !ty.is_int() || ty.bits() == 0 || ty.bits() > 64 {
         return false;
     }
     let lo = norm(links[0].k);
     let hi = norm(links.last().unwrap().k);
     let span_m1 = hi.wrapping_sub(lo);
-    if hi < lo || span_m1 >= 64 {
+    let max_span_m1 = if links.len() < MIN_CASES { 16 } else { 64 };
+    if hi < lo || span_m1 >= max_span_m1 {
         return false;
     }
     let span = (span_m1 + 1) as usize;
-    if links.len() * 5 < span * 2 {
+    if links.len() >= MIN_CASES && links.len() * 5 < span * 2 {
         return false;
     }
     let idx = {

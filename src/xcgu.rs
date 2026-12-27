@@ -908,9 +908,16 @@ fn copies_legacy<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Instan
     // Copies exist to feed the cross-CGU inliner; more copies than the
     // CGU's own fns would double its IR-opt work for marginal picks.
     // `PLIRON_XCGU_CAP` overrides (absolute count; >=usize::MAX disables).
+    // `PLIRON_XCGU_CAP_FLOOR` (opt-in): minimum cap for small CGUs when
+    // `PLIRON_XCGU_CAP` is not explicitly set.
     let cap = pliron_cfg::pgo_knob("PLIRON_XCGU_CAP", "100000")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(ours.len());
+        .unwrap_or_else(|| {
+            let base = ours.len();
+            crate::env_get("PLIRON_XCGU_CAP_FLOOR")
+                .and_then(|s| s.parse::<usize>().ok())
+                .map_or(base, |f| base.max(f))
+        });
     let mut direct: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
     let mut cands = Vec::new();
     for item in ours.keys() {
@@ -1077,10 +1084,16 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
         return Vec::new();
     }
     // Same bound as the legacy path: copies never exceed the CGU's own
-    // item count (`PLIRON_XCGU_CAP` overrides; 0 would take none).
+    // item count (`PLIRON_XCGU_CAP` overrides; 0 would take none;
+    // `PLIRON_XCGU_CAP_FLOOR` raises small CGUs when CAP is unset).
     let cap = pliron_cfg::pgo_knob("PLIRON_XCGU_CAP", "100000")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(cgu.items().len());
+        .unwrap_or_else(|| {
+            let base = cgu.items().len();
+            crate::env_get("PLIRON_XCGU_CAP_FLOOR")
+                .and_then(|s| s.parse::<usize>().ok())
+                .map_or(base, |f| base.max(f))
+        });
     let why = crate::env_get("PLIRON_STATS_XCGU");
     let x = mono_table(tcx);
     let nitems = x.items.len();
