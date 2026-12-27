@@ -762,21 +762,58 @@ pub fn run_with(func: &mut Function, depth: u32) -> usize {
 /// `bittab`/`switch` to take: split_whitespace's `' ' | '\t'..='\r'`
 /// as offset tests cost tokenize 15% more instructions.
 pub fn run_early(func: &mut Function) -> usize {
-    // Two intervals need at least four compares against constants.
-    let mut k = 0;
-    'scan: for b in func.layout.blocks() {
-        for i in func.layout.block_insts(b) {
-            if let InstructionData::IntCompare { args, .. } = func.dfg.insts[i]
-                && iconst(func, args[1]).is_some()
+    let r1 = crate::config::config().enabled("PLIRON_RF1");
+    let r2 = crate::config::config().enabled("PLIRON_RF2");
+    if !r2 {
+        return 0;
+    }
+    // O(blocks) terminator-only proof before `func.clone()`: `run_counts`
+    // exits after round 0 unless either `bound_pairs` or `range_unions`
+    // finds a `brif -> brif` pair testing the same value with matching
+    // half-bound or offset-test shape.
+    let mut can_fire = false;
+    for b in func.layout.blocks() {
+        let Some(term) = func.layout.last_inst(b) else {
+            continue;
+        };
+        let InstructionData::Brif { arg: c, blocks, .. } = func.dfg.insts[term] else {
+            continue;
+        };
+        if r1
+            && let Some((x, lo, pass_bc)) = match half_bound(func, c) {
+                Some((x, Half::Lo(lo))) => Some((x, lo, blocks[0])),
+                Some((x, Half::Hi(lo))) => Some((x, lo, blocks[1])),
+                _ => None,
+            }
+        {
+            let hi_b = dest_block(func, pass_bc);
+            if hi_b != b
+                && let Some(hterm) = func.layout.last_inst(hi_b)
+                && let InstructionData::Brif { arg: c2, .. } = func.dfg.insts[hterm]
+                && let Some((x2, Half::Hi(hi))) = half_bound(func, c2)
+                && hi > lo
+                && func.dfg.resolve_aliases(x) == func.dfg.resolve_aliases(x2)
             {
-                k += 1;
-                if k >= 4 {
-                    break 'scan;
-                }
+                can_fire = true;
+                break;
+            }
+        }
+        if let Some((x1, k1, w1)) = offset_test(func, c) {
+            let nb = dest_block(func, blocks[1]);
+            if nb != b
+                && let Some(nterm) = func.layout.last_inst(nb)
+                && let InstructionData::Brif { arg: c2, .. } = func.dfg.insts[nterm]
+                && let Some((x2, k2, w2)) = offset_test(func, c2)
+                && x1 == x2
+                && w1 == w2
+                && k1 != k2
+            {
+                can_fire = true;
+                break;
             }
         }
     }
-    if k < 4 {
+    if !can_fire {
         return 0;
     }
     let depth = if pliron_cfg::env_is("PLIRON_RANGEFOLD_TREE", "1") { TREE_DEPTH } else { 1 };

@@ -67,6 +67,31 @@ impl Demand<'_> {
 }
 
 pub fn run(func: &mut Function) -> usize {
+    // Collect candidate `bxor(x, k)` instructions before building the
+    // full-function `users` map: functions without one skip it entirely.
+    let mut cands: Vec<(Inst, Value, u64, Value, u64)> = Vec::new();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            let InstructionData::Binary { opcode: Opcode::Bxor, args } = func.dfg.insts[i] else { continue };
+            let (x, k) = match (iconst(func, args[0]), iconst(func, args[1])) {
+                (_, Some(k)) => (args[0], k),
+                (Some(k), _) => (args[1], k),
+                _ => continue,
+            };
+            let r = func.dfg.first_result(i);
+            let ty = func.dfg.value_type(r);
+            let all = if ty.bits() >= 64 { u64::MAX } else { (1u64 << ty.bits()) - 1 };
+            let k = k & all;
+            // Already `bnot`/`x` on every bit.
+            if k == all || k == 0 {
+                continue;
+            }
+            cands.push((i, x, k, r, all));
+        }
+    }
+    if cands.is_empty() {
+        return 0;
+    }
     let mut users: FxHashMap<Value, Vec<Inst>> = FxHashMap::default();
     for b in func.layout.blocks() {
         for i in func.layout.block_insts(b) {
@@ -79,31 +104,15 @@ pub fn run(func: &mut Function) -> usize {
     let mut edits: Vec<(Inst, Value, bool)> = Vec::new();
     {
         let mut dm = Demand { func, users: &users, memo: FxHashMap::default() };
-        for b in func.layout.blocks() {
-            for i in func.layout.block_insts(b) {
-                let InstructionData::Binary { opcode: Opcode::Bxor, args } = func.dfg.insts[i] else { continue };
-                let (x, k) = match (iconst(func, args[0]), iconst(func, args[1])) {
-                    (_, Some(k)) => (args[0], k),
-                    (Some(k), _) => (args[1], k),
-                    _ => continue,
-                };
-                let r = func.dfg.first_result(i);
-                let ty = func.dfg.value_type(r);
-                let all = if ty.bits() >= 64 { u64::MAX } else { (1u64 << ty.bits()) - 1 };
-                let k = k & all;
-                // Already `bnot`/`x` on every bit.
-                if k == all || k == 0 {
-                    continue;
-                }
-                let d = dm.of(r, 0);
-                if d == all {
-                    continue;
-                }
-                if k & d == d {
-                    edits.push((i, x, true));
-                } else if k & d == 0 {
-                    edits.push((i, x, false));
-                }
+        for (i, x, k, r, all) in cands {
+            let d = dm.of(r, 0);
+            if d == all {
+                continue;
+            }
+            if k & d == d {
+                edits.push((i, x, true));
+            } else if k & d == 0 {
+                edits.push((i, x, false));
             }
         }
     }

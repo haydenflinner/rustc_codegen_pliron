@@ -7310,7 +7310,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         step("taildup", "", Gate::Flag(FlagId::Taildup), s_taildup).needs(shape::BLOCKS2),
         step("tailrec", "tailrec", Gate::Flag(FlagId::Tailrec), s_tailrec).needs(shape::CALL),
         step("slotconst", "slotconst", Gate::OptIn("PLIRON_SLOTCONST"), s_slotconst)
-            .needs(shape::LOAD),
+            .needs(shape::SLOT | shape::STORE | shape::LOAD),
         Step {
             name: "loadfwd",
             bisect: Some("loadfwd"),

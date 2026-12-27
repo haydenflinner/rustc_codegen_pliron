@@ -439,6 +439,48 @@ pub fn run(func: &mut Function, cfg: &ControlFlowGraph) -> usize {
     if tracked.is_empty() {
         return 0;
     }
+    // `transfer_block` only emits a candidate pair for a plain `notrap`
+    // `store(load(ss+off, w), dst)` in the same block where `ss` is in
+    // `tracked` and `dst` is not derived from `ss`. Functions without
+    // even one such pair skip `Uses::new`, escape analysis, and the
+    // forward may-write fixpoint entirely.
+    let mut has_pair = false;
+    'pair_scan: for b in func.layout.blocks() {
+        let mut block_loads: SmallVec<[(Value, StackSlot); 4]> = SmallVec::new();
+        for i in func.layout.block_insts(b) {
+            if !block_loads.is_empty()
+                && let InstructionData::Store {
+                    args: [val, addr], ..
+                } = func.dfg.insts[i]
+                && loadfwd::notrap(func, i)
+                && store_width(func, i).is_some()
+            {
+                let rv = func.dfg.resolve_aliases(val);
+                if let Some(&(_, lss)) = block_loads.iter().find(|&&(v, _)| v == rv)
+                    && !maybe_slot_value(func, &tracked, addr).is_some_and(|(dss, _)| dss == lss)
+                {
+                    has_pair = true;
+                    break 'pair_scan;
+                }
+            }
+            if let InstructionData::Load {
+                arg: addr,
+                offset,
+                ..
+            } = func.dfg.insts[i]
+                && loadfwd::notrap(func, i)
+                && let Some(w) = load_width(func, i)
+                && let Some((ss, Some(boff))) = maybe_slot_value(func, &tracked, addr)
+                && let Some(o) = boff.checked_add(i64::from(offset))
+                && o.checked_add(w).is_some()
+            {
+                block_loads.push((func.dfg.resolve_aliases(func.dfg.first_result(i)), ss));
+            }
+        }
+    }
+    if !has_pair {
+        return 0;
+    }
     let uses = Uses::new(func);
     let bad = slot_uses_untracked(func, &tracked, &uses);
     for ss in &bad {

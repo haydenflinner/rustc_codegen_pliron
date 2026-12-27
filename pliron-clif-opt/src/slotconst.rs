@@ -275,6 +275,9 @@ pub fn run(func: &mut Function) -> usize {
 
 /// [`run`] with `PLIRON_SLOTCOMB` chosen by the caller.
 pub fn run_with(func: &mut Function, comb: bool) -> usize {
+    if func.sized_stack_slots.is_empty() {
+        return 0;
+    }
     let single = if comb { single_read_slots(func) } else { Default::default() };
     let mut n = 0;
     let mut known: FxHashMap<(StackSlot, i64), u8> = FxHashMap::default();
