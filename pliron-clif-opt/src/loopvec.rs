@@ -630,6 +630,46 @@ struct Plan {
     lanemap: core::cell::RefCell<FxHashMap<Value, Vec<(Value, u8)>>>,
 }
 
+fn is_pure_const_def(func: &Function, v: Value) -> bool {
+    let v = func.dfg.resolve_aliases(v);
+    let ValueDef::Result(di, _) = func.dfg.value_def(v) else {
+        return false;
+    };
+    matches!(
+        func.dfg.insts[di].opcode(),
+        Opcode::Iconst | Opcode::F32const | Opcode::F64const
+    )
+}
+
+fn bodyconst_on() -> bool {
+    crate::env_is("PLIRON_LOOPVEC_BODYCONST", "1")
+}
+
+/// Re-emit a pure `Iconst`/`F32const`/`F64const` at `pos` so a cloned exit
+/// block (`vx`) never references a constant sitting inside the scalar body.
+fn remat_pure_const(pos: &mut FuncCursor, a: Value) -> Option<Value> {
+    let r = pos.func.dfg.resolve_aliases(a);
+    let ValueDef::Result(di, _) = pos.func.dfg.value_def(r) else {
+        return None;
+    };
+    let ty = pos.func.dfg.value_type(r);
+    match pos.func.dfg.insts[di] {
+        InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } => Some(pos.ins().iconst(ty, imm.bits())),
+        InstructionData::UnaryIeee32 {
+            opcode: Opcode::F32const,
+            imm,
+        } => Some(pos.ins().f32const(imm)),
+        InstructionData::UnaryIeee64 {
+            opcode: Opcode::F64const,
+            imm,
+        } => Some(pos.ins().f64const(imm)),
+        _ => None,
+    }
+}
+
 /// `v` as `coeff*iv + off`, with `off` lifted to an `Ins` expr over values
 /// visible outside the loop (pure in-body arithmetic is re-expressed, e.g.
 /// `isub(bound-1, iv)` → coeff -1). `None` when `v` isn't affine in `iv` or
@@ -3408,6 +3448,7 @@ fn plan(
                     };
                     if info.body.contains(&db) {
                         latch_args.contains(&a)
+                            || (bodyconst_on() && is_pure_const_def(func, a))
                     } else {
                         (db == xb && crate::env_is("PLIRON_LOOPVEC_BAND1", "1"))
                             || dt.block_dominates(db, entry_blk)
@@ -6254,11 +6295,34 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
         }
         // `plan` already proved every in-body use maps; re-check cheaply
         // so an unmapped arg falls back to the plain epilogue entry.
-        let ok = resolved.values().all(|&a| {
-            xmap.contains_key(&a)
-                || xb_local.contains(&a)
-                || !def_block(pos.func, a).is_some_and(|b| p.body.contains(&b))
-        });
+        // Pure `Iconst`/`F32const`/`F64const` defs sitting in `p.body` are
+        // rematerialized here (dominating `vx`) rather than gating `exit_bare`.
+        let bodyconst = bodyconst_on();
+        let mut const_ok = true;
+        for &a in resolved.values() {
+            if !xmap.contains_key(&a)
+                && !xb_local.contains(&a)
+                && def_block(pos.func, a).is_some_and(|b| p.body.contains(&b))
+            {
+                if bodyconst && is_pure_const_def(pos.func, a) {
+                    if let Some(c) = remat_pure_const(&mut pos, a) {
+                        xmap.insert(a, c);
+                    } else {
+                        const_ok = false;
+                        break;
+                    }
+                } else {
+                    const_ok = false;
+                    break;
+                }
+            }
+        }
+        let ok = const_ok
+            && resolved.values().all(|&a| {
+                xmap.contains_key(&a)
+                    || xb_local.contains(&a)
+                    || !def_block(pos.func, a).is_some_and(|b| p.body.contains(&b))
+            });
         if ok {
             let vx = pos.func.dfg.make_block();
             pos.func.layout.insert_block_after(vx, ve);
