@@ -3854,20 +3854,6 @@ pub fn run_deref(
     let Some(entry) = func.layout.entry_block() else {
         return 0;
     };
-    // Every rewrite below replaces a `Load`-format instruction (PRE's and
-    // the fixpoint's forwards) or, under `PLIRON_RSE`, removes a store: a
-    // function with no load has nothing to give, so skip the setup, PRE
-    // and the fixpoint. Not while probing (`PROBE` wants the hit count).
-    if PROBE.with(|c| c.get()).is_none()
-        && !func
-            .layout
-            .blocks()
-            .flat_map(|b| func.layout.block_insts(b))
-            .any(|i| matches!(func.dfg.insts[i], InstructionData::Load { .. }))
-        && !*RSE
-    {
-        return 0;
-    }
     let rpo_of = |cfg: &ControlFlowGraph| {
         // Reverse postorder.
         let mut post = Vec::new();
@@ -3902,6 +3888,40 @@ pub fn run_deref(
     // that mutation, exactly as the one-shot build did.
     let mut cfg2: Option<ControlFlowGraph> = None;
     let mut rpo = rpo_of(cfg);
+    // One reachable-block scan builds BOTH the `has_load` early-exit check
+    // (replacing the old full-layout scan) and `has_ldst[b]` so `pre` and
+    // the forward fixpoint skip `transfer` on pure/branch blocks when
+    // incoming `av` is empty (`transfer(empty, no-ldst-block) == empty`).
+    let ldst_of = |func: &Function, rpo: &[Block]| {
+        let mut m: cranelift_codegen::entity::SecondaryMap<Block, bool> =
+            cranelift_codegen::entity::SecondaryMap::new();
+        let mut any_load = false;
+        for &b in rpo {
+            let mut has_st = false;
+            let mut has_ld = false;
+            for i in func.layout.block_insts(b) {
+                match func.dfg.insts[i] {
+                    InstructionData::Load { .. } => {
+                        has_ld = true;
+                        any_load = true;
+                        break;
+                    }
+                    InstructionData::Store { .. } => {
+                        has_st = true;
+                    }
+                    _ => {}
+                }
+            }
+            if has_ld || has_st {
+                m[b] = true;
+            }
+        }
+        (m, any_load)
+    };
+    let (mut has_ldst, has_load) = ldst_of(func, &rpo);
+    if PROBE.with(|c| c.get()).is_none() && !has_load && !*RSE {
+        return 0;
+    }
     let mut n = 0;
     // `ms` disjointness pays off in `pre` (more locs survive → more
     // redundancy hoisting — fewer loads execute) but not in the plain
@@ -4034,6 +4054,7 @@ pub fn run_deref(
                 pbnd,
                 ppm,
                 deref,
+                &has_ldst,
             );
             n += k;
             if k == 0 {
@@ -4042,6 +4063,7 @@ pub fn run_deref(
             let c = cfg2.get_or_insert_with(ControlFlowGraph::new);
             c.compute(func);
             rpo = rpo_of(c);
+            has_ldst = ldst_of(func, &rpo).0;
         }
         tt("pre", t0);
     }
@@ -4101,33 +4123,35 @@ pub fn run_deref(
             continue;
         };
         iters += 1;
-        transfer(
-            func,
-            ps,
-            &stop,
-            noalias,
-            b,
-            &mut av,
-            None,
-            &iso,
-            &ncc,
-            inv_insts,
-            &mut invs,
-            breg.get(&b).copied(),
-            ofrozen,
-            &mut invreg,
-            rpar,
-            nw,
-            nocap,
-            wclean,
-            fbnd,
-            fpm,
-            eh,
-            &nm,
-            sc.as_ref(),
-            slotprov.as_ref(),
-            vec_fwd,
-        );
+        if !(av.is_empty() && !has_ldst[b]) {
+            transfer(
+                func,
+                ps,
+                &stop,
+                noalias,
+                b,
+                &mut av,
+                None,
+                &iso,
+                &ncc,
+                inv_insts,
+                &mut invs,
+                breg.get(&b).copied(),
+                ofrozen,
+                &mut invreg,
+                rpar,
+                nw,
+                nocap,
+                wclean,
+                fbnd,
+                fpm,
+                eh,
+                &nm,
+                sc.as_ref(),
+                slotprov.as_ref(),
+                vec_fwd,
+            );
+        }
         if out.get(&b) != Some(&av) {
             out.insert(b, av);
             let c = nch.entry(b).or_default();
@@ -5362,6 +5386,7 @@ fn pre(
     bnd: &VMap<u64>,
     pm: &VMap<(Root, i64)>,
     deref: &FxHashMap<Value, (u64, bool)>,
+    has_ldst: &cranelift_codegen::entity::SecondaryMap<Block, bool>,
 ) -> usize {
     let nw: &FxHashMap<FuncRef, bool> = &FxHashMap::default();
     let nocap: &FxHashMap<(Inst, u32), u64> = &FxHashMap::default();
@@ -5433,48 +5458,50 @@ fn pre(
         let Some(mut av) = input(&out, b) else {
             continue;
         };
-        let mut invs = invs_sc.borrow_mut();
-        if !invs.is_empty() {
-            invs.clear();
+        if !(av.is_empty() && !has_ldst[b]) {
+            let mut invs = invs_sc.borrow_mut();
+            if !invs.is_empty() {
+                invs.clear();
+            }
+            let mut invreg = invreg_sc.borrow_mut();
+            if !invreg.is_empty() {
+                invreg.clear();
+            }
+            transfer(
+                func,
+                ps,
+                na,
+                na0,
+                b,
+                &mut av,
+                None,
+                iso,
+                ncc,
+                // `out` must agree with the `st` scan below, which tracks
+                // no invariant immunity — pass empty sets so `transfer`
+                // marks and retains nothing extra here. `iso` is real:
+                // `kill` needs it to keep locs disjoint from the store's
+                // root, or every unrelated store empties the set.
+                &empty_set,
+                &mut invs,
+                None,
+                &empty_map,
+                &mut invreg,
+                &empty_col,
+                nw,
+                nocap,
+                wclean,
+                bnd,
+                pm,
+                eh,
+                &nm,
+                None,
+                None,
+                false,
+            );
+            drop(invs);
+            drop(invreg);
         }
-        let mut invreg = invreg_sc.borrow_mut();
-        if !invreg.is_empty() {
-            invreg.clear();
-        }
-        transfer(
-            func,
-            ps,
-            na,
-            na0,
-            b,
-            &mut av,
-            None,
-            iso,
-            ncc,
-            // `out` must agree with the `st` scan below, which tracks
-            // no invariant immunity — pass empty sets so `transfer`
-            // marks and retains nothing extra here. `iso` is real:
-            // `kill` needs it to keep locs disjoint from the store's
-            // root, or every unrelated store empties the set.
-            &empty_set,
-            &mut invs,
-            None,
-            &empty_map,
-            &mut invreg,
-            &empty_col,
-            nw,
-            nocap,
-            wclean,
-            bnd,
-            pm,
-            eh,
-            &nm,
-            None,
-            None,
-            false,
-        );
-        drop(invs);
-        drop(invreg);
         let same = out.get(&b).is_some_and(|prev| {
             prev.len() == av.len() && prev.keys().all(|k| av.contains_key(k))
         });

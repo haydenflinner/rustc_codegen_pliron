@@ -544,6 +544,36 @@ pub mod shape {
         | EPARAM;
 }
 
+/// Coarse mutation domains declared by `Step::effects`. Used by
+/// `PLIRON_EFFECT_GATE` (default-off) to keep analyses valid across
+/// steps that cannot disturb them (PoC: `loadfwd2` -> `loadfwd3`).
+/// Every `Step` defaults to `effect::ALL` so under-declaring never
+/// happens by accident; `PLIRON_EFFECT_CHECK=1` audits declared
+/// masks without skipping.
+pub mod effect {
+    /// Blocks, edges, terminators, block params.
+    pub const CFG: u32 = 1 << 0;
+    /// Loads, stores, volatile/atomic/memory ops, alias/deref info.
+    pub const MEM: u32 = 1 << 1;
+    /// Pointer arithmetic, address expressions, stack/global addr.
+    pub const ADDR: u32 = 1 << 2;
+    /// Integer/float/vector constants (`iconst`, `fconst`, etc.).
+    pub const CONST: u32 = 1 << 3;
+    /// Loop headers, latches, preheaders, induction structure.
+    pub const LOOP: u32 = 1 << 4;
+    /// Stack slots (creation, merging, sizing, deletion).
+    pub const SLOT: u32 = 1 << 5;
+    /// Call instructions, callees, call-site attributes.
+    pub const CALL: u32 = 1 << 6;
+    /// Scalar value expressions, selects, compares, coldness hints.
+    pub const VALUE: u32 = 1 << 7;
+    /// Conservative default: may mutate any domain.
+    pub const ALL: u32 = u32::MAX;
+    /// Domains whose mutation can expose a new opportunity for
+    /// `loadfwd` after `loadfwd2` ran idle.
+    pub const LF_RELEVANT: u32 = CFG | MEM | ADDR | CONST | SLOT | CALL;
+}
+
 /// An `i128`-typed value exists (inst result or block param) — the
 /// necessary condition for the wide-integer sweeps and `iconst.i128`
 /// legality.
@@ -781,6 +811,12 @@ pub struct Analysis {
     pub(crate) licm2_idle: Option<u64>,
     /// `change_ver` when `loadfwd2` returned 0 with no size change.
     pub(crate) lf2_idle: Option<u64>,
+    /// Coarse `effect::*` bits OR'd from mutating steps that fired
+    /// since `loadfwd2` ran idle (`None` once invalidated or unset).
+    pub(crate) dirty_lf2: Option<u32>,
+    /// Names of steps OR'd into `dirty_lf2` (populated only under
+    /// `PLIRON_EFFECT_CHECK=1` for diagnostics).
+    pub(crate) dirty_lf2_steps: Vec<&'static str>,
     /// `change_ver` when `licm`, `webmerge`, or `memcmpk` returned 0 with
     /// no size change (`PLIRON_REPEAT_GATE=1` skips their exact second
     /// round while `change_ver` is unchanged).
@@ -1302,6 +1338,10 @@ pub struct Step {
     /// optimizations), never miscompiles — `PLIRON_SHAPE_CHECK` catches
     /// it on the corpus.
     pub creates: u32,
+    /// Coarse `effect::*` domains this step may mutate when it fires.
+    /// Defaults to `effect::ALL` (conservative); `PLIRON_EFFECT_CHECK=1`
+    /// audits narrower declarations without skipping.
+    pub effects: u32,
     pub gate: Gate,
     pub run: fn(&mut Pipe, &mut Analysis) -> usize,
     /// Per-step `pliron::step` callsite, resolved once — `dyn_site`
@@ -1337,6 +1377,11 @@ impl Step {
         self.creates = u32::MAX & !shape::I128;
         self
     }
+    /// Declare the coarse `effect::*` domains this step may mutate.
+    const fn effects(mut self, mask: u32) -> Step {
+        self.effects = mask;
+        self
+    }
 }
 
 const fn step(
@@ -1359,6 +1404,7 @@ const fn step(
         run,
         site: std::sync::OnceLock::new(),
         alloc_site: std::sync::OnceLock::new(),
+        effects: effect::ALL,
     }
 }
 
@@ -1384,6 +1430,7 @@ const fn cstep(
         run,
         site: std::sync::OnceLock::new(),
         alloc_site: std::sync::OnceLock::new(),
+        effects: effect::ALL,
     }
 }
 
@@ -2325,6 +2372,17 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
             pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_REPEAT_GATE", "1"));
         *G
     };
+    let effect_check = {
+        static G: pliron_cfg::EnvMemo<bool> =
+            pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_EFFECT_CHECK", "1"));
+        *G
+    };
+    let effect_gate = {
+        static G: pliron_cfg::EnvMemo<bool> =
+            pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_EFFECT_GATE", "1"));
+        *G
+    };
+    let track_eff = effect_check || effect_gate;
     if repeat_gate {
         match s.name {
             "licm2" if an.licm_idle.take() == Some(an.change_ver) => {
@@ -2340,10 +2398,11 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
     }
     let sz0 = (s.mutates
         && (s.name == "licm2"
-            || (lf3_gate && s.name == "loadfwd2")
+            || ((lf3_gate || track_eff) && s.name == "loadfwd2")
             || (repeat_gate && matches!(s.name, "licm" | "webmerge" | "memcmpk"))
             || an.licm2_idle.is_some()
             || an.lf2_idle.is_some()
+            || an.dirty_lf2.is_some()
             || an.licm_idle.is_some()
             || an.webmerge_idle.is_some()
             || an.memcmpk_idle.is_some()))
@@ -2376,6 +2435,19 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
             }
             if s.name != "loadfwd2" {
                 an.lf2_idle = None;
+                if let Some(d) = &mut an.dirty_lf2 {
+                    *d |= s.effects;
+                    if *d & effect::LF_RELEVANT != 0 {
+                        // Drop immediately so later steps stop paying for
+                        // `sz0` snapshots once `loadfwd3` can no longer skip.
+                        an.dirty_lf2 = None;
+                        if effect_check {
+                            an.dirty_lf2_steps.clear();
+                        }
+                    } else if effect_check {
+                        an.dirty_lf2_steps.push(s.name);
+                    }
+                }
             }
             if s.name != "licm" {
                 an.licm_idle = None;
@@ -2390,8 +2462,16 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
         if s.name == "licm2" {
             an.licm2_idle = (!fired).then_some(an.change_ver);
         }
-        if lf3_gate && s.name == "loadfwd2" {
-            an.lf2_idle = (!fired).then_some(an.change_ver);
+        if s.name == "loadfwd2" {
+            if lf3_gate {
+                an.lf2_idle = (!fired).then_some(an.change_ver);
+            }
+            if track_eff {
+                an.dirty_lf2 = (!fired).then_some(0);
+                if effect_check {
+                    an.dirty_lf2_steps.clear();
+                }
+            }
         }
         if repeat_gate {
             match s.name {
@@ -5106,15 +5186,40 @@ fn s_loadfwd2(p: &mut Pipe, an: &mut Analysis) -> usize {
 fn s_loadfwd3(p: &mut Pipe, an: &mut Analysis) -> usize {
     static GATE: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOADFWD3_GATE", "1"));
-    if *GATE && an.lf2_idle.take() == Some(an.change_ver) {
+    static EFF_GATE: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_EFFECT_GATE", "1"));
+    static EFF_CHECK: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_EFFECT_CHECK", "1"));
+    let dirty = an.dirty_lf2.take();
+    let dirty_steps = if *EFF_CHECK {
+        std::mem::take(&mut an.dirty_lf2_steps)
+    } else {
+        Vec::new()
+    };
+    let idle_ver = an.lf2_idle.take() == Some(an.change_ver);
+    let can_skip_eff = dirty.is_some_and(|d| d & effect::LF_RELEVANT == 0);
+    if !*EFF_CHECK && ((*GATE && idle_ver) || (*EFF_GATE && can_skip_eff)) {
         return 0;
     }
-    an.lf2_idle = None;
-    if pliron_cfg::env_is("PLIRON_LOADFWD3_NOPRE", "1") {
+    let s0 = (*EFF_CHECK && can_skip_eff).then(|| {
+        let f = &p.clctx.func;
+        (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks())
+    });
+    let k = if pliron_cfg::env_is("PLIRON_LOADFWD3_NOPRE", "1") {
         loadfwd::without_pre(|| s_loadfwd2(p, an))
     } else {
         s_loadfwd2(p, an)
+    };
+    if let Some(s0) = s0 {
+        let f = &p.clctx.func;
+        let s1 = (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks());
+        assert!(
+            k == 0 && s1 == s0,
+            "PLIRON_EFFECT_CHECK violation on {}: loadfwd3 fired (k={k}, s0={s0:?}, s1={s1:?}) after dirty={dirty:#x?} steps={dirty_steps:?}",
+            p.fname,
+        );
     }
+    k
 }
 
 /// Does `func` store a vector into an explicit stack slot and later load
@@ -7086,6 +7191,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_jumpthread,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         cstep(
             "constbr",
@@ -7108,6 +7214,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_unroll,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         step("bunroll", "bunroll", Gate::Env("PLIRON_BUNROLL"), s_bunroll).needs(shape::LOOPS),
         step("unreach", "", Gate::Flag(FlagId::Unreach), s_unreach).needs(shape::BLOCKS2),
@@ -7126,6 +7233,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_clifpeep,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         // Repeated leaves of an xor tree cancel (SipHash's last round:
         // `v0` occurs twice in `v0 ^ v1 ^ v2 ^ (rotl(v3, 21) ^ v0)`).
@@ -7152,6 +7260,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_loadfwd,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         // Early dead copy-of-uninit removal (`PLIRON_UNINITCOPY_EARLY=1`,
         // opt-in): erase `store(load(uninit_slot), dst)` before `slotprom`
@@ -7200,6 +7309,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_egraph,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         // The first tailrec visit predates loadfwd/slotprom/egraph, which
         // expose the direct recursive-arm return by merging the base-case
@@ -7220,6 +7330,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_unroll2,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         // `prev` seed materialization emits loads.
         // Run before `indvars`/`licm`, which otherwise pipeline `x << 1` in
@@ -7396,6 +7507,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_constbr2,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         cstep(
             "loopdel",
@@ -7474,6 +7586,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_frozen_loads,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         cstep(
             "sublea",
@@ -7495,6 +7608,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_commute,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         Step {
             name: "wide_minmax",
@@ -7510,6 +7624,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_wide_minmax,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         Step {
             name: "coldarg",
@@ -7525,6 +7640,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_coldarg,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         step("fuse", "fuse", Gate::Env("PLIRON_FUSE"), s_fuse).needs(shape::MULTI),
         // `PLIRON_SLP_REC` (default on for aarch64 since 2026-12-23, `=0`
@@ -7587,7 +7703,8 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             s_memcmpk,
         )
         .needs(shape::CALL),
-        step("mask01", "mask01", Gate::Env("PLIRON_MASK01"), s_mask01),
+        step("mask01", "mask01", Gate::Env("PLIRON_MASK01"), s_mask01)
+            .effects(effect::VALUE),
         cstep(
             "edgespec",
             "edgespec",
@@ -7631,6 +7748,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_lcse,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         step("uload32", "uload32", Gate::Env("PLIRON_ULOAD32"), s_uload32).needs(shape::LOAD),
         // `icmp p, K` count latches become `icmp p+s, K+s` — the test folds
@@ -7748,6 +7866,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_lcse,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         // Late uniform-param drop: mergechain/jtround retarget edges past
         // shared join blocks, and the remaining edges often agree on an
@@ -7877,6 +7996,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             },
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         }
         .needs(shape::BPARAM),
         // Phi merge through affine congruence: every in-edge of a param
@@ -7911,14 +8031,17 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // `sublea`'s `ovkill` ran while `icmp eq (select c,x,-1), -1` still
         // carried the unbounded arm — `Chars::next`'s `-1` decode check.
         cstep("ovkill2", "ovkill", Gate::Env("PLIRON_OVKILL"), s_ovkill2)
-            .needs(shape::TESTC),
+            .needs(shape::TESTC)
+            .effects(effect::VALUE | effect::CONST),
         // One-bit compares feeding a `brif` — `byte <u 0x80` (the UTF-8
         // ASCII/continuation test in tokenize/chars_*), `x <s 0` — become
         // `brif (band v, 1<<b)` (targets swapped for the clear-polarity
         // case), which isel fuses into a single `tbnz`/`tbz` on aarch64 and
         // `test`+`jcc` on x64. Runs last: the `icmp` form is canonical for
         // every earlier pass.
-        step("sgntest", "sgntest", Gate::Env("PLIRON_SGNTEST"), s_sgntest).needs(shape::CONDBR),
+        step("sgntest", "sgntest", Gate::Env("PLIRON_SGNTEST"), s_sgntest)
+            .needs(shape::CONDBR)
+            .effects(effect::VALUE),
         // `uload8` -> `sload8` under byte-transparent uses, then
         // `(x & m) == v` on a sign-extended byte -> one compare
         // (UTF-8 continuation tests `& 0xC0 == 0x80` -> `x <s -64`:
@@ -7947,6 +8070,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_lcse,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         // Third DSE: the late edge/jtr cleanup can delete a slot's last
         // readers after `dse2` ran (SipHash's `&key` tail-byte loads —
@@ -8037,8 +8161,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // chain. Late: the branch it left in front has shed its edge
         // arguments by now and can join the set.
         step("selset", "selset", Gate::Env("PLIRON_SELSET"), s_selset).needs(shape::CONDBR),
-        step("selxor", "selxor", Gate::Env("PLIRON_SELXOR"), s_selxor),
-        step("cmpcancel", "cmpcancel", Gate::Env("PLIRON_CMPCANCEL"), s_cmpcancel),
+        step("selxor", "selxor", Gate::Env("PLIRON_SELXOR"), s_selxor)
+            .effects(effect::VALUE),
+        step("cmpcancel", "cmpcancel", Gate::Env("PLIRON_CMPCANCEL"), s_cmpcancel)
+            .effects(effect::VALUE | effect::CONST),
         // `joincmp` again: `cmpcancel` just turned a rotated loop's guard
         // `p + i == p + n` into `i == n`, a compare on the join's parameter
         // that the entry guard and the latch test each decide (a loop that
@@ -8127,6 +8253,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_coldret,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::VALUE,
         },
         // A second egraph round after the loop passes (default since 11-04,
         // `PLIRON_EGRAPH2=0` disables): the late sweep's addnorm/icmpk survivors are chains
@@ -8185,6 +8312,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_egraph,
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         // `PLIRON_LOADFWD3`: post-`egraph2` load forwarding (default on via
         // `DEFAULT_ON`, `=0` off; `PLIRON_LOADFWD3_NOPRE=1` skips the 3rd
@@ -8274,6 +8402,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             },
             site: std::sync::OnceLock::new(),
             alloc_site: std::sync::OnceLock::new(),
+            effects: effect::ALL,
         },
         // Cancel offsetting constant displacements in indexed memory addresses:
         // `load ((base - K) + idx) + K` -> `load (base + idx) + 0` on targets
