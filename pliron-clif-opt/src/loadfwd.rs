@@ -3888,26 +3888,41 @@ pub fn run_deref(
     // that mutation, exactly as the one-shot build did.
     let mut cfg2: Option<ControlFlowGraph> = None;
     let mut rpo = rpo_of(cfg);
+    let probing = PROBE.with(|c| c.get()).is_some();
     // One reachable-block scan builds BOTH the `has_load` early-exit check
     // (replacing the old full-layout scan) and `has_ldst[b]` so `pre` and
     // the forward fixpoint skip `transfer` on pure/branch blocks when
     // incoming `av` is empty (`transfer(empty, no-ldst-block) == empty`).
-    let ldst_of = |func: &Function, rpo: &[Block]| {
+    // When `probing` (`scopedfwd`), also track `has_clobber` so functions
+    // with no store/call skip `pmroots`, `iso`, `ScopedNa::build`, and
+    // the entire availability fixpoint.
+    let ldst_of = |func: &Function, rpo: &[Block], need_clobber: bool| {
         let mut m: cranelift_codegen::entity::SecondaryMap<Block, bool> =
             cranelift_codegen::entity::SecondaryMap::new();
         let mut any_load = false;
+        let mut any_clobber = false;
         for &b in rpo {
             let mut has_st = false;
             let mut has_ld = false;
             for i in func.layout.block_insts(b) {
-                match func.dfg.insts[i] {
+                let d = &func.dfg.insts[i];
+                match *d {
                     InstructionData::Load { .. } => {
                         has_ld = true;
                         any_load = true;
-                        break;
+                        if !need_clobber || any_clobber {
+                            break;
+                        }
                     }
                     InstructionData::Store { .. } => {
                         has_st = true;
+                        any_clobber = true;
+                    }
+                    _ if need_clobber && !any_clobber => {
+                        let op = d.opcode();
+                        if op.is_call() || op.can_store() {
+                            any_clobber = true;
+                        }
                     }
                     _ => {}
                 }
@@ -3916,10 +3931,13 @@ pub fn run_deref(
                 m[b] = true;
             }
         }
-        (m, any_load)
+        (m, any_load, any_clobber)
     };
-    let (mut has_ldst, has_load) = ldst_of(func, &rpo);
-    if PROBE.with(|c| c.get()).is_none() && !has_load && !*RSE {
+    let (mut has_ldst, has_load, has_clobber) = ldst_of(func, &rpo, probing);
+    if probing && (!has_load || !has_clobber) {
+        return 0;
+    }
+    if !probing && !has_load && !*RSE {
         return 0;
     }
     let mut n = 0;
@@ -3934,7 +3952,6 @@ pub fn run_deref(
     // `pre` runs below exactly when this holds; without it (a scopedfwd
     // probe, `PLIRON_SCOPEDFWD_PRE=0`) `pre_ms` has no reader, and the
     // bounds and param roots are only `pre`'s.
-    let probing = PROBE.with(|c| c.get()).is_some();
     let will_pre = crate::pass_enabled("PLIRON_LOADPRE") && !NO_PRE.with(|c| c.get()) && !probing;
     let pre_ms = pre_ms && will_pre;
     let bnd = if pre_ms || fwd_ms {
@@ -4063,7 +4080,7 @@ pub fn run_deref(
             let c = cfg2.get_or_insert_with(ControlFlowGraph::new);
             c.compute(func);
             rpo = rpo_of(c);
-            has_ldst = ldst_of(func, &rpo).0;
+            has_ldst = ldst_of(func, &rpo, false).0;
         }
         tt("pre", t0);
     }
@@ -4114,6 +4131,9 @@ pub fn run_deref(
     let sc = pliron_cfg::asite!("lf::scna", || {
         ScopedNa::build(func, ps, noalias, scoped_na, cfrozen, nocap, entry, sstops)
     });
+    if probing && sc.as_ref().is_none_or(|s| s.reg.is_empty()) {
+        return 0;
+    }
     let vec_fwd = pliron_cfg::env_is("PLIRON_VEC_LOADFWD", "1")
         && LF_VEC.with(|c| c.get())
         && !has_big_endian_store(func);

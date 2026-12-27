@@ -234,7 +234,23 @@ fn run_round(
         let mut u = an.uses_cached(func);
         let had = u.is_some();
         let (cfg, dt) = an.cfg_dt(func);
-        let blocks: Vec<Block> = func.layout.blocks().collect();
+        // Only natural loop headers (blocks dominating at least one
+        // reachable predecessor) can be unroll candidates. Filtering
+        // here avoids `latches`/`body`/`outside` work on every non-header
+        // block and skips `candidate` completely on loop-free functions.
+        let blocks: Vec<Block> = func
+            .layout
+            .blocks()
+            .filter(|&b| {
+                dt.is_reachable(b)
+                    && cfg
+                        .pred_iter(b)
+                        .any(|p| dt.is_reachable(p.block) && dt.block_dominates(b, p.block))
+            })
+            .collect();
+        if blocks.is_empty() {
+            break;
+        }
         for h in blocks {
             if !tried.insert(h) {
                 continue;
@@ -244,21 +260,11 @@ fn run_round(
             if prof.get(&h) == Some(&0) {
                 continue;
             }
-            let Some((pred, pinst, body, entry, used_out)) = candidate(func, cfg, dt, &mut u, h) else {
+            let Some((pred, pinst, body, entry, used_out)) =
+                candidate(func, cfg, dt, &mut u, h, pure_only)
+            else {
                 continue;
             };
-            // A panic path (`call panic_*; trap`) never reaches a latch, so
-            // it is outside `body` and does not count.
-            if pure_only
-                && body.iter().any(|&b| {
-                    func.layout.block_insts(b).any(|i| {
-                        let op = func.dfg.insts[i].opcode();
-                        op.is_call() || op == cranelift_codegen::ir::Opcode::BlackBox
-                    })
-                })
-            {
-                continue;
-            }
             if pliron_cfg::tracing_on()
                 && tracing::enabled!(target: "pliron::unroll", tracing::Level::DEBUG)
             {
@@ -384,6 +390,7 @@ fn candidate(
     dt: &DominatorTree,
     uses: &mut Option<std::rc::Rc<crate::uses::Uses>>,
     h: Block,
+    pure_only: bool,
 ) -> Option<(Block, Inst, FxHashSet<Block>, Vec<Value>, FxHashSet<Value>)> {
     if !dt.is_reachable(h) {
         return None;
@@ -407,6 +414,20 @@ fn candidate(
                     .filter(|&p| dt.is_reachable(p)),
             );
         }
+    }
+    // For `pure_only` rounds (`unroll2`/`unroll3`), reject loops with calls
+    // or `black_box` before building `outside`/`defs`/`Uses::new`.
+    // A panic path (`call panic_*; trap`) never reaches a latch, so it is
+    // outside `body` and does not count.
+    if pure_only
+        && body.iter().any(|&b| {
+            func.layout.block_insts(b).any(|i| {
+                let op = func.dfg.insts[i].opcode();
+                op.is_call() || op == cranelift_codegen::ir::Opcode::BlackBox
+            })
+        })
+    {
+        return None;
     }
     let outside: Vec<_> = cfg
         .pred_iter(h)

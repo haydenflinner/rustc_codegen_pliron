@@ -4069,11 +4069,51 @@ fn run_inner(
     }
     // `PLIRON_SLP_ACC`: loop-carried lane accumulators, ahead of the
     // store-seeded packs (their exits' scalar stores become packable).
-    let acc = if acc_on() { run_acc(func, an, na, x64, cmp64) } else { 0 };
+    // Skip `run_acc` (and its `cfg_dt` + `acc_loops` walk) on loop-free fns.
+    let acc = if acc_on() && an.shape_bits(func) & crate::pipeline::shape::LOOPS != 0 {
+        run_acc(func, an, na, x64, cmp64)
+    } else {
+        0
+    };
     if acc > 0 {
         // The lanes' scalar trees (loads, multiplies) are dead now.
         crate::jumpthread::remove_dead_insts(func, true);
         an.invalidate(func);
+    }
+    let mut changed = select_chains
+        + acc
+        + if !do_xpack && x64 && pliron_cfg::env_is("PLIRON_AVX2_YMM", "1") {
+            crate::vecsel::forward_wide_const_loads(func)
+        } else {
+            0
+        };
+    // `try_block` only packs `>= 2` scalar `notrap` `Opcode::Store`s in a
+    // single block (1/2/4/8-byte). Functions without one skip `cfg_dt`,
+    // `PosMap`, `TakenMap`, and the per-block loop completely.
+    let has_store_pair = func.layout.blocks().any(|b| {
+        let mut sc = 0u32;
+        for i in func.layout.block_insts(b) {
+            if let InstructionData::Store {
+                opcode: Opcode::Store,
+                args,
+                flags,
+                ..
+            } = func.dfg.insts[i]
+                && func.dfg.mem_flags[flags].notrap()
+            {
+                let ty = func.dfg.value_type(func.dfg.resolve_aliases(args[0]));
+                if !ty.is_vector() && matches!(ty.bytes(), 1 | 2 | 4 | 8) {
+                    sc += 1;
+                    if sc >= 2 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    });
+    if !has_store_pair {
+        return changed;
     }
     // The use index comes from `Analysis::uses` — one function walk per
     // IR version shared by every pass that wants one, fetched lazily on
@@ -4095,18 +4135,6 @@ fn run_inner(
     // capacity, so a corpus of store-free blocks costs no allocs.
     let mut insts_buf: Vec<Inst> = Vec::new();
     let mut stores_buf: Vec<StoreInfo> = Vec::new();
-    // Wide vector constants are often assembled as scalar stores and read
-    // back as one ymm/zmm load (tiny-skia's `cast([x; 8])` splats). The
-    // lanes reach one straight-line block only after mergechain, so this
-    // belongs to the post-mergechain store sweep; returning a nonzero count
-    // makes its caller run loadfwd+dse and the now-dead scalar stores drop out.
-    let mut changed = select_chains
-        + acc
-        + if !do_xpack && x64 && pliron_cfg::env_is("PLIRON_AVX2_YMM", "1") {
-            crate::vecsel::forward_wide_const_loads(func)
-        } else {
-            0
-        };
     let mut ps: Option<(VMap<Value>, FxHashSet<crate::loadfwd::Root>)> = None;
     for block in func.layout.blocks().collect::<Vec<_>>() {
         changed += try_block(
