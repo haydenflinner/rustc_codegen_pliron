@@ -134,6 +134,13 @@ pub(crate) fn on() -> bool {
     *ON
 }
 
+/// Allow the CGU tier on non-fat-LTO units that carry an embedded LTO IR
+/// payload (default `rlib` builds with `-Cembed-bitcode=yes`).
+/// Opt-in: `PLIRON_CGUCACHE_RLIB=1`.
+fn rlib_on() -> bool {
+    pliron_cfg::env_is("PLIRON_CGUCACHE_RLIB", "1")
+}
+
 /// The oracle (`PLIRON_CGUCACHE_CHECK=1`): run everything, compare.
 pub(crate) fn check() -> bool {
     static C: std::sync::LazyLock<bool> =
@@ -187,7 +194,7 @@ pub(crate) fn key_a(
     if cfg.icp.is_some() {
         return Err("devirt");
     }
-    if cfg.fat_lto || st.lto_payload.is_some() {
+    if cfg.fat_lto || (st.lto_payload.is_some() && !rlib_on()) {
         return Err("lto");
     }
     if cfg.target.is_wasm() || cfg.isa.is_none() {
@@ -458,8 +465,11 @@ pub(crate) fn residue(st: &State, h: &mut Sha, name_keyed: bool) -> Result<(), &
     let mut wi: Vec<_> = wasm_imports.iter().collect();
     wi.sort_unstable();
     ("wasm_imports", wi).hash(h);
-    if lto_payload.is_some() {
-        return Err("lto");
+    if let Some(p) = lto_payload {
+        if !rlib_on() {
+            return Err("lto");
+        }
+        ("lto_payload", p.as_slice()).hash(h);
     }
 
     // Scalars and name-keyed tables: hashed.
