@@ -3828,10 +3828,12 @@ impl<I: VCodeInst> VCode<I> {
         let reloadfold_has_reload = regalloc.edits.iter().any(|(_, edit)| {
             matches!(edit, Edit::Move { from, to } if from.as_stack().is_some() && to.as_reg().is_some())
         });
-        let reloadfold_liveout: Option<Vec<regalloc2::PRegSet>> = if I::SUPPORTS_RELOADFOLD
+        static RELOADFOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let reloadfold_enabled = I::SUPPORTS_RELOADFOLD
             && reloadfold_has_reload
-            && std::env::var("PLIRON_X64_RELOADFOLD").as_deref() != Ok("0")
-        {
+            && *RELOADFOLD
+                .get_or_init(|| std::env::var("PLIRON_X64_RELOADFOLD").as_deref() != Ok("0"));
+        let reloadfold_liveout: Option<Vec<regalloc2::PRegSet>> = if reloadfold_enabled {
             #[derive(Clone, Copy)]
             enum LiveEvent {
                 Inst(usize),
@@ -3962,17 +3964,6 @@ impl<I: VCodeInst> VCode<I> {
             if converged { Some(live_out) } else { None }
         } else {
             None
-        };
-
-        let reloadfold_edit_index: FxHashMap<*const Edit, usize> = if reloadfold_liveout.is_some() {
-            regalloc
-                .edits
-                .iter()
-                .enumerate()
-                .map(|(i, (_, e))| (e as *const Edit, i))
-                .collect()
-        } else {
-            FxHashMap::default()
         };
 
         // PLIRON POSTIDXNEG: function-global vreg use counts, built at
@@ -5856,12 +5847,22 @@ impl<I: VCodeInst> VCode<I> {
             // later read. The liveness proof is one reverse scan over the
             // block: 0 means unknown/live-out, 1 means an overwrite comes
             // first, and 2 means a read comes first.
-            static RELOADFOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if I::SUPPORTS_RELOADFOLD
-                && *RELOADFOLD
-                    .get_or_init(|| std::env::var("PLIRON_X64_RELOADFOLD").as_deref() != Ok("0"))
-            {
-                let edit_index_of = |e: &Edit| reloadfold_edit_index[&(e as *const Edit)];
+            if reloadfold_enabled {
+                let edit_index_of = |e: &Edit| -> Option<usize> {
+                    let sz = core::mem::size_of::<(regalloc2::ProgPoint, Edit)>();
+                    if regalloc.edits.is_empty() || sz == 0 {
+                        return None;
+                    }
+                    let base = regalloc.edits.as_ptr() as usize;
+                    let off = core::mem::offset_of!((regalloc2::ProgPoint, Edit), 1);
+                    let at = (e as *const Edit) as usize;
+                    let end = base + regalloc.edits.len() * sz;
+                    if at < base + off || at >= end {
+                        return None;
+                    }
+                    let rel = at - base - off;
+                    (rel % sz == 0).then_some(rel / sz)
+                };
                 // inst item position -> (reload edit position, preg, spill offset).
                 // Collect candidates in one forward scan. `active` holds
                 // reloads since the last instruction; every edit invalidates
@@ -5943,17 +5944,16 @@ impl<I: VCodeInst> VCode<I> {
                             else {
                                 continue;
                             };
-                            let edit_vreg = regalloc
-                                .edit_vregs
-                                .get(edit_index_of(edit))
-                                .copied()
-                                .flatten();
                             // A reload that emission would rematerialize is not a
                             // memory reload at all; its slot may be dead or unwritten.
-                            if remat_def.as_ref().is_some_and(|m| {
-                                edit_vreg.and_then(|v| m.get(&v.vreg())).is_some()
-                            }) {
-                                continue;
+                            if let Some(m) = remat_def.as_ref() {
+                                let Some(ei) = edit_index_of(edit) else {
+                                    continue;
+                                };
+                                let edit_vreg = regalloc.edit_vregs.get(ei).copied().flatten();
+                                if edit_vreg.and_then(|v| m.get(&v.vreg())).is_some() {
+                                    continue;
+                                }
                             }
                             let Ok(spill_offset) =
                                 i32::try_from(self.abi.get_spillslot_offset(slot))
