@@ -1138,9 +1138,10 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
         };
         static OPT_JMP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let opt_jmp = *OPT_JMP.get_or_init(|| match std::env::var("PLIRON_PLACE_OPT_JMP").as_deref() {
+            Ok("0") => 0,
             Ok("1") => 1,
             Ok("2") => 2,
-            _ => 0,
+            _ => 2,
         });
         let cost = |order: &[usize]| -> f64 {
             let mut next = vec![usize::MAX; n];

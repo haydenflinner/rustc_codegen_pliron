@@ -6636,7 +6636,8 @@ quicksort` (`v_mid = cur + 16` alongside `v_next = cur + 32`). Test
 
 ### `PLIRON_PLACE_OPT_JMP`: charge missed fallthrough `jmp` in `PLIRON_PLACE_OPT`
 
-`src/machinst/placement.rs` (opt-in `=1` / `=2`, default off).
+`src/machinst/placement.rs` (default on `=2` since 2026-12-26; `=1` 1-succ only;
+`=0` off).
 `PLIRON_PLACE_OPT`'s local-search `cost` closure previously summed only taken
 transfer weights (`edge_w`), omitting `freq[b] * COND_INST_COST` for blocks
 that fail to fall through and emit an unconditional `jmp`, even though

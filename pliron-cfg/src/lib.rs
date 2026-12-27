@@ -3727,6 +3727,18 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // blake3 -0.068%, the rest within 0.03%; std 9 functions, none worse.
     // `=2` (edge PRE too) is measured mixed; `=0` off.
     ("PLIRON_LOADPRE_EXT", "1"),
+    // 2026-12-26 (`docs/history/2026-12-26-x64-place-opt-jmp.md`): charge
+    // `freq[b] * COND_INST_COST` in `PLIRON_PLACE_OPT`'s cost closure when a
+    // 1- or 2-distinct-successor block misses all successors (matching
+    // `layout_cost`). Fixes `PLIRON_PLACE_OPT` undoing loop rotation and
+    // keeping backward `jmp`-after-`jcc`. Apples-to-apples x86-64 `oj2` vs
+    // `oj0`: `app-8` `ins 1.00014x` (`-6.90M`, 7/8 win, `0.99940x` w/o
+    // `hashbrown_100k +0.53%`), `bm 0.94663x` (`-5.34%`); `ext-5` `ins
+    // 0.99950x` (`-1.54M`), `br 0.88267x`, `bm 0.82288x`; `all-13` `ins
+    // 0.99989x` (`-8.44M`), `br 0.95367x`, `bm 0.89697x` (`-10.30%`); pop 4/4
+    // `x2-x1` win (`0.99694x`, `-2.43M`: `zstd -1.30M`, `rayon -590k`,
+    // `image -432k`, `arrow -108k`). Off switch: `PLIRON_PLACE_OPT_JMP=0`.
+    ("PLIRON_PLACE_OPT_JMP", "2"),
 ];
 
 // r[impl par.cfg.once]
