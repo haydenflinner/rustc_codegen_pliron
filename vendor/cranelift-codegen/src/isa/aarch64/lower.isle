@@ -1241,6 +1241,10 @@
 (rule (lower (fdemote $F16 x))
       (fpu_rr (FPUOp1.Cvt32To16) x (ScalarSize.Size32)))
 
+;; PLIRON: ARMv8.6-A `bfcvt h, s` (f32 -> bf16, round to nearest even).
+(rule (lower (a64_bfcvt $F16 x))
+      (fpu_rr (FPUOp1.Bfcvt32To16) x (ScalarSize.Size32)))
+
 ;;;; Rules for `ceil` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule -1 (lower (ceil ty @ (multi_lane _ _) x))
@@ -2871,6 +2875,13 @@
          (consumes_flags_concat
           (csel (Cond.Ne) (zero_reg) lo_lshift)
           (csel (Cond.Ne) lo_lshift maybe_hi)))))
+
+;; PLIRON: `ishl(uwiden_low/high(x), 16)` on i16x8 -> i32x4 is one `shll`/`shll2`
+;; (bf16 -> f32 widening; saves `ushll #0` before `shl #16`).
+(rule 2 (lower (ishl $I32X4 (uwiden_low _ x) (iconst _ (u64_from_imm64 16))))
+        (vec_rr_long (VecRRLongOp.Shll16) x false))
+(rule 2 (lower (ishl $I32X4 (uwiden_high _ x) (iconst _ (u64_from_imm64 16))))
+        (vec_rr_long (VecRRLongOp.Shll16) x true))
 
 ;; Shift for vector types.
 (rule -3 (lower (ishl (ty_vec128 ty) x y))
@@ -4544,7 +4555,7 @@
 
 ;; PLIRON: swapping the two lanes of an f64x2 built from two extractlanes
 ;; (`vcombine_f64(v[1], v[0])`) is a single `ext.16b v, v, #8`.
-(rule 4 (lower (insertlane _ (insertlane _ _ (extractlane _ v @ (value_type $F64X2) (u8_from_uimm8 1))
+(rule 10 (lower (insertlane _ (insertlane _ _ (extractlane _ v @ (value_type $F64X2) (u8_from_uimm8 1))
                                          (u8_from_uimm8 0))
                            (extractlane _ v (u8_from_uimm8 0)) (u8_from_uimm8 1)))
       (let ((vr Reg (put_in_reg v)))
@@ -4553,19 +4564,40 @@
 ;; PLIRON: overwriting both lanes of an f64x2 needs no initial base vector
 ;; (`mov.16b v, vzero; mov.d v[0], x[0]`). `x` already occupies lane 0 of its
 ;; FP register; insert `y` directly into lane 1.
-(rule 3 (lower (insertlane _ (insertlane _ _ x @ (value_type $F64) (u8_from_uimm8 0))
+(rule 9 (lower (insertlane _ (insertlane _ _ x @ (value_type $F64) (u8_from_uimm8 0))
                            (extractlane _ y @ (value_type $F64X2) (u8_from_uimm8 n)) (u8_from_uimm8 1)))
       (if-let true (u64_lt n 2))
       (mov_vec_elem (put_in_reg x) y 1 n (VectorSize.Size64x2)))
 
-(rule 2 (lower (insertlane _ (insertlane _ _ x @ (value_type $F64) (u8_from_uimm8 0))
+(rule 8 (lower (insertlane _ (insertlane _ _ x @ (value_type $F64) (u8_from_uimm8 0))
                            y @ (value_type $F64) (u8_from_uimm8 1)))
       (mov_vec_elem (put_in_reg x) y 1 0 (VectorSize.Size64x2)))
 
-(rule 1 (lower (insertlane _ vec @ (value_type vty)
+(rule 7 (lower (insertlane _ vec @ (value_type vty)
                          val @ (value_type (ty_int _))
                          (u8_from_uimm8 lane)))
       (mov_to_vec vec val lane (vector_size vty)))
+
+;; PLIRON: `insertlane(vec, extractlane(src, src_lane), dst_lane)` on float
+;; vectors is a single `ins v.T[dst_lane], s.T[src_lane]` (saves the
+;; intermediate `mov s, v[src_lane]` extractlane; e.g. 16x16 f32 transpose).
+(rule 6 (lower (insertlane _ vec @ (value_type $F32X4)
+                         (extractlane _ src @ (value_type $F32X4) (u8_from_uimm8 src_lane))
+                         (u8_from_uimm8 dst_lane)))
+      (mov_vec_elem vec src dst_lane src_lane (VectorSize.Size32x4)))
+(rule 5 (lower (insertlane _ vec @ (value_type $F64X2)
+                         (extractlane _ src @ (value_type $F64X2) (u8_from_uimm8 src_lane))
+                         (u8_from_uimm8 dst_lane)))
+      (mov_vec_elem vec src dst_lane src_lane (VectorSize.Size64x2)))
+(rule 4 (lower (insertlane _ vec @ (value_type $F16X8)
+                         (extractlane _ src @ (value_type $F16X8) (u8_from_uimm8 src_lane))
+                         (u8_from_uimm8 dst_lane)))
+      (mov_vec_elem vec src dst_lane src_lane (VectorSize.Size16x8)))
+(rule 3 (lower (insertlane _ vec @ (value_type vty @ (multi_lane 16 4))
+                         (extractlane _ src @ (value_type (multi_lane 16 4)) (u8_from_uimm8 src_lane))
+                         (u8_from_uimm8 dst_lane)))
+      (if (ty_vector_float vty))
+      (mov_vec_elem vec src dst_lane src_lane (VectorSize.Size16x4)))
 
 (rule (lower (insertlane _ vec @ (value_type vty)
                          val @ (value_type (ty_scalar_float _))
@@ -5054,6 +5086,18 @@
 (rule (lower (fvdemote_f16_pair $F16X8 x y))
       (let ((low Reg (fcvtn x (ScalarSize.Size16)))
             (result Reg (fcvtn2 low y (ScalarSize.Size16))))
+        result))
+
+;; PLIRON: bf16 <-> f32 vector casts (shll/shll2 + ARMv8.6-A bfcvtn/bfcvtn2).
+(rule (lower (fvpromote_bf16 $F32X4 x))
+      (vec_rr_long (VecRRLongOp.Shll16) x false))
+
+(rule (lower (fvdemote_bf16 (multi_lane 16 4) x))
+      (bfcvtn x (ScalarSize.Size32)))
+
+(rule (lower (fvdemote_bf16_pair $F16X8 x y))
+      (let ((low Reg (bfcvtn x (ScalarSize.Size32)))
+            (result Reg (bfcvtn2 low y (ScalarSize.Size32))))
         result))
 
 ;;; Rules for `brif` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;

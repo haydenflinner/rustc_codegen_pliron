@@ -2840,6 +2840,11 @@ impl MachInstEmit for Inst {
                         debug_assert_eq!(size, ScalarSize::Size32);
                         0b000_11110_00_1_000111_10000
                     }
+                    // PLIRON: ARMv8.6-A `bfcvt h<d>, s<n>` (0x1e634000).
+                    FPUOp1::Bfcvt32To16 => {
+                        debug_assert_eq!(size, ScalarSize::Size32);
+                        0b000_11110_01_1_000110_10000
+                    }
                 };
                 let top22 = top22 | size.ftype() << 12;
                 sink.put4(enc_fpurr(top22, rd, rn));
@@ -3589,9 +3594,14 @@ impl MachInstEmit for Inst {
                     _ => panic!("unsupported size: {lane_size:?}"),
                 };
 
-                // Floats use a single bit, to encode either half or single.
+                // Floats use a single bit, to encode either half or single;
+                // `bfcvtn`/`bfcvtn2` always encode size=0b10 (0x0ea16800 / 0x4ea16800).
                 let size = match op {
                     VecRRNarrowOp::Fcvtn => size >> 1,
+                    VecRRNarrowOp::Bfcvtn => {
+                        debug_assert_eq!(lane_size, ScalarSize::Size32);
+                        0b10
+                    }
                     _ => size,
                 };
 
@@ -3601,6 +3611,7 @@ impl MachInstEmit for Inst {
                     VecRRNarrowOp::Sqxtun => (0b1, 0b10010),
                     VecRRNarrowOp::Uqxtn => (0b1, 0b10100),
                     VecRRNarrowOp::Fcvtn => (0b0, 0b10110),
+                    VecRRNarrowOp::Bfcvtn => (0b0, 0b10110),
                 };
 
                 sink.put4(enc_vec_rr_misc(

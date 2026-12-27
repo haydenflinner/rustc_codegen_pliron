@@ -3509,6 +3509,14 @@ pub fn lower_module_with_eh(
                             .isa_flags()
                             .iter()
                             .any(|v| v.name == "has_fma" && v.as_bool() == Some(true)),
+                    fn_has_fp16: st.target.is_aarch64()
+                        && pliron_cfg::env_is("PLIRON_A64_SCALAR_F16", "1")
+                        && isa
+                            .isa_flags()
+                            .iter()
+                            .any(|v| v.name == "has_fp16" && v.as_bool() == Some(true)),
+                    fn_has_bf16: st.target.is_aarch64()
+                        && pliron_cfg::env_is("PLIRON_A64_BF16", "1"),
                     exn: None,
                     vars: std::mem::take(&mut scratch.vars),
                 nonnull: FxHashSet::default(),
@@ -5189,6 +5197,8 @@ pub fn lower_clif_wasm(
                 fn_has_ssse3: false,
                 fn_has_avx2: false,
                 fn_has_fma: false,
+                fn_has_fp16: false,
+                fn_has_bf16: false,
                 exn: None,
                 vars: std::mem::take(&mut scratch.vars),
                 nonnull: FxHashSet::default(),
@@ -5977,6 +5987,12 @@ struct FnLower<'a, 'b> {
     /// (`PLIRON_FMULADD_SPLIT`) splits into `fmul + fadd` instead of calling
     /// `fmaf`/`fma`, matching LLVM's LangRef and x86-64 SSE2 lowering.
     fn_has_fma: bool,
+    /// True when scalar `f16` arithmetic/compare/fma lowers natively to
+    /// aarch64 `FEAT_FP16` instructions (`PLIRON_A64_SCALAR_F16=1` + `has_fp16`).
+    fn_has_fp16: bool,
+    /// True when ARMv8.6-A `bfcvt`/`bfcvtn`/`bfcvtn2` are enabled for `bf16`
+    /// (`PLIRON_A64_BF16=1` on aarch64).
+    fn_has_bf16: bool,
     exn: Option<cranelift_frontend::Variable>,
     /// Promoted allocas (sroa.rs): one variable per scalar leaf.
     vars: FxHashMap<Value, Vec<(cranelift_frontend::Variable, ClType)>>,
@@ -8808,7 +8824,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     // compiler-builtins f16 set is incomplete (`__divhf3` is
                     // missing), so f16 promotes to f32 — exact in, single
                     // rounding out — while f128 uses the quad helpers.
-                    let v = if t == clt::F16 {
+                    let v = if t == clt::F16 && !self.fn_has_fp16 {
                         let x = self.h2f(*x);
                         let y = self.h2f(*y);
                         let v = self.b.ins().$m(x, y);
@@ -9119,7 +9135,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 };
                 return self.set1(op, cmp);
             }
-            if self.b.func.dfg.value_type(a) == clt::F16 {
+            if self.b.func.dfg.value_type(a) == clt::F16 && !self.fn_has_fp16 {
                 // Cranelift has no f16 compare either; promote both sides to
                 // f32 (lossless, preserves every predicate incl. NaN cases)
                 // via compiler-builtins and compare there.
@@ -12454,9 +12470,14 @@ impl<'a, 'b> FnLower<'a, 'b> {
             }
         } else {
             for p in xs.chunks(2) {
-                let lo = self.f32x4_to_bf16_bits(p[0]);
-                let hi = self.f32x4_to_bf16_bits(p[1]);
-                out.push(self.b.ins().unarrow(lo, hi));
+                if self.fn_has_bf16 {
+                    let h = self.b.ins().fvdemote_bf16_pair(p[0], p[1]);
+                    out.push(self.b.ins().bitcast(clt::I16X8, mf, h));
+                } else {
+                    let lo = self.f32x4_to_bf16_bits(p[0]);
+                    let hi = self.f32x4_to_bf16_bits(p[1]);
+                    out.push(self.b.ins().unarrow(lo, hi));
+                }
             }
         }
         out
@@ -12494,6 +12515,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
 
     /// f32 -> bf16, round-to-nearest-even; NaN stays a quiet NaN.
     fn f32_to_bf16(&mut self, f: ir::Value) -> ir::Value {
+        if self.fn_has_bf16 {
+            return self.b.ins().a64_bfcvt(f);
+        }
         let mf = MemFlagsData::new();
         let w = self.b.ins().bitcast(clt::I32, mf, f);
         let hi = self.b.ins().ushr_imm_u(w, 16);
@@ -12526,10 +12550,10 @@ impl<'a, 'b> FnLower<'a, 'b> {
         }
     }
 
-    /// Float binop by name; f16 widens to f32 like `float_binop!`.
+    /// Float binop by name; f16 widens to f32 unless native scalar fp16 is on.
     fn fbin(&mut self, k: &str, x: ir::Value, y: ir::Value) -> ir::Value {
         let t = self.b.func.dfg.value_type(x);
-        let h = t == clt::F16;
+        let h = t == clt::F16 && !self.fn_has_fp16;
         let (x, y) = if h {
             let x = self.h2f(x);
             let y = self.h2f(y);
@@ -13363,7 +13387,12 @@ impl<'a, 'b> FnLower<'a, 'b> {
             n @ ("llvm.sqrt" | "llvm.floor" | "llvm.ceil" | "llvm.trunc" | "llvm.roundeven"
             | "llvm.fma" | "llvm.fmuladd" | "llvm.minimum" | "llvm.maximum") => {
                 let t = self.b.func.dfg.value_type(a[0]);
-                let h = t == clt::F16;
+                let h = t == clt::F16
+                    && (!self.fn_has_fp16
+                        || matches!(
+                            n,
+                            "llvm.floor" | "llvm.ceil" | "llvm.trunc" | "llvm.roundeven"
+                        ));
                 let a: Vec<_> = if h {
                     // f16 widens to f32: exact for these (sqrt/rounding are
                     // innocuous under double rounding at 11 -> 24 bits).

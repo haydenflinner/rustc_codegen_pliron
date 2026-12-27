@@ -9128,6 +9128,290 @@ pub fn vrebuild_id(func: &mut Function) -> usize {
     n
 }
 
+fn peek_bitcast(func: &Function, mut v: Value) -> Value {
+    for _ in 0..8 {
+        v = func.dfg.resolve_aliases(v);
+        let Some(inst) = func.dfg.value_def(v).inst() else {
+            break;
+        };
+        match func.dfg.insts[inst] {
+            InstructionData::LoadNoOffset {
+                opcode: Opcode::Bitcast,
+                arg,
+                ..
+            } => v = arg,
+            _ => break,
+        }
+    }
+    v
+}
+
+fn scalar_const_lane_bytes(func: &Function, v: Value, lane_bytes: usize) -> Option<[u8; 8]> {
+    let v = peek_bitcast(func, v);
+    let inst = func.dfg.value_def(v).inst()?;
+    let mut out = [0u8; 8];
+    match func.dfg.insts[inst] {
+        InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } => {
+            let b = imm.bits().to_le_bytes();
+            out[..lane_bytes].copy_from_slice(&b[..lane_bytes]);
+        }
+        InstructionData::UnaryIeee16 {
+            opcode: Opcode::F16const,
+            imm,
+        } if lane_bytes == 2 => {
+            out[..2].copy_from_slice(&imm.bits().to_le_bytes());
+        }
+        InstructionData::UnaryIeee32 {
+            opcode: Opcode::F32const,
+            imm,
+        } if lane_bytes == 4 => {
+            out[..4].copy_from_slice(&imm.bits().to_le_bytes());
+        }
+        InstructionData::UnaryIeee64 {
+            opcode: Opcode::F64const,
+            imm,
+        } if lane_bytes == 8 => {
+            out[..8].copy_from_slice(&imm.bits().to_le_bytes());
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Fold a complete 128-bit `insertlane` chain whose lanes are all compile-time
+/// constants (with a `vconst` or constant `splat` base, or every lane overwritten)
+/// into one `vconst` (`PLIRON_VCONST_INSERT=1`). Avoids materializing constant
+/// vectors via scalar `mov`/`fmov`/`mov.h` chains (e.g. CubeCL's `compute_direct`
+/// `f16` seed vectors `s0..s3`).
+pub fn vconst_insert(func: &mut Function) -> usize {
+    let mut n = 0;
+    let mut pos = FuncCursor::new(func);
+    while pos.next_block().is_some() {
+        while let Some(inst) = pos.next_inst() {
+            let InstructionData::TernaryImm8 {
+                opcode: Opcode::Insertlane,
+                ..
+            } = pos.func.dfg.insts[inst]
+            else {
+                continue;
+            };
+            let res = pos.func.dfg.first_result(inst);
+            let vt = pos.func.dfg.value_type(res);
+            let lc = vt.lane_count();
+            let lane_bytes = vt.lane_type().bytes() as usize;
+            if vt.bytes() != 16 || lc == 0 || lc > 16 || lane_bytes == 0 || lane_bytes > 8 {
+                continue;
+            }
+            let full_mask: u32 = (1u32 << lc) - 1;
+            let mut seen: u32 = 0;
+            let mut bytes = [0u8; 16];
+            let mut cur = res;
+            let mut ok = true;
+            let mut steps = 0u32;
+            while seen != full_mask && steps <= lc {
+                let c = peek_bitcast(pos.func, cur);
+                let Some(ci) = pos.func.dfg.value_def(c).inst() else {
+                    ok = false;
+                    break;
+                };
+                match pos.func.dfg.insts[ci] {
+                    InstructionData::TernaryImm8 {
+                        opcode: Opcode::Insertlane,
+                        args: [next_base, lv],
+                        imm: l,
+                    } => {
+                        let cvt = pos.func.dfg.value_type(c);
+                        if cvt.lane_count() != lc || (l as u32) >= lc {
+                            ok = false;
+                            break;
+                        }
+                        if (seen & (1u32 << l)) == 0 {
+                            let Some(lb) = scalar_const_lane_bytes(pos.func, lv, lane_bytes) else {
+                                ok = false;
+                                break;
+                            };
+                            let off = (l as usize) * lane_bytes;
+                            bytes[off..off + lane_bytes].copy_from_slice(&lb[..lane_bytes]);
+                            seen |= 1u32 << l;
+                        }
+                        cur = next_base;
+                    }
+                    InstructionData::UnaryConst {
+                        opcode: Opcode::Vconst,
+                        constant_handle,
+                    } => {
+                        let data = pos.func.dfg.constants.get(constant_handle).as_slice();
+                        if data.len() != 16 {
+                            ok = false;
+                            break;
+                        }
+                        for l in 0..lc as usize {
+                            if (seen & (1u32 << l)) == 0 {
+                                let off = l * lane_bytes;
+                                bytes[off..off + lane_bytes]
+                                    .copy_from_slice(&data[off..off + lane_bytes]);
+                                seen |= 1u32 << l;
+                            }
+                        }
+                        break;
+                    }
+                    InstructionData::Unary {
+                        opcode: Opcode::Splat,
+                        arg: sv,
+                    } => {
+                        let s_bytes = pos.func.dfg.value_type(sv).bytes() as usize;
+                        if s_bytes != lane_bytes {
+                            ok = false;
+                            break;
+                        }
+                        let Some(lb) = scalar_const_lane_bytes(pos.func, sv, lane_bytes) else {
+                            ok = false;
+                            break;
+                        };
+                        for l in 0..lc as usize {
+                            if (seen & (1u32 << l)) == 0 {
+                                let off = l * lane_bytes;
+                                bytes[off..off + lane_bytes].copy_from_slice(&lb[..lane_bytes]);
+                                seen |= 1u32 << l;
+                            }
+                        }
+                        break;
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+                steps += 1;
+            }
+            if !ok || seen != full_mask || !pliron_cfg::bisect("vconst_insert") {
+                continue;
+            }
+            let h = pos.func.dfg.constants.insert(bytes.to_vec().into());
+            pos.func.dfg.insts[inst] = InstructionData::UnaryConst {
+                opcode: Opcode::Vconst,
+                constant_handle: h,
+            };
+            n += 1;
+        }
+    }
+    n
+}
+
+/// When a chain of single-use `insertlane`s overwrites every lane of a
+/// 128-bit vector, replace the innermost `insertlane`'s base operand with a
+/// fresh `vconst 0` (`PLIRON_VOVERWRITE_DEAD=1`). This severs dead loop-carried
+/// accumulator vectors (e.g. CubeCL `copy_perpendicular` 16×16 transpose, where
+/// 64 `f32x4` block params initialized to `Vector::empty()` stayed live across
+/// the whole loop despite every lane being overwritten each iteration).
+pub fn voverwrite_dead(func: &mut Function) -> usize {
+    let mut ins_uses: FxHashMap<Value, u32> = FxHashMap::default();
+    let mut ins_block: FxHashMap<Inst, Block> = FxHashMap::default();
+    for bb in func.layout.blocks() {
+        for inst in func.layout.block_insts(bb) {
+            if func.dfg.insts[inst].opcode() == Opcode::Insertlane {
+                ins_block.insert(inst, bb);
+            }
+            for &a in func.dfg.inst_args(inst) {
+                let a = func.dfg.resolve_aliases(a);
+                if func.dfg.value_type(a).is_vector() {
+                    *ins_uses.entry(a).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut edits: Vec<(Inst, cranelift_codegen::ir::Type)> = Vec::new();
+    for bb in func.layout.blocks() {
+        for inst in func.layout.block_insts(bb) {
+            let InstructionData::TernaryImm8 {
+                opcode: Opcode::Insertlane,
+                args: [base, _],
+                imm: l0,
+            } = func.dfg.insts[inst]
+            else {
+                continue;
+            };
+            let res = func.dfg.first_result(inst);
+            let vt = func.dfg.value_type(res);
+            let lc = vt.lane_count();
+            if vt.bytes() != 16 || lc == 0 || lc > 16 || (l0 as u32) >= lc {
+                continue;
+            }
+            let full_mask: u32 = (1u32 << lc) - 1;
+            let mut seen: u32 = 1u32 << l0;
+            let mut cur_val = func.dfg.resolve_aliases(base);
+            let mut innermost = inst;
+            let mut ok = true;
+            let mut steps = 1u32;
+            while seen != full_mask && steps <= lc {
+                if ins_uses.get(&cur_val).copied().unwrap_or(0) != 1 {
+                    ok = false;
+                    break;
+                }
+                let Some(ci) = func.dfg.value_def(cur_val).inst() else {
+                    ok = false;
+                    break;
+                };
+                if ins_block.get(&ci) != Some(&bb) {
+                    ok = false;
+                    break;
+                }
+                let InstructionData::TernaryImm8 {
+                    opcode: Opcode::Insertlane,
+                    args: [next_base, _],
+                    imm: l,
+                } = func.dfg.insts[ci]
+                else {
+                    ok = false;
+                    break;
+                };
+                if (l as u32) >= lc {
+                    ok = false;
+                    break;
+                }
+                seen |= 1u32 << l;
+                innermost = ci;
+                cur_val = func.dfg.resolve_aliases(next_base);
+                steps += 1;
+            }
+            if !ok || seen != full_mask {
+                continue;
+            }
+            // Don't rewrite if the base is already a vconst.
+            let already_vconst = func.dfg.value_def(cur_val).inst().is_some_and(|bi| {
+                func.dfg.insts[bi].opcode() == Opcode::Vconst
+            });
+            if already_vconst || !pliron_cfg::bisect("voverwrite_dead") {
+                continue;
+            }
+            edits.push((innermost, vt));
+        }
+    }
+    let mut n = 0;
+    let mut zeros: FxHashMap<(Block, cranelift_codegen::ir::Type), Value> = FxHashMap::default();
+    let mut pos = FuncCursor::new(func);
+    for (innermost, vt) in edits {
+        let Some(bb) = pos.func.layout.inst_block(innermost) else {
+            continue;
+        };
+        let z = if let Some(&z) = zeros.get(&(bb, vt)) {
+            z
+        } else {
+            let h = pos.func.dfg.constants.insert(vec![0u8; 16].into());
+            pos.goto_first_insertion_point(bb);
+            let zv = pos.ins().vconst(vt, h);
+            zeros.insert((bb, vt), zv);
+            zv
+        };
+        pos.func.dfg.inst_args_mut(innermost)[0] = z;
+        n += 1;
+    }
+    n
+}
+
 /// Trace `v = extractlane(mid, el)` back to `(src, src_lane)`, peeking through
 /// an `insertlane` chain on `mid` when lane `el` was itself copied from an
 /// `extractlane(src, src_lane)`. Accepts either low-half (`el == l`, including
@@ -9696,6 +9980,12 @@ pub fn run(func: &mut Function, x64: bool) -> usize {
     }
     if pliron_cfg::env_is("PLIRON_VREBUILD_ID", "1") {
         n += vrebuild_id(func);
+    }
+    if pliron_cfg::env_is("PLIRON_VCONST_INSERT", "1") {
+        n += vconst_insert(func);
+    }
+    if pliron_cfg::env_is("PLIRON_VOVERWRITE_DEAD", "1") {
+        n += voverwrite_dead(func);
     }
     if pliron_cfg::env_is("PLIRON_VWIDEN_ID", "1") {
         n += vwiden_id(func);
@@ -18704,6 +18994,111 @@ mod tests {
         assert_eq!(n, 1, "expected direct high-half extractlane chain to fold:\n{}", f.display());
         let txt = format!("{}", f.display());
         assert!(txt.contains("uwiden_high v0"), "expected uwiden_high v0:\n{txt}");
+    }
+
+    #[test]
+    fn vconst_insert_f16x8_bitcast_and_negative() {
+        let src = "function %f() -> i16x8 {
+            const0 = 0x00000000000000000000000000000000
+        block0:
+            v0 = vconst.i16x8 const0
+            v1 = iconst.i16 0x3c00
+            v2 = bitcast.f16 v1
+            v3 = bitcast.i16 v2
+            v4 = insertlane v0, v3, 0
+            v5 = iconst.i16 0x4000
+            v6 = insertlane v4, v5, 1
+            v7 = iconst.i16 0x4200
+            v8 = insertlane v6, v7, 2
+            v9 = iconst.i16 0x4400
+            v10 = insertlane v8, v9, 3
+            v11 = iconst.i16 0x4500
+            v12 = insertlane v10, v11, 4
+            v13 = iconst.i16 0x4600
+            v14 = insertlane v12, v13, 5
+            v15 = iconst.i16 0x4700
+            v16 = insertlane v14, v15, 6
+            v17 = iconst.i16 0x4800
+            v18 = insertlane v16, v17, 7
+            return v18
+        }";
+        let before = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let mut after = before.clone();
+        assert!(vconst_insert(&mut after) >= 1, "expected fold:\n{}", after.display());
+        let txt = format!("{}", after.display());
+        assert!(
+            txt.contains("0x48004700460045004400420040003c00"),
+            "unexpected constant bytes:\n{txt}"
+        );
+        assert!(
+            !txt.contains("insertlane"),
+            "expected all insertlanes folded:\n{txt}"
+        );
+        // Verify the replacement passes Cranelift verifier and matches lane bits.
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        cranelift_codegen::verify_function(&after, &flags).unwrap();
+
+        // Negative: a dynamic lane must remain an insertlane.
+        let dyn_src = "function %g(i32) -> i32x4 {
+            const0 = 0x00000000000000000000000000000000
+        block0(v0: i32):
+            v1 = vconst.i32x4 const0
+            v2 = iconst.i32 1
+            v3 = insertlane v1, v2, 0
+            v4 = insertlane v3, v0, 1
+            v5 = iconst.i32 3
+            v6 = insertlane v4, v5, 2
+            v7 = iconst.i32 4
+            v8 = insertlane v6, v7, 3
+            return v8
+        }";
+        let mut dg = cranelift_reader::parse_functions(dyn_src).unwrap().remove(0);
+        vconst_insert(&mut dg);
+        let dtxt = format!("{}", dg.display());
+        assert!(dtxt.contains("v4 = insertlane") && dtxt.contains("v8 = insertlane"), "{dtxt}");
+    }
+
+    #[test]
+    fn voverwrite_dead_severs_base_and_guards_multiuse() {
+        let src = "function %f(f32x4, f32, f32, f32, f32) -> f32x4 {
+        block0(v0: f32x4, v1: f32, v2: f32, v3: f32, v4: f32):
+            v5 = insertlane v0, v1, 0
+            v6 = insertlane v5, v2, 1
+            v7 = insertlane v6, v3, 2
+            v8 = insertlane v7, v4, 3
+            return v8
+        }";
+        let before = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let mut after = before.clone();
+        assert_eq!(voverwrite_dead(&mut after), 1, "expected sever:\n{}", after.display());
+        let txt = format!("{}", after.display());
+        assert!(txt.contains("vconst.f32x4"), "expected vconst 0 base:\n{txt}");
+        assert!(
+            !txt.contains("insertlane v0"),
+            "dead base v0 must not remain in insertlane:\n{txt}"
+        );
+        let cfg = crate::diffcheck::Config {
+            trials: 64,
+            ..crate::diffcheck::Config::default()
+        };
+        if let Err(m) =
+            crate::diffcheck::check(&before, &after, &crate::diffcheck::Facts::default(), &cfg)
+        {
+            panic!("voverwrite_dead miscompiled: {m}\n{}", after.display());
+        }
+
+        // Negative: intermediate v5 has two uses -> must NOT sever v0.
+        let neg = "function %g(f32x4, f32, f32, f32, f32) -> f32x4 {
+        block0(v0: f32x4, v1: f32, v2: f32, v3: f32, v4: f32):
+            v5 = insertlane v0, v1, 0
+            v6 = insertlane v5, v2, 1
+            v7 = insertlane v6, v3, 2
+            v8 = insertlane v7, v4, 3
+            v9 = fadd v8, v5
+            return v9
+        }";
+        let mut nf = cranelift_reader::parse_functions(neg).unwrap().remove(0);
+        assert_eq!(voverwrite_dead(&mut nf), 0);
     }
 }
 

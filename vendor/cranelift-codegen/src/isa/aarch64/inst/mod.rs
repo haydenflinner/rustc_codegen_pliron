@@ -2777,12 +2777,13 @@ impl Inst {
                     FPUOp1::Cvt16To32 | FPUOp1::Cvt32To64 | FPUOp1::Cvt64To32 => "fcvt",
                     // PLIRON
                     FPUOp1::Cvt32To16 => "fcvt",
+                    FPUOp1::Bfcvt32To16 => "bfcvt",
                 };
                 let dst_size = match fpu_op {
                     FPUOp1::Cvt32To64 => ScalarSize::Size64,
                     FPUOp1::Cvt16To32 | FPUOp1::Cvt64To32 => ScalarSize::Size32,
                     // PLIRON
-                    FPUOp1::Cvt32To16 => ScalarSize::Size16,
+                    FPUOp1::Cvt32To16 | FPUOp1::Bfcvt32To16 => ScalarSize::Size16,
                     _ => size,
                 };
                 let rd = pretty_print_vreg_scalar(rd.to_reg(), dst_size);
@@ -3227,6 +3228,8 @@ impl Inst {
                     (VecRRNarrowOp::Uqxtn, true) => ("uqxtn2", vec128),
                     (VecRRNarrowOp::Fcvtn, false) => ("fcvtn", vec64),
                     (VecRRNarrowOp::Fcvtn, true) => ("fcvtn2", vec128),
+                    (VecRRNarrowOp::Bfcvtn, false) => ("bfcvtn", vec64),
+                    (VecRRNarrowOp::Bfcvtn, true) => ("bfcvtn2", vec128),
                 };
                 let rn = pretty_print_vreg_vector(rn, rn_size);
                 let rd = pretty_print_vreg_vector(rd.to_reg(), rd_size);

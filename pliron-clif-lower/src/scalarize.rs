@@ -366,7 +366,11 @@ fn f16_vec_promotable(ctx: &mut Context, op: Ptr<Operation>) -> bool {
     if crate::env_is("PLIRON_VSPLAT", "1")
         && native_f16()
         && Operation::get_op::<InsertElementOp>(op, ctx).is_some()
-        && leaves128(ctx, t)
+        && (leaves128(ctx, t)
+            || (pliron_cfg::env_is("PLIRON_A64_SCALAR_F16", "1")
+                && crate::types::leaves(ctx, t)
+                    .iter()
+                    .all(|x| x.1 == clt::F16X4)))
     {
         return false;
     }

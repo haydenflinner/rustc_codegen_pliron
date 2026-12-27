@@ -297,12 +297,15 @@ pub fn native_vec(ctx: &Context, e: TypeHandle, n: u64) -> Option<ClType> {
         return None;
     }
     // CubeCL: 128-bit bf16 vectors are `i16x8` bit patterns; the lowerer
-    // converts them to/from f32x4 with SIMD shifts.
-    if n == 8
-        && e.deref(ctx).is::<BF16Type>()
-        && WIDE_SIMD.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        return Some(clt::I16X8);
+    // converts them to/from f32x4 with SIMD shifts. Under `PLIRON_A64_BF16=1`,
+    // 64-bit `<4 x bf16>` is also a native `f16x4` leaf (`shll.4s` / `bfcvtn.4h`).
+    if e.deref(ctx).is::<BF16Type>() && WIDE_SIMD.load(std::sync::atomic::Ordering::Relaxed) {
+        if n == 8 {
+            return Some(clt::I16X8);
+        }
+        if n == 4 && pliron_cfg::env_is("PLIRON_A64_BF16", "1") {
+            return Some(clt::F16X4);
+        }
     }
     // Packed f16: a full 128-bit leaf on hosts with native half-precision
     // SIMD (aarch64 fp16, x64 AVX512-FP16); a 64-bit F16X4 leaf on any host

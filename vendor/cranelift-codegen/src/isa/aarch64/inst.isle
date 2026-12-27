@@ -1953,6 +1953,8 @@
     ;; PLIRON: half <-> single converts (fcvt s,h / fcvt h,s).
     ;; (`Cvt16To32` is upstream since 0.138; only the narrowing half is pliron.)
     (Cvt32To16)
+    ;; PLIRON: ARMv8.6-A `bfcvt h, s` (f32 -> bf16, round to nearest even).
+    (Bfcvt32To16)
 ))
 
 ;; A floating-point unit (FPU) operation with two args.
@@ -2275,6 +2277,8 @@
     (Uqxtn)
     ;; Floating-point convert to lower precision narrow.
     (Fcvtn)
+    ;; PLIRON: ARMv8.6-A `bfcvtn`/`bfcvtn2` (f32x4 -> bf16, round to nearest even).
+    (Bfcvtn)
 ))
 
 (type VecRRRLongOp
@@ -3695,6 +3699,13 @@
 ;; PLIRON: helper for generating `fcvtn2` instructions.
 (decl fcvtn2 (Reg Reg ScalarSize) Reg)
 (rule (fcvtn2 x y size) (vec_rr_narrow_high (VecRRNarrowOp.Fcvtn) x y size))
+
+;; PLIRON: helpers for ARMv8.6-A `bfcvtn` / `bfcvtn2` instructions.
+(decl bfcvtn (Reg ScalarSize) Reg)
+(rule (bfcvtn x size) (vec_rr_narrow_low (VecRRNarrowOp.Bfcvtn) x size))
+
+(decl bfcvtn2 (Reg Reg ScalarSize) Reg)
+(rule (bfcvtn2 x y size) (vec_rr_narrow_high (VecRRNarrowOp.Bfcvtn) x y size))
 
 ;; Helper for generating `sqxtn` instructions.
 (decl sqxtn (Reg ScalarSize) Reg)

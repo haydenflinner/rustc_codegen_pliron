@@ -3681,6 +3681,34 @@ pub(crate) fn define(
         .operands_out(&[Operand::new("a", &F32Vec.split_lanes())]),
     );
 
+    ig.push(
+        Inst::new(
+            "fvdemote_bf16_pair",
+            r#"
+        Convert `x` (low half) and `y` (high half) to one bf16 vector (carried
+        as f16 bits) of twice the lanes, rounding to nearest, ties to even.
+        "#,
+            &formats.binary,
+        )
+        .operands_in(&[Operand::new("x", F32Vec), Operand::new("y", F32Vec)])
+        .operands_out(&[Operand::new("a", &F32Vec.split_lanes())]),
+    );
+
+    let f16_bf: &TypeVar = &ValueType::from(LaneType::from(types::Float::F16)).into();
+    let f32_bf: &TypeVar = &ValueType::from(LaneType::from(types::Float::F32)).into();
+    ig.push(
+        Inst::new(
+            "a64_bfcvt",
+            r#"
+        ARMv8.6-A `bfcvt h, s`: convert scalar f32 `x` to bf16 (carried as f16
+        bits), rounding to nearest, ties to even.
+        "#,
+            &formats.unary,
+        )
+        .operands_in(&[Operand::new("x", f32_bf)])
+        .operands_out(&[Operand::new("a", f16_bf)]),
+    );
+
     let F64x2 = &TypeVar::new(
         "F64x2",
         "A SIMD vector type consisting of 2 lanes of 64-bit floats",
