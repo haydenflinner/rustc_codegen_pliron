@@ -404,14 +404,23 @@ pub fn ins_eval(func: &Function, e: &Ins) -> Option<i64> {
 /// `e` as `base + k` with `base` one SSA value (or none): constants fold,
 /// `iadd v, K` / `isub v, K` peel into the offset, so `(p + 32) - p` is
 /// the constant 32 that [`ins_eval`] cannot see. Wrapping arithmetic.
-fn ins_lin(func: &Function, e: &Ins, depth: u32) -> Option<(Option<Value>, i64)> {
+fn ins_lin_cfg(
+    func: &Function,
+    cfg: Option<&ControlFlowGraph>,
+    e: &Ins,
+    depth: u32,
+) -> Option<(Option<Value>, i64)> {
     if depth == 0 {
         return None;
     }
+    let resolve = |v: Value| match cfg {
+        Some(c) => fwd_param(func, c, v),
+        None => func.dfg.resolve_aliases(v),
+    };
     Some(match e {
         Ins::K(k) => (None, *k),
         Ins::Val(v) => {
-            let mut v = func.dfg.resolve_aliases(*v);
+            let mut v = resolve(*v);
             let mut k = 0i64;
             for _ in 0..8 {
                 if let Some(c) = iconst(func, v) {
@@ -420,7 +429,7 @@ fn ins_lin(func: &Function, e: &Ins, depth: u32) -> Option<(Option<Value>, i64)>
                 let Some(i) = func.dfg.value_def(v).inst() else { break };
                 match func.dfg.insts[i] {
                     InstructionData::Binary { opcode: Opcode::Iadd, args } => {
-                        let (a, b) = (func.dfg.resolve_aliases(args[0]), func.dfg.resolve_aliases(args[1]));
+                        let (a, b) = (resolve(args[0]), resolve(args[1]));
                         if let Some(c) = iconst(func, b) {
                             k = k.wrapping_add(c);
                             v = a;
@@ -432,9 +441,9 @@ fn ins_lin(func: &Function, e: &Ins, depth: u32) -> Option<(Option<Value>, i64)>
                         }
                     }
                     InstructionData::Binary { opcode: Opcode::Isub, args } => {
-                        let Some(c) = iconst(func, func.dfg.resolve_aliases(args[1])) else { break };
+                        let Some(c) = iconst(func, resolve(args[1])) else { break };
                         k = k.wrapping_sub(c);
-                        v = func.dfg.resolve_aliases(args[0]);
+                        v = resolve(args[0]);
                     }
                     _ => break,
                 }
@@ -442,16 +451,16 @@ fn ins_lin(func: &Function, e: &Ins, depth: u32) -> Option<(Option<Value>, i64)>
             (Some(v), k)
         }
         Ins::Add(a, b) => {
-            let (x, i) = ins_lin(func, a, depth - 1)?;
-            let (y, j) = ins_lin(func, b, depth - 1)?;
+            let (x, i) = ins_lin_cfg(func, cfg, a, depth - 1)?;
+            let (y, j) = ins_lin_cfg(func, cfg, b, depth - 1)?;
             match (x, y) {
                 (Some(_), Some(_)) => return None,
                 (x, None) | (None, x) => (x, i.wrapping_add(j)),
             }
         }
         Ins::Sub(a, b) => {
-            let (x, i) = ins_lin(func, a, depth - 1)?;
-            let (y, j) = ins_lin(func, b, depth - 1)?;
+            let (x, i) = ins_lin_cfg(func, cfg, a, depth - 1)?;
+            let (y, j) = ins_lin_cfg(func, cfg, b, depth - 1)?;
             match (x, y) {
                 (x, None) => (x, i.wrapping_sub(j)),
                 (Some(x), Some(y)) if x == y => (None, i.wrapping_sub(j)),
@@ -459,8 +468,8 @@ fn ins_lin(func: &Function, e: &Ins, depth: u32) -> Option<(Option<Value>, i64)>
             }
         }
         Ins::SatSub(a, b) | Ins::Mul(a, b) | Ins::And(a, b) | Ins::Div(a, b) => {
-            let (None, x) = ins_lin(func, a, depth - 1)? else { return None };
-            let (None, y) = ins_lin(func, b, depth - 1)? else { return None };
+            let (None, x) = ins_lin_cfg(func, cfg, a, depth - 1)? else { return None };
+            let (None, y) = ins_lin_cfg(func, cfg, b, depth - 1)? else { return None };
             (
                 None,
                 match e {
@@ -476,9 +485,18 @@ fn ins_lin(func: &Function, e: &Ins, depth: u32) -> Option<(Option<Value>, i64)>
 }
 
 /// [`ins_eval`], also folding a difference of two offsets of one value
-/// (see [`ins_lin`]).
+/// (see [`ins_lin_cfg`]).
 pub fn ins_eval_lin(func: &Function, e: &Ins) -> Option<i64> {
-    ins_eval(func, e).or_else(|| match ins_lin(func, e, 8)? {
+    ins_eval(func, e).or_else(|| match ins_lin_cfg(func, None, e, 8)? {
+        (None, k) => Some(k),
+        _ => None,
+    })
+}
+
+/// [`ins_eval_lin`], also forwarding single-predecessor block params via
+/// [`fwd_param`] (e.g. `bcheck`-split loop preheaders hiding `iv0 = 0`).
+pub fn ins_eval_lin_cfg(func: &Function, cfg: &ControlFlowGraph, e: &Ins) -> Option<i64> {
+    ins_eval(func, e).or_else(|| match ins_lin_cfg(func, Some(cfg), e, 8)? {
         (None, k) => Some(k),
         _ => None,
     })

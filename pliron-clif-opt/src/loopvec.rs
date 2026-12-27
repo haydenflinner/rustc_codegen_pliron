@@ -148,6 +148,14 @@ fn last_value(func: &Function, dt: &DominatorTree, info: &Info, p: Value, j: usi
 
 /// A constant trip count; with `PLIRON_VEC_TRIPLIN=1` also a difference of
 /// two offsets of one value (`chunks_exact(32)`'s `(p + 32) - p`).
+/// `PLIRON_VEC_TRIPLIN_CFG=1` (opt-in): forward single-predecessor block
+/// params when evaluating constant trip counts in `SHORTUNROLL`.
+fn triplin_cfg_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_TRIPLIN_CFG", "1"));
+    *ON
+}
+
 fn trip_eval(func: &Function, iters: &Ins) -> Option<i64> {
     static ON: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_TRIPLIN", "1"));
@@ -3368,7 +3376,13 @@ fn plan(
         // run a 32-trip `u8` loop per chunk, two 16-byte vectors.
         // Only a constant trip: a short runtime trip (a name under 32
         // bytes) pays the dispatch for nothing.
-        let t = trip_eval(func, &iters).filter(|&t| t >= 0).map_or(0, |t| t as u64);
+        let t = if triplin_cfg_on() {
+            crate::loopidiom::ins_eval_lin_cfg(func, cfg, &iters)
+        } else {
+            trip_eval(func, &iters)
+        }
+        .filter(|&t| t >= 0)
+        .map_or(0, |t| t as u64);
         let k = t.min(m.saturating_sub(1)) / u64::from(vf);
         if shortunroll_on() && k >= 1 && streams.iter().all(|s| s.stride <= 1) {
             let c = (k as usize).min(unroll);
