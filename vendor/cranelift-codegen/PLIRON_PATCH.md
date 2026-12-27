@@ -6695,16 +6695,18 @@ general `imm > 32` weave (7 ops with duplicate `psrad`/`pshufd` and
 x86-64 from `205.01M` (`+2.78M` vs scalar) to `196.38M` (`-5.85M` vs scalar,
 `1.0035x` LLVM).
 
-### `Context::egraph_changed`: separate mutation signal from "ran"
+### `Context::egraph_changed` / `Context::egraph_effects`: separate mutation signal from "ran"
 
-`src/context.rs` (`Context::egraph_changed`, populated at the end of
-`Context::egraph_pass`). True iff `cfg_maybe_changed`, `!renames.is_empty()`,
-`elaborate_func_pre_insts != elaborate_func_post_insts`, or any mutating
-`egraph::Stats` counter (`pure_inst_deduped`, `pure_inst_subsume`,
-`pure_inst_insert_new`, `skeleton_inst_simplified`, `skeleton_inst_gvn`,
-`alias_analysis_removed_*`, `union`, `subsume`, `elaborate_remat`,
-`elaborate_licm_hoist`) is nonzero. Read-only counters such as `remat`
+`src/context.rs` (`Context::egraph_changed` and `Context::egraph_effects`,
+populated at the end of `Context::egraph_pass`). Splits mutating
+`egraph::Stats` counters into `EGRAPH_EFF_CFG` (`cfg_maybe_changed`),
+`EGRAPH_EFF_MEM` (`alias_analysis_removed_*`), `EGRAPH_EFF_SKEL`
+(`skeleton_inst_simplified`, `skeleton_inst_gvn`), and `EGRAPH_EFF_PURE`
+(`!renames.is_empty()`, `pure_inst_deduped`, `pure_inst_subsume`,
+`pure_inst_insert_new`, `union`, `subsume`, `elaborate_remat`,
+`elaborate_licm_hoist`, `elaborate_func_pre_insts != elaborate_func_post_insts`).
+`egraph_changed` is `egraph_effects != 0`. Read-only counters such as `remat`
 (eligibility) are excluded. Lets `pliron-clif-opt::pipeline::s_egraph` keep
-returning `1` for `PLIRON_STATS` coverage denominators while reporting true
-mutation separately via `Analysis::last_changed` for `PLIRON_LOADFWD3_GATE`
+returning `1` for `PLIRON_STATS` coverage denominators while reporting domain
+effects separately via `Analysis::last_effects` for `PLIRON_LOADFWD3_GATE`
 and `PLIRON_EFFECT_GATE`.

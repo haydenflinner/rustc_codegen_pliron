@@ -817,12 +817,12 @@ pub struct Analysis {
     /// Names of steps OR'd into `dirty_lf2` (populated only under
     /// `PLIRON_EFFECT_CHECK=1` for diagnostics).
     pub(crate) dirty_lf2_steps: Vec<&'static str>,
-    /// Optional explicit mutation signal overriding `k > 0` for steps
-    /// whose return value `k` carries "ran" semantics rather than
-    /// "changed" semantics (currently `s_egraph`, which keeps returning
-    /// `1` for `PLIRON_STATS` coverage denominators). Cleared before
-    /// every step in `run_step`.
-    pub(crate) last_changed: Option<bool>,
+    /// Optional explicit effect bitmask overriding `k > 0` / `s.effects`
+    /// for steps whose return value `k` carries "ran" semantics or that
+    /// report finer per-run domain effects (`s_egraph`, which keeps
+    /// returning `1` for `PLIRON_STATS` coverage denominators).
+    /// `Some(0)` means the step did not mutate; cleared before every step.
+    pub(crate) last_effects: Option<u32>,
     /// `change_ver` when `licm`, `webmerge`, or `memcmpk` returned 0 with
     /// no size change (`PLIRON_REPEAT_GATE=1` skips their exact second
     /// round while `change_ver` is unchanged).
@@ -2408,7 +2408,7 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
             || (repeat_gate && matches!(s.name, "licm" | "webmerge" | "memcmpk"))
             || an.licm2_idle.is_some()
             || an.lf2_idle.is_some()
-            || an.dirty_lf2.is_some()
+            || (an.dirty_lf2.is_some() && s.effects & effect::LF_RELEVANT != 0)
             || an.licm_idle.is_some()
             || an.webmerge_idle.is_some()
             || an.memcmpk_idle.is_some()))
@@ -2416,7 +2416,7 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
         let f = &p.clctx.func;
         (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks())
     });
-    an.last_changed = None;
+    an.last_effects = None;
     let k = if s.cached && p.clctx.func.dfg.values_labels.is_none() {
         match crate::stepcache::lookup(p, s, an) {
             Some(k) => k,
@@ -2430,12 +2430,13 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
         }
         k
     };
-    let changed_override = an.last_changed.take();
+    let eff_override = an.last_effects.take();
     pliron_cfg::alloc_site_set(aprev);
     if let Some(s0) = sz0 {
         let f = &p.clctx.func;
         let s1 = (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks());
-        let fired = changed_override.unwrap_or(k > 0) || s1 != s0;
+        let fired = eff_override.map_or(k > 0, |e| e != 0) || s1 != s0;
+        let step_eff = eff_override.unwrap_or(s.effects);
         if fired {
             an.change_ver += 1;
             if s.name != "licm2" {
@@ -2444,8 +2445,20 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
             if s.name != "loadfwd2" {
                 an.lf2_idle = None;
                 if let Some(d) = &mut an.dirty_lf2 {
-                    *d |= s.effects;
+                    *d |= step_eff;
                     if *d & effect::LF_RELEVANT != 0 {
+                        if crate::config::tracing_on()
+                            && tracing::enabled!(target: "pliron::effect", tracing::Level::INFO)
+                            && pliron_cfg::tracing_on()
+                        {
+                            tracing::info!(
+                                target: "pliron::effect",
+                                "lf2-block {} {:#x} {}",
+                                s.name,
+                                step_eff,
+                                p.fname
+                            );
+                        }
                         // Drop immediately so later steps stop paying for
                         // `sz0` snapshots once `loadfwd3` can no longer skip.
                         an.dirty_lf2 = None;
@@ -2504,7 +2517,7 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
         // Some steps report 0 after removing blocks: count a size change
         // as an effect too.
         let f = &p.clctx.func;
-        let fired = changed_override.unwrap_or(k > 0)
+        let fired = eff_override.map_or(k > 0, |e| e != 0)
             || size0 != Some((f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks(), f.layout.blocks().count()));
         let e = p.stats.effect.entry(s.name).or_default();
         e.0 += 1;
@@ -3506,16 +3519,16 @@ fn s_egraph(p: &mut Pipe, an: &mut Analysis) -> usize {
                     Opcode::TryCall | Opcode::TryCallIndirect
                 )
             });
-    let mut changed = false;
+    let mut eff = 0u32;
     if pliron_cfg::env_is("PLIRON_CLIF_UNDEF", "1") {
         let k = crate::undefphi::materialize_non_edge_undefs(&mut p.clctx.func);
         if k > 0 {
-            changed = true;
+            eff |= effect::VALUE | effect::CONST;
             p.log("undef-mat", k);
         }
     }
     if unsupported || !p.clctx.egraph_safe() {
-        an.last_changed = Some(changed);
+        an.last_effects = Some(eff);
         return 0;
     }
     // The egraph's `urem`/`udiv` rules emit a full-width magic multiply.
@@ -3525,7 +3538,7 @@ fn s_egraph(p: &mut Pipe, an: &mut Analysis) -> usize {
     // egraph runs first (parse_only's loop header). Expand while the
     // `urem` and the loop-exit bound are both still there.
     if !p.target.mulhi64() && divconst::run(&mut p.clctx.func, true) > 0 {
-        changed = true;
+        eff |= effect::VALUE | effect::CONST;
     }
     // PLIRON_EGRAPH_IMULCAP=1 (opt-in, wasm): egraph2 sinks a peeled
     // digit Horner into every `len==k` early-exit (parse_only 15→45
@@ -3584,7 +3597,7 @@ fn s_egraph(p: &mut Pipe, an: &mut Analysis) -> usize {
         p.clctx.func.layout.blocks().count(),
     );
     if eu_s1 != eu_s0 {
-        changed = true;
+        eff |= effect::CFG;
     }
     p.clctx.compute_cfg();
     p.clctx.compute_domtree();
@@ -3602,8 +3615,18 @@ fn s_egraph(p: &mut Pipe, an: &mut Analysis) -> usize {
         };
         panic!("egraph broke `{}`: {detail}", p.fname)
     });
-    if p.clctx.egraph_changed {
-        changed = true;
+    let ee = p.clctx.egraph_effects;
+    if ee & cranelift_codegen::Context::EGRAPH_EFF_CFG != 0 {
+        eff |= effect::CFG;
+    }
+    if ee & cranelift_codegen::Context::EGRAPH_EFF_MEM != 0 {
+        eff |= effect::MEM;
+    }
+    if ee & cranelift_codegen::Context::EGRAPH_EFF_SKEL != 0 {
+        eff |= effect::CFG | effect::MEM | effect::ADDR | effect::CONST | effect::CALL | effect::VALUE;
+    }
+    if ee & cranelift_codegen::Context::EGRAPH_EFF_PURE != 0 {
+        eff |= effect::VALUE;
     }
     if let Some(before) = snap {
         let imul_after = p
@@ -3630,7 +3653,7 @@ fn s_egraph(p: &mut Pipe, an: &mut Analysis) -> usize {
     if !pliron_cfg::env_is("PLIRON_EGRAPH_RECANON", "0") {
         let k = egraph_recanon(&mut p.clctx.func);
         if k > 0 {
-            changed = true;
+            eff |= effect::VALUE;
             p.log("egraph-recanon", k);
         }
     }
@@ -3667,8 +3690,8 @@ fn s_egraph(p: &mut Pipe, an: &mut Analysis) -> usize {
     p.clctx.cfg.clear();
     p.clctx.domtree.clear();
     p.dump("egraph");
-    an.last_changed = Some(changed);
-    if changed {
+    an.last_effects = Some(eff);
+    if eff != 0 {
         p.log("egraph-changed", 1);
     } else {
         p.log("egraph-noop", 1);
@@ -7807,7 +7830,9 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // Sink `splat(const)` defs into their use blocks: a cross-region live
         // splat becomes a spill reload per loop iteration; a local one is a
         // single `movi`/`dup` at the use.
-        step("splink", "splink", Gate::Env("PLIRON_SPLINK"), s_splink).needs(shape::BLOCKS2),
+        step("splink", "splink", Gate::Env("PLIRON_SPLINK"), s_splink)
+            .needs(shape::BLOCKS2)
+            .effects(effect::VALUE),
         // Flag-merge brif blocks (a bool merged through a param, then tested)
         // only settle after edgespec/celim — dup them onto const edges here too.
         step("taildup2", "", Gate::Flag(FlagId::Taildup), s_taildup).needs(shape::BLOCKS2),
@@ -8256,12 +8281,14 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // final chain shapes.
         step("reassoc", "reassoc", Gate::OptIn("PLIRON_REASSOC"), s_reassoc)
             .needs(shape::BPARAM),
-        step("hreassoc", "hreassoc", Gate::OptIn("PLIRON_HREASSOC"), s_hreassoc),
+        step("hreassoc", "hreassoc", Gate::OptIn("PLIRON_HREASSOC"), s_hreassoc)
+            .effects(effect::VALUE),
         // i64->i32 low-word demotion — after the late folds so their
         // residuals demote too, before coldret so block layout is final.
         // Last, once sameargs/edge folds left the loop-entry arg a plain 0.
         step("mulcarry", "", Gate::OptIn("PLIRON_MULCARRY"), s_mulcarry).needs(shape::LOOPS),
-        step("dem64", "dem64", Gate::Env("PLIRON_DEM64"), s_dem64),
+        step("dem64", "dem64", Gate::Env("PLIRON_DEM64"), s_dem64)
+            .effects(effect::VALUE),
         // Byte reads forwarded out of a wider copy word load the byte.
         step("ldnarrow", "ldnarrow", Gate::OptIn("PLIRON_LDNARROW"), s_ldnarrow)
             .needs(shape::LOAD),

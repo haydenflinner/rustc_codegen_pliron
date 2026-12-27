@@ -78,6 +78,10 @@ pub struct Context {
     /// altering "ran" denominators.
     pub egraph_changed: bool,
 
+    /// PLIRON: coarse mutation-domain mask from the last `egraph_pass`
+    /// (`EGRAPH_EFF_*` bits). `egraph_changed` is `egraph_effects != 0`.
+    pub egraph_effects: u32,
+
     /// Result of MachBackend compilation, if computed.
     pub(crate) compiled_code: Option<CompiledCode>,
 
@@ -89,6 +93,15 @@ pub struct Context {
 }
 
 impl Context {
+    /// PLIRON: `egraph_effects` bit: CFG/terminator possibly changed.
+    pub const EGRAPH_EFF_CFG: u32 = 1 << 0;
+    /// PLIRON: `egraph_effects` bit: alias analysis removed load/store.
+    pub const EGRAPH_EFF_MEM: u32 = 1 << 1;
+    /// PLIRON: `egraph_effects` bit: pure GVN/rewrite/remat/hoist/rename.
+    pub const EGRAPH_EFF_PURE: u32 = 1 << 2;
+    /// PLIRON: `egraph_effects` bit: skeleton inst simplified or GVN'd.
+    pub const EGRAPH_EFF_SKEL: u32 = 1 << 3;
+
     /// Allocate a new compilation context.
     ///
     /// The returned instance should be reused for compiling multiple functions in order to avoid
@@ -109,6 +122,7 @@ impl Context {
             loop_analysis: LoopAnalysis::new(),
             egraph_renames: Vec::new(),
             egraph_changed: false,
+            egraph_effects: 0,
             compiled_code: None,
             want_disasm: false,
             regalloc_ctx: regalloc2::Ctx::default(),
@@ -11907,21 +11921,31 @@ impl Context {
         );
         let cfg_maybe_changed = pass.run();
         let renames = core::mem::take(&mut pass.stats.renames);
-        let egraph_changed = cfg_maybe_changed
-            || !renames.is_empty()
+        let mut egraph_effects = 0u32;
+        if cfg_maybe_changed {
+            egraph_effects |= Self::EGRAPH_EFF_CFG;
+        }
+        if pass.stats.alias_analysis_removed_load > 0
+            || pass.stats.alias_analysis_removed_idempotent_store > 0
+            || pass.stats.alias_analysis_removed_dead_store > 0
+        {
+            egraph_effects |= Self::EGRAPH_EFF_MEM;
+        }
+        if pass.stats.skeleton_inst_simplified > 0 || pass.stats.skeleton_inst_gvn > 0 {
+            egraph_effects |= Self::EGRAPH_EFF_SKEL;
+        }
+        if !renames.is_empty()
             || pass.stats.pure_inst_deduped > 0
             || pass.stats.pure_inst_subsume > 0
             || pass.stats.pure_inst_insert_new > 0
-            || pass.stats.skeleton_inst_simplified > 0
-            || pass.stats.skeleton_inst_gvn > 0
-            || pass.stats.alias_analysis_removed_load > 0
-            || pass.stats.alias_analysis_removed_idempotent_store > 0
-            || pass.stats.alias_analysis_removed_dead_store > 0
             || pass.stats.union > 0
             || pass.stats.subsume > 0
             || pass.stats.elaborate_remat > 0
             || pass.stats.elaborate_licm_hoist > 0
-            || pass.stats.elaborate_func_pre_insts != pass.stats.elaborate_func_post_insts;
+            || pass.stats.elaborate_func_pre_insts != pass.stats.elaborate_func_post_insts
+        {
+            egraph_effects |= Self::EGRAPH_EFF_PURE;
+        }
         log::debug!("egraph stats: {:?}", pass.stats);
         if *STATS.get_or_init(|| std::env::var_os("PLIRON_STATS").is_some()) {
             let stats = pass.stats.clone();
@@ -11929,7 +11953,8 @@ impl Context {
             eprintln!("egraph stats {:?}: {:?}", self.func.name, stats);
         }
         self.egraph_renames = renames;
-        self.egraph_changed = egraph_changed;
+        self.egraph_effects = egraph_effects;
+        self.egraph_changed = egraph_effects != 0;
         trace!("After egraph optimization:\n{}", self.func.display());
 
         // PLIRON: `run` recomputes `cfg` when it rewrites a terminator
