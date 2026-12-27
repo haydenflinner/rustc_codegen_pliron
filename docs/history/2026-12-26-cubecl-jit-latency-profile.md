@@ -207,7 +207,33 @@ fn clif_isa() -> Arc<dyn cranelift_codegen::isa::TargetIsa> {
         // ... existing builder code ...
     }).clone()
 }
+// 3. Emit JIT object without System V `__eh_frame` / `ARM64_RELOC_SUBTRACTOR`:
+//    replace `lower::lower_to_object(false, ...)` with:
+let bytes = lower::lower_to_jit_object(
+    false,
+    lower::CtxSlot::Ref(ctx),
+    &mut st,
+    isa,
+    kernel_name,
+    &lower::NoHost,
+);
 ```
+
+Expected combined latency once `neon-arrow` applies §6 (against the 405-kernel
+`cubecl-measure.json` baseline on Apple M3 Max, warm median `2,260 us` = `codegen_us 1,986`
++ `orcload_us 233`, min `967 us`):
+
+- `lower_to_jit_object` drops `__TEXT,__eh_frame`, `ARM64_RELOC_SUBTRACTOR` relocs, and
+  `EHFrameRegistrationPlugin` / `__register_frame` overhead, targeting closing most of
+  the `233 us` vs `67 us` (`~166 us`) `OrcJit` load gap (~7% of warm median, ~17% of min).
+- `OnceLock` `clif_isa()` saves `3–22 us` per kernel.
+- `stepcache::disable()` removes stepcache setup/lookup on cold/first kernel; skipping
+  LLVM `init_native()` removes LLVM target init from cold #0 startup (`35–51 ms` spike).
+- `splink` O(N) removes the `#1` step on heavily unrolled kernels (`huge_u48` `0.575 ms`).
+- Estimated combined warm median: **`~2,000–2,100 us`** (exact figure must be re-measured
+  by `neon-arrow` after applying §6 to `engine.rs`), with larger percentage drops on
+  tiny (`967 → ~800 us`) and unrolled kernels. The remaining dominant warm cost is the
+  223-step CLIF pipeline (`65.6–80.9%` of cold `codegen_us`).
 
 ---
 
@@ -229,4 +255,28 @@ fn clif_isa() -> Arc<dyn cranelift_codegen::isa::TargetIsa> {
 3. **`pliron-clif-opt/src/stepcache.rs`**: added `pub fn disable()` in-process API for
    in-memory runtime JIT embedders (zero-overhead `AtomicBool::load(Relaxed)` check in
    `stepcache::enabled()`; affects caching only, never step selection).
+
+---
+
+## 8. Follow-Up Landed: Explicit JIT No-EH Path & `PLIRON_LOADFWD3_GATE` Default-On
+
+1. **`pliron-clif-lower/src/eh/mod.rs` + `pliron-clif-lower/src/lower.rs`**:
+   added explicit `emit_eh: bool` lowering input (`UnwindContext::disabled()`,
+   `lower_to_jit_object`, `lower_to_object_with_eh`, `lower_module_with_eh`).
+   `lower_to_object` and `lower_module` keep `emit_eh = true` unchanged so native
+   non-JIT builds (including `-Cpanic=abort`) still emit unwind tables.
+   Added bidirectional test `pliron-clif-lower/tests/jit_no_eh.rs` confirming
+   `lower_to_object(false, ...)` still emits an unwind section while
+   `lower_to_jit_object(false, ...)` omits all unwind sections, has 0 relocations,
+   and produces a smaller object (`1 passed; 0 failed`).
+2. **`pliron-cfg/src/lib.rs`**: flipped `PLIRON_LOADFWD3_GATE` default-on in
+   `DEFAULT_ON` (keeps `PLIRON_LOADFWD3_GATE=0` off switch). Qualified across all
+   14/14 `ctime-v3` inputs (`PLIRON_LOADFWD3=1`, `GATE=0` vs `GATE=1`,
+   `PLIRON_STEPCACHE=0 PLIRON_CGUCACHE=0`, release dylib): **14/14 byte-identical**
+   (`serde-derive` proc-macro `.dylib` differed only in Mach-O linker UUID/timestamp;
+   verified `.o` byte-identical via `--emit=obj`: `f9d349aa431f`), net **`-0.51G`**
+   (`kernels -0.19G`, `kernels-wasm -0.06G`, `regex-syntax -0.08G`, `syn -0.11G`,
+   `serde-json -0.03G`, `futures-util -0.04G`).
+3. **`~/code/cubecl` and `~/code/cubecl-latest`**: left untouched (uncommitted
+   `engine.rs` integration edits owned by `neon-arrow`).
 

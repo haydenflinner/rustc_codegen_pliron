@@ -613,6 +613,35 @@ pub fn lower_to_object(
     name: &str,
     host: &dyn Host,
 ) -> Vec<u8> {
+    lower_to_object_with_eh(unwind, true, hot, ctx, st, isa, name, host)
+}
+
+/// Emit an object destined for an in-memory JIT loader whose module cannot
+/// unwind (e.g. CubeCL CPU kernels). Skips System V `__eh_frame` / COFF
+/// `.pdata` emission and `ARM64_RELOC_SUBTRACTOR` relocations completely.
+/// Native non-JIT callers use [`lower_to_object`], which keeps `emit_eh = true`.
+pub fn lower_to_jit_object(
+    hot: bool,
+    ctx: CtxSlot<'_>,
+    st: &mut State,
+    isa: Arc<dyn TargetIsa>,
+    name: &str,
+    host: &dyn Host,
+) -> Vec<u8> {
+    lower_to_object_with_eh(false, false, hot, ctx, st, isa, name, host)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn lower_to_object_with_eh(
+    unwind: bool,
+    emit_eh: bool,
+    hot: bool,
+    ctx: CtxSlot<'_>,
+    st: &mut State,
+    isa: Arc<dyn TargetIsa>,
+    name: &str,
+    host: &dyn Host,
+) -> Vec<u8> {
     let mut b = ObjectBuilder::new(isa.clone(), name.to_string(), default_libcall_names()).unwrap();
     // Mach-O symbols index sections with a u8 (max 255): per-symbol sections
     // overflow, and Mach-O already strips dead code via subsections-at-symbols.
@@ -621,7 +650,7 @@ pub fn lower_to_object(
     b.per_data_object_section(!macho);
     let mut m = ObjectModule::new(b);
     let mut ctx = ctx;
-    let lw = lower_module(&mut m, unwind, hot, &mut ctx, st, &isa, name, host);
+    let lw = lower_module_with_eh(&mut m, unwind, emit_eh, hot, &mut ctx, st, &isa, name, host);
     for &(alias, target) in &lw.aliases {
         m.define_function_alias(alias, target)
             .unwrap_or_else(|e| panic!("merged function alias: {e}"));
@@ -3002,6 +3031,21 @@ pub fn lower_module(
     name: &str,
     host: &dyn Host,
 ) -> Lowered {
+    lower_module_with_eh(m, unwind, true, hot, ctx_slot, st, isa, name, host)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn lower_module_with_eh(
+    m: &mut dyn Module,
+    unwind: bool,
+    emit_eh: bool,
+    hot: bool,
+    ctx_slot: &mut CtxSlot<'_>,
+    st: &mut State,
+    isa: &Arc<dyn TargetIsa>,
+    name: &str,
+    host: &dyn Host,
+) -> Lowered {
     let ctx: &Context = ctx_slot.get();
     va_tramps_push();
     // `address_taken` for `scan_avx2_wide` and `internal_fns`: nothing
@@ -3154,7 +3198,11 @@ pub fn lower_module(
     } else {
         st.eh_personality.as_str()
     };
-    let mut eh = crate::eh::UnwindContext::new(m, true, unwind, personality);
+    let mut eh = if emit_eh {
+        crate::eh::UnwindContext::new(m, true, unwind, personality)
+    } else {
+        crate::eh::UnwindContext::disabled()
+    };
     let cfg = m.target_config();
     // The passes' `Target` came from rustc (or is the embedder's
     // `State::default()`, the host); the ISA came from the same session.

@@ -40,6 +40,10 @@ fn address_for_data(id: DataId) -> Address {
 }
 
 pub struct UnwindContext {
+    /// Explicit lowering input: `false` only for JIT-only modules whose
+    /// embedder declared they cannot unwind (skips CIE/`__eh_frame`/`.pdata`
+    /// emission completely). Native non-JIT paths always pass `true`.
+    enabled: bool,
     endian: RunTimeEndian,
     frame_table: FrameTable,
     cie_id: Option<CieId>,
@@ -169,6 +173,7 @@ impl UnwindContext {
             })
         };
         UnwindContext {
+            enabled: true,
             endian,
             frame_table,
             cie_id,
@@ -185,9 +190,34 @@ impl UnwindContext {
         }
     }
 
+    /// No unwind tables emitted (explicit input for JIT-only modules that
+    /// cannot unwind; avoids System V `__eh_frame` + `ARM64_RELOC_SUBTRACTOR`
+    /// / `.pdata` relocations and libunwind registration under `OrcJit`).
+    pub fn disabled() -> Self {
+        UnwindContext {
+            enabled: false,
+            endian: RunTimeEndian::Little,
+            frame_table: FrameTable::default(),
+            cie_id: None,
+            cie_id_plain: None,
+            pic: false,
+            lsda: false,
+            personality_fn: None,
+            macho: false,
+            x86_macho: false,
+            coff: false,
+            pdata: Vec::new(),
+            seh: false,
+            seh_personality: None,
+        }
+    }
+
     // r[impl native.eh.frames]
     // r[impl native.eh.lsda]
     pub fn add_function(&mut self, module: &mut dyn Module, func_id: FuncId, code: &CompiledCode) {
+        if !self.enabled {
+            return;
+        }
         if self.coff {
             let info = code.create_unwind_info(module.isa()).unwrap();
             if let Some(UnwindInfo::WindowsX64(info)) = info {
@@ -294,7 +324,7 @@ impl UnwindContext {
         code_len: u32,
         call_sites: &[(u32, Option<(u32, bool)>)],
     ) {
-        if self.coff || self.cie_id.is_none() || code_len == 0 {
+        if !self.enabled || self.coff || self.cie_id.is_none() || code_len == 0 {
             return;
         }
         let has_handlers = self.lsda && call_sites.iter().any(|(_, h)| h.is_some());
@@ -385,6 +415,9 @@ impl UnwindContext {
     /// `ControlPc - ImageBase`).
     // r[impl native.win.pdata]
     pub fn emit_coff(self, product: &mut ObjectProduct) {
+        if !self.enabled {
+            return;
+        }
         if self.pdata.is_empty() {
             return;
         }
@@ -447,6 +480,9 @@ impl UnwindContext {
 
     // r[impl native.eh.macho-x64]
     pub fn emit(self, product: &mut ObjectProduct) {
+        if !self.enabled {
+            return;
+        }
         if self.coff {
             return self.emit_coff(product);
         }

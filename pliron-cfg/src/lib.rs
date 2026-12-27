@@ -2806,6 +2806,13 @@ pub const DEFAULT_ON: &[&str] = &[
     // 14/14 OK, 13/13 rlibs byte-identical, fat LTO stays bypassed
     // (`docs/history/2026-12-26-compile-time-board.md`). `=0` off.
     "PLIRON_CGUCACHE_RLIB",
+    // 2026-12-26: exact fixed-point gate skipping `loadfwd3` when `loadfwd2`
+    // returned 0 with unchanged `(num_insts, num_values, num_blocks)` and no
+    // mutating step fired in between (mirrors `PLIRON_LICM3_GATE`). Verified
+    // 14/14 `ctime-v3` inputs byte-identical with `PLIRON_LOADFWD3=1` (net
+    // -0.51G; `kernels -0.19G`, `kernels-wasm -0.06G`, `syn -0.11G`,
+    // `regex-syntax -0.08G`). `=0` off.
+    "PLIRON_LOADFWD3_GATE",
     // 2026-12-25: the whole-pipeline cache keys a `-g` function's source
     // locations by rank in its own sorted list, not by CGU location id
     // (an edit early in a CGU renumbered every later function's). Cache
