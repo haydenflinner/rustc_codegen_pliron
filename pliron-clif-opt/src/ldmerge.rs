@@ -409,7 +409,10 @@ fn rewrite(func: &mut Function, root: Inst, leaves: &[Value]) -> usize {
                 ld
             };
             if p.place > 0 {
-                let k = cur.ins().iconst(wty, p.place);
+                // `iconst` maxes out at `i64`; `ishl` on `i128` takes an
+                // `i64` (or narrower) shift amount.
+                let kty = if wty.bits() > 64 { types::I64 } else { wty };
+                let k = cur.ins().iconst(kty, p.place);
                 cur.ins().ishl(v, k)
             } else {
                 v
@@ -569,5 +572,32 @@ mod tests {
         let text = format!("{func}");
         assert!(text.contains("load.i16 notrap little"), "expected merged i16 load:\n{text}");
         assert!(!text.contains("uload8"), "old uload8s should be dead:\n{text}");
+    }
+
+    #[test]
+    fn merges_i128_upper_half_without_iconst_i128() {
+        let src = "function %f(i64) -> i128 {
+        block0(v0: i64):
+            v1 = load.i64 notrap v0
+            v2 = uextend.i128 v1
+            v3 = load.i32 notrap v0+8
+            v4 = uextend.i128 v3
+            v5 = iconst.i64 64
+            v6 = ishl v4, v5
+            v7 = load.i32 notrap v0+12
+            v8 = uextend.i128 v7
+            v9 = iconst.i64 96
+            v10 = ishl v8, v9
+            v11 = bor v2, v6
+            v12 = bor v11, v10
+            return v12
+        }";
+        let mut func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let merged = run(&mut func);
+        assert_eq!(merged, 1);
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        if let Err(e) = cranelift_codegen::verify_function(&func, &flags) {
+            panic!("ldmerge produced invalid i128 IR: {e}\n{func}");
+        }
     }
 }
