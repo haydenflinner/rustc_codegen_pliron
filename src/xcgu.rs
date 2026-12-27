@@ -908,15 +908,25 @@ fn copies_legacy<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Instan
     // Copies exist to feed the cross-CGU inliner; more copies than the
     // CGU's own fns would double its IR-opt work for marginal picks.
     // `PLIRON_XCGU_CAP` overrides (absolute count; >=usize::MAX disables).
-    // `PLIRON_XCGU_CAP_FLOOR` (opt-in): minimum cap for small CGUs when
-    // `PLIRON_XCGU_CAP` is not explicitly set.
+    // `PLIRON_XCGU_CAP_FLOOR` raises small CGUs when `PLIRON_XCGU_CAP` is
+    // not explicitly set. Default on wasm32: 256 (0 disables; native: 0).
+    // Measured knee on wasm32 (`size_limit = 512`): zstd -1,511 B &
+    // 1.143x -> 1.103x (all 3 helpers inlined), httparse -220 B, csv
+    // -1,319 B (128 missed 486 B on zstd and regressed +156 B on csv; 512
+    // was byte-identical to 256). Native x86-64 (`size_limit = 50`): 0 B
+    // .text delta across 9/10 popular crates and 0..+0.0002% Ir.
     let cap = pliron_cfg::pgo_knob("PLIRON_XCGU_CAP", "100000")
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| {
             let base = ours.len();
-            crate::env_get("PLIRON_XCGU_CAP_FLOOR")
+            let floor = crate::env_get("PLIRON_XCGU_CAP_FLOOR")
                 .and_then(|s| s.parse::<usize>().ok())
-                .map_or(base, |f| base.max(f))
+                .unwrap_or(if tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
+                    256
+                } else {
+                    0
+                });
+            base.max(floor)
         });
     let mut direct: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
     let mut cands = Vec::new();
@@ -1085,14 +1095,20 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
     }
     // Same bound as the legacy path: copies never exceed the CGU's own
     // item count (`PLIRON_XCGU_CAP` overrides; 0 would take none;
-    // `PLIRON_XCGU_CAP_FLOOR` raises small CGUs when CAP is unset).
+    // `PLIRON_XCGU_CAP_FLOOR` raises small CGUs when CAP is unset, default
+    // 256 on wasm32 and 0 on native; `=0` disables).
     let cap = pliron_cfg::pgo_knob("PLIRON_XCGU_CAP", "100000")
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| {
             let base = cgu.items().len();
-            crate::env_get("PLIRON_XCGU_CAP_FLOOR")
+            let floor = crate::env_get("PLIRON_XCGU_CAP_FLOOR")
                 .and_then(|s| s.parse::<usize>().ok())
-                .map_or(base, |f| base.max(f))
+                .unwrap_or(if tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
+                    256
+                } else {
+                    0
+                });
+            base.max(floor)
         });
     let why = crate::env_get("PLIRON_STATS_XCGU");
     let x = mono_table(tcx);

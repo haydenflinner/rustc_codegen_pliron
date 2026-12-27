@@ -509,13 +509,13 @@ impl<'a> WasmFuncBackend<'a> {
                     }
                     needed.push((from_r, to_ty, to));
                 }
-                // PLIRON (`PLIRON_WASM_DUPTEE=1`, opt-in): when the same
-                // value (or single local) feeds multiple destinations on one
-                // edge, push it once and fan out with `local.tee` for extra
-                // destinations and `local.set` for the last. All pushes
-                // happen before any `local.tee`/`local.set`, so aliasing
-                // between any `from` and `to` stays exact with 0 temps.
-                let dup_tee = std::env::var_os("PLIRON_WASM_DUPTEE").is_some_and(|v| v == "1");
+                // PLIRON (`PLIRON_WASM_DUPTEE`, default on since 2026-12-27,
+                // `=0` off): when the same value (or single local) feeds
+                // multiple destinations on one edge, push it once and fan out
+                // with `local.tee` for extra destinations and `local.set` for
+                // the last. All pushes happen before any `local.tee`/`local.set`,
+                // so aliasing between any `from` and `to` stays exact with 0 temps.
+                let dup_tee = !std::env::var_os("PLIRON_WASM_DUPTEE").is_some_and(|v| v == "0");
                 if dup_tee && needed.len() >= 2 {
                     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
                     enum SrcKey {

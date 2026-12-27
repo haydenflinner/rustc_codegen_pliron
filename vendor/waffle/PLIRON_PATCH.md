@@ -474,7 +474,7 @@ Wasm bench module 106,554 -> 105,660 B (with `PLIRON_WBACKBRIF`); tail
 `br`s that only fall through 16 -> 0, `br` -> `end` 69 -> 3; real.sh
 174,410 -> 172,693 B. Run time within noise.
 
-## `PLIRON_WASM_DUPTEE=1` (opt-in, `src/backend/mod.rs`)
+## `PLIRON_WASM_DUPTEE` (default on since 2026-12-27, `=0` off; `src/backend/mod.rs`)
 
 In `WasmBlock::BlockParams`, when the same value (or single non-remat local)
 feeds multiple destinations on one edge, push it once and emit `local.tee`
