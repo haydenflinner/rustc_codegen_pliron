@@ -3443,6 +3443,21 @@
 ;;;; Rules for `bmask` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 ;; Bmask tests the value against zero, and uses `csetm` to assert the result.
+;; PLIRON: when the input is a compare/boolean condition (including `icmp`/
+;; `fcmp` and `band`/`bor` of compares), emit `csetm` directly from its flags
+;; (avoids `cset; and #255; cmp #0; csetm`, and `and #255; cmp #0` -> `tst #255`).
+(decl lower_bmask_cond (CondResult) ValueRegs)
+(rule 1 (lower_bmask_cond (CondResult.Cond flags cond))
+      (with_flags_reg flags (csetm cond)))
+(rule 1 (lower_bmask_cond (CondResult.Zero reg size))
+      (with_flags_reg (cmp size reg (zero_reg)) (csetm (Cond.Eq))))
+(rule 1 (lower_bmask_cond (CondResult.NotZero reg size))
+      (with_flags_reg (cmp size reg (zero_reg)) (csetm (Cond.Ne))))
+(rule 0 (lower_bmask_cond c)
+      (with_flags_reg (cmp (OperandSize.Size32) (lower_cond_result_bool c) (zero_reg)) (csetm (Cond.Ne))))
+
+(rule 1 (lower (bmask (fits_in_64 _) x @ (value_type (fits_in_64 _))))
+      (lower_bmask_cond (is_nonzero_cmp x)))
 (rule (lower (bmask out_ty x @ (value_type in_ty)))
       (lower_bmask out_ty in_ty x))
 

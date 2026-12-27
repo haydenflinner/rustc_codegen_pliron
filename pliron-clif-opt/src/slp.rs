@@ -3041,6 +3041,7 @@ fn try_block<'d>(
     ps_iso: &mut Option<(VMap<Value>, FxHashSet<crate::loadfwd::Root>)>,
     block: Block,
     x64: bool,
+    allow_fpromote_f16: bool,
     pos: &mut PosMap,
     taken: &mut TakenMap,
     insts_buf: &mut Vec<Inst>,
@@ -3269,7 +3270,7 @@ fn try_block<'d>(
                                 slot_derived: FxHashMap::default(),
                                 acc_params: None,
                                 cmp64: false,
-                                allow_fpromote_f16: !x64,
+                                allow_fpromote_f16,
                                 used_acc_param: false,
                                 memo: None,
                             }
@@ -4093,7 +4094,7 @@ pub fn run(
     simd: bool,
     x64: bool,
 ) -> usize {
-    run_inner(func, an, na, simd, x64, !x64, true)
+    run_inner(func, an, na, simd, x64, !x64, !x64, true)
 }
 
 /// Same as [`run`], with explicit `cmp64` (whether 64-bit vector integer
@@ -4106,7 +4107,21 @@ pub fn run_with(
     x64: bool,
     cmp64: bool,
 ) -> usize {
-    run_inner(func, an, na, simd, x64, cmp64, true)
+    run_inner(func, an, na, simd, x64, cmp64, !x64, true)
+}
+
+/// Same as [`run_with`], with explicit `allow_fpromote_f16` (AArch64 NEON
+/// `fvpromote_f16`; false on x64 and wasm).
+pub fn run_with_fpromote(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    na: &FxHashSet<Value>,
+    simd: bool,
+    x64: bool,
+    cmp64: bool,
+    allow_fpromote_f16: bool,
+) -> usize {
+    run_inner(func, an, na, simd, x64, cmp64, allow_fpromote_f16, true)
 }
 
 /// Store-seeded half of [`run`] only (no xpack): cheap post-`mergechain`
@@ -4118,7 +4133,19 @@ pub fn run_stores(
     simd: bool,
     x64: bool,
 ) -> usize {
-    run_inner(func, an, na, simd, x64, !x64, false)
+    run_inner(func, an, na, simd, x64, !x64, !x64, false)
+}
+
+/// Same as [`run_stores`], with explicit `allow_fpromote_f16`.
+pub fn run_stores_with_fpromote(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    na: &FxHashSet<Value>,
+    simd: bool,
+    x64: bool,
+    allow_fpromote_f16: bool,
+) -> usize {
+    run_inner(func, an, na, simd, x64, !x64, allow_fpromote_f16, false)
 }
 
 fn run_inner(
@@ -4128,6 +4155,7 @@ fn run_inner(
     simd: bool,
     x64: bool,
     cmp64: bool,
+    allow_fpromote_f16: bool,
     do_xpack: bool,
 ) -> usize {
     // This is the first owned pass after the if-conversion point where the
@@ -4220,6 +4248,7 @@ fn run_inner(
                     &mut ps,
                     block,
                     x64,
+                    allow_fpromote_f16,
                     &mut pos,
                     &mut taken,
                     &mut insts_buf,

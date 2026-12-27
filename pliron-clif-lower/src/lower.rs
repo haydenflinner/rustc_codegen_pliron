@@ -628,6 +628,12 @@ pub fn lower_to_jit_object(
     name: &str,
     host: &dyn Host,
 ) -> Vec<u8> {
+    let arch = isa.triple().architecture;
+    cranelift_codegen::pliron_set_aarch64_target(matches!(
+        arch,
+        target_lexicon::Architecture::Aarch64(_)
+    ));
+    cranelift_codegen::pliron_set_x64_target(arch == target_lexicon::Architecture::X86_64);
     lower_to_object_with_eh(false, false, hot, ctx, st, isa, name, host)
 }
 
@@ -9718,7 +9724,34 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 .enumerate()
                 .map(|(i, (x, y))| {
                     let ci = if c.len() == 1 { c[0] } else { c[i] };
-                    self.b.ins().select(ci, *x, *y)
+                    let vt = self.b.func.dfg.value_type(*x);
+                    let ct = self.b.func.dfg.value_type(ci);
+                    if vt.is_vector()
+                        && !ct.is_vector()
+                        && (self.st.target.is_wasm()
+                            || (vt.bits() < 128 && !self.st.target.is_aarch64())
+                            || (!self.st.target.is_aarch64()
+                                && !crate::env_is("PLIRON_VSELECT_MASK", "1")))
+                    {
+                        // Safe fallback when `opts/pliron.isle`'s vector-select mask
+                        // rewrite does not cover this target/width (`$I32X2` on x64,
+                        // or wasm/x64 where `PLIRON_VSELECT_MASK` is off).
+                        let lt = vt.lane_type();
+                        let mut acc = self.b.ins().iconst(lt.as_int(), 0);
+                        if lt.is_float() {
+                            acc = self.b.ins().bitcast(lt, ir::MemFlagsData::new(), acc);
+                        }
+                        let mut vec = self.b.ins().splat(vt, acc);
+                        for lane in 0..vt.lane_count() {
+                            let lx = self.b.ins().extractlane(*x, lane as u8);
+                            let ly = self.b.ins().extractlane(*y, lane as u8);
+                            let lv = self.b.ins().select(ci, lx, ly);
+                            vec = self.b.ins().insertlane(vec, lv, lane as u8);
+                        }
+                        vec
+                    } else {
+                        self.b.ins().select(ci, *x, *y)
+                    }
                 })
                 .collect();
             self.set(op, r);

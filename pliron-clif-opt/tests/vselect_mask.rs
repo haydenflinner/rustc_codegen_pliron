@@ -122,6 +122,10 @@ block0(v0: i64, v1: i64, v2: i64):
     assert_eq!(csetm_n, 1, "expected 1 shared csetm in:\n{dis}");
     assert_eq!(dup_n, 1, "expected 1 shared dup in:\n{dis}");
     assert_eq!(and_n, 4, "expected 4 vector and masks in:\n{dis}");
+    assert!(
+        !dis.contains("cset "),
+        "expected bmask(icmp) to emit direct csetm without intermediate cset:\n{dis}"
+    );
 
     // Left-zero form too: select(c, 0, y) -> bic / band(bnot(mask), y).
     let clif_lz = "
@@ -159,7 +163,7 @@ block0(v0: i32, v1: f32x4, v2: f32x4):
         eval_egraph_equiv(clif, &[DataValue::I32(c), a.clone(), b.clone()]);
     }
 
-    // 64-bit vector too (`f32x2`).
+    // 64-bit vector (`f32x2`) stays on AArch64's native single `fcsel d, d, d, cc`.
     let clif64 = "
 function %f(i8, f32x2, f32x2) -> f32x2 apple_aarch64 {
 block0(v0: i8, v1: f32x2, v2: f32x2):
@@ -167,7 +171,10 @@ block0(v0: i8, v1: f32x2, v2: f32x2):
     return v3
 }";
     let dis64 = compile_disasm(clif64);
-    assert!(!dis64.contains("fcsel"), "unexpected fcsel in:\n{dis64}");
+    assert!(
+        dis64.contains("fcsel d") && !dis64.contains("mov s"),
+        "expected native fcsel d in f32x2:\n{dis64}"
+    );
     let a64 = DataValue::V64([1, 2, 3, 4, 5, 6, 7, 8]);
     let b64 = DataValue::V64([9, 10, 11, 12, 13, 14, 15, 16]);
     for c in [0i8, 1, 9] {

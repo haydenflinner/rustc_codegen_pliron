@@ -213,6 +213,11 @@ pub fn pliron_set_aarch64_target(on: bool) {
     PLIRON_AARCH64_TARGET.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// PLIRON: whether the build targets AArch64 (`pliron_set_aarch64_target`).
+pub fn pliron_aarch64_target() -> bool {
+    PLIRON_AARCH64_TARGET.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// PLIRON: whether the build targets x86-64 (`pliron_set_x64_target`), for
 /// knobs whose default is a mode rather than on/off (`PLIRON_EH_FREQ`,
 /// `PLIRON_X64_ADDRPARAM`).

@@ -986,7 +986,9 @@
 (decl pliron_memflags_le () MemFlags)
 (extern constructor pliron_memflags_le pliron_memflags_le)
 
-;; 128-bit vectors (`$I32X4` mask).
+;; 128-bit vectors (`$I32X4` mask). 64-bit vectors are left alone: AArch64
+;; already lowers `select(ty_vec64, c, x, y)` to a single `fcsel d, d, d, cc`
+;; (shorter than `csetm; dup.2s; bsl.8b`), and x64/wasm lack `$I32X2` `bitselect`.
 (rule (simplify (select (ty_vec128 vt) c @ (value_type (fits_in_64 (ty_int _))) x y))
       (if-let true (pliron_vselect_mask_on))
       (let ((flags MemFlags (pliron_memflags_le))
@@ -994,15 +996,7 @@
             (mask_v Value (splat $I32X4 mask_i32)))
         (subsume (bitcast vt flags (bitselect $I32X4 mask_v (bitcast $I32X4 flags x) (bitcast $I32X4 flags y))))))
 
-;; 64-bit vectors (`$I32X2` mask).
-(rule (simplify (select (ty_vec64 vt) c @ (value_type (fits_in_64 (ty_int _))) x y))
-      (if-let true (pliron_vselect_mask_on))
-      (let ((flags MemFlags (pliron_memflags_le))
-            (mask_i32 Value (select $I32 c (iconst_s $I32 -1) (iconst_u $I32 0)))
-            (mask_v Value (splat $I32X2 mask_i32)))
-        (subsume (bitcast vt flags (bitselect $I32X2 mask_v (bitcast $I32X2 flags x) (bitcast $I32X2 flags y))))))
-
-;; Collapse `bitcast` of all-zero bits and zero-arm `$I32X4`/`$I32X2` `bitselect` -> `band` (`and`/`bic`).
+;; Collapse `bitcast` of all-zero bits and zero-arm `$I32X4` `bitselect` -> `band` (`and`/`bic`).
 (rule (simplify (bitcast ty _ (all_zero _)))
       (if-let true (pliron_vselect_mask_on))
       (subsume (all_zero ty)))
@@ -1012,9 +1006,3 @@
 (rule (simplify (bitselect $I32X4 m (all_zero _) y))
       (if-let true (pliron_vselect_mask_on))
       (subsume (band $I32X4 (bnot $I32X4 m) y)))
-(rule (simplify (bitselect $I32X2 m x (all_zero _)))
-      (if-let true (pliron_vselect_mask_on))
-      (subsume (band $I32X2 m x)))
-(rule (simplify (bitselect $I32X2 m (all_zero _) y))
-      (if-let true (pliron_vselect_mask_on))
-      (subsume (band $I32X2 (bnot $I32X2 m) y)))
