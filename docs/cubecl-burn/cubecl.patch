@@ -1899,9 +1899,10 @@ index 691d37ef..6398fffa 100644
          iropt::instcombine::run(ctx, &mut st);
          iropt::memcpyopt::run(ctx, &mut st);
          iropt::phisimp::run(ctx, &mut st);
-@@ -281,13 +293,14 @@ impl PlironEngine {
-         let object_bytes = lower::lower_to_object(
-             false,
+@@ -281,13 +293,13 @@ impl PlironEngine {
+-        let object_bytes = lower::lower_to_object(
+-            false,
++        let object_bytes = lower::lower_to_jit_object(
              false,
 -            ctx,
 -            &st,
@@ -1916,7 +1917,7 @@ index 691d37ef..6398fffa 100644
          let engine = Self::from_object(&object_bytes, kernel_name, requirements, io)
              .map_err(|err| {
                  pliron::arg_error_noloc!(
-@@ -295,6 +308,7 @@ impl PlironEngine {
+@@ -295,6 +307,7 @@ impl PlironEngine {
                  )
              })?;
  
@@ -1924,7 +1925,7 @@ index 691d37ef..6398fffa 100644
          if keep_object {
              *engine.0.object_bytes.lock().unwrap() = Some(Bytes::from_bytes_vec(object_bytes));
          }
-@@ -379,6 +393,34 @@ impl Display for PlironEngine {
+@@ -379,6 +392,34 @@ impl Display for PlironEngine {
      }
  }
  

@@ -34,15 +34,19 @@ and [`history/2026-12-26-cubecl-x86-64.md`](history/2026-12-26-cubecl-x86-64.md)
   0.841x, `avg_pool2d_backward` 0.866x).
 - CubeCL parity card ([`harness/cubecl_card.py`](../harness/cubecl_card.py)):
   **106 overall** (SPD **98**, CMP **125**, COR **100**, MEM **100**) on
-  `2a6c1cdc`; fresh post-campaign re-measurement on **`ccb5ede1`**
-  ([`history/2026-12-26-cubecl-main-recheck.md`](history/2026-12-26-cubecl-main-recheck.md),
-  load 75.0→75.8, 3 interleaved reps) reaches **111 overall** (**SPD 97** at
-  `1.045x` / `1.004x` ex-1 8-thread contention spike, **CMP 150** at **`0.282x`**
-  = 3.55× faster across 348 kernels with 1/348 slower, **COR 100** with fresh
-  `cubecl-cpu` **1,068/1,068** in `39 s` vs LLVM `53 s`, **MEM 100** at
-  `1.001x`, object size **`1.326x`**; `pool` all-10 **`0.964x`**,
-  `compute_direct` **`0.959x`**, `reduce` **`0.973x`**, `gemm_cpu f16`
-  **`0.996x`** ex-spike, `gemm_cpu f32` **`1.025x`**); see [The card](#the-card).
+  `2a6c1cdc`; post-campaign re-measurement on `ccb5ede1`
+  ([`history/2026-12-26-cubecl-main-recheck.md`](history/2026-12-26-cubecl-main-recheck.md))
+  reached **111 overall** (object size `1.326x`); switching `engine.rs` to
+  `lower::lower_to_jit_object` on **`bac48fe1`**
+  ([`history/2026-12-27-cubecl-jit-object-and-leaf-fp.md`](history/2026-12-27-cubecl-jit-object-and-leaf-fp.md),
+  load 46.4→55.7, 3 interleaved reps) reaches **113 overall** (**SPD 102** at
+  **`0.976x`** with 23/45 rows faster than LLVM, **CMP 150** at **`0.487x`**
+  = 2.05× faster across 348 kernels with ORC JIT load penalty closed
+  `258 → 242 µs` vs LLVM `246.5 µs`, **COR 100** with fresh `cubecl-cpu`
+  **1,068/1,068** in `40 s` vs LLVM `51 s`, **MEM 100** at **`0.999x`**, and
+  object size dropping **`1.3255x → 1.0578x`** geomean / **`376.5 → 309.5 KB`**
+  vs LLVM `284.4 KB`, `-67.0 KB` = `72.8%` of total object-size gap closed,
+  `139/348` kernels `<=` LLVM); see [The card](#the-card).
 - x86-64 cross-compile audit + tail closure (52/52 benchmark kernels compile,
   0 panics on Haswell + SSE2): `INLINE_ALWAYS` does not transfer to CubeCL JIT
   (single-fn pliron IR, zero `std::arch` wrappers); fixed `engine.rs` `F16C`
@@ -298,7 +302,9 @@ kernels; median 1132 vs 712 B). Not rated on the card.
 | 2026-10-29 `PLIRON_VSELECT=1 PLIRON_FMINMAX=1` | 85 (1.23x) | 150 | 100 | 101 | 107 |
 | 2026-12-26 Phase 1 (`bfec0181`, post-vec campaign) | 92 (1.121x) | 150 (0.359x) | 100 | 100 (1.004x) | 109 |
 | 2026-12-26 Wave 1 (`2d958a24`, +`A64_FMINMAXNM` +`VSPLAT`) | 93 (1.102x) | 150 (0.271x) | 100 | 101 (0.985x) | 110 |
-| **2026-12-26 Lower-load (`2a6c1cdc`, load 34–39)** | **98 (1.022x)** | **125 (0.707x)** | **100** | **100 (1.001x)** | **106** |
+| 2026-12-26 Lower-load (`2a6c1cdc`, load 34–39) | 98 (1.022x) | 125 (0.707x) | 100 | 100 (1.001x) | 106 |
+| 2026-12-26 Post-campaign (`ccb5ede1`, load 75–76) | 97 (1.045x) | 150 (0.282x) | 100 | 100 (1.001x) | 111 |
+| **2026-12-27 `lower_to_jit_object` (`bac48fe1`, load 46–56; obj size `1.058x`)** | **102 (0.976x)** | **150 (0.487x)** | **100** | **100 (0.999x)** | **113** |
 
 Follow-up `96d6b98c` (`PLIRON_EDGESINK_PUSHLOAD` default-on) further improved
 the 10-row `pool` interleaved geomean from `1.043x` to **`0.990x`** (and cuts
