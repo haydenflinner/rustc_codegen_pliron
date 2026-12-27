@@ -51,7 +51,7 @@ PLIRON_OPT_BISECT=0 rustc $BE --edition 2024 -O --target wasm32-unknown-unknown 
 "$LD" "$out/smoke_a.o" "$out/smoke_b.o" "$out/smoke_raw.o" --export raw_divmod --export raw_digits \
   --export fib --export sum_sq --export hypot --export statics \
   --export indirect --export crosscall --export genes_hash --export cmp128 --export ops128 --export bb_keep --export fops64 --export fops32 \
-  --export ctors \
+  --export ctors --export iabs_i8 --export iabs_i16 \
   --no-entry -o "$out/smoke.wasm"
 node tests/wasm/smoke/run.mjs "$out/smoke.wasm"
 # Translation validation by execution: every body of the five objects

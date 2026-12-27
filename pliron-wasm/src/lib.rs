@@ -12698,6 +12698,11 @@ mod clif_emit {
                         }
                         P::Iabs => {
                             let a = self.get1(arg);
+                            let a = if t.bits() < 32 {
+                                self.sext(a, t.bits())
+                            } else {
+                                a
+                            };
                             let m = self.leaf_const(t, (t.bits() - 1) as u64);
                             let s = self.binop(t, O::I32ShrS, O::I64ShrS, a, m);
                             let x = self.binop(t, O::I32Xor, O::I64Xor, a, s);

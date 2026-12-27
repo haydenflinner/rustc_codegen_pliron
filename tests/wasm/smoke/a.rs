@@ -258,3 +258,18 @@ static CTOR_200: extern "C" fn() = ctor_200;
 pub extern "C" fn ctors() -> u32 {
     CTOR_LOG.load(core::sync::atomic::Ordering::Relaxed)
 }
+
+/// Regression for `pliron-wasm` `P::Iabs` missing `sext` on `i8`/`i16`
+/// (corrupted `png::filter::paeth::unfilter` on wasm32 when `egraph`
+/// folded `select(x < 0, -x, x)` to `iabs.i16`).
+#[unsafe(no_mangle)]
+pub extern "C" fn iabs_i8(a: u32, b: u32) -> u32 {
+    let d = (a as u8 as i8).wrapping_sub(b as u8 as i8);
+    (if d < 0 { d.wrapping_neg() } else { d }) as u8 as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn iabs_i16(a: u32, b: u32) -> u32 {
+    let d = (a as i16).wrapping_sub(b as i16);
+    (if d < 0 { d.wrapping_neg() } else { d }) as u16 as u32
+}

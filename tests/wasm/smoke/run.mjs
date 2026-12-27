@@ -25,6 +25,13 @@ const rows = [
   ["indirect(5)", e.indirect(5), 6 + helper(5)],
   ["crosscall(21)", e.crosscall(21), helper(21) * 2],
   ["genes_hash()", e.genes_hash(), gh],
+  ["iabs_i8(10, 11)", e.iabs_i8(10, 11), 1],
+  ["iabs_i8(0, 128)", e.iabs_i8(0, 128), 128],
+  ["iabs_i8(120, 10)", e.iabs_i8(120, 10), 110],
+  ["iabs_i16(10, 11)", e.iabs_i16(10, 11), 1],
+  ["iabs_i16(5, 255)", e.iabs_i16(5, 255), 250],
+  ["iabs_i16(0, 32768)", e.iabs_i16(0, 32768), 32768],
+  ["iabs_i16(300, 12)", e.iabs_i16(300, 12), 288],
 ];
 // bb_keep: `black_box(x)` must still be a store and a volatile reload. The
 // emitter marks a volatile load with an alignment hint below its width
