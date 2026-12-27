@@ -991,11 +991,11 @@ fn try_forward_sret(
     // function's own `noalias` parameters (`&mut T`), see `noalias_dst`.
     let talign = st.allocas.get(src).map(|x| x.1).unwrap_or(1);
     let mut param_dst: Option<u64> = None;
-    let mut sret_gep_dst = false;
+    let mut is_sret_dst = false;
     let (dbase, doff) = if let Some((sb, off)) =
         sret_dst(ctx, st, sret_args, dst, n, talign, sret_size, sret_align)
     {
-        sret_gep_dst = off > 0;
+        is_sret_dst = true;
         (sb, off)
     } else if let Some((p, off, size)) = noalias_dst(ctx, st, f, dst, n) {
         param_dst = Some(size);
@@ -1151,13 +1151,15 @@ fn try_forward_sret(
         if let Some(e) = exits_between(ctx, st, &writers, m) {
             why!("noalias dst: the caller may see it between a writer and the copy ({e})");
         }
-    } else if sret_gep_dst {
+    } else if is_sret_dst {
         // An sret slot is dead on unwind (the caller never reads it unless
         // the callee returns normally), so unwinds between a writer and `m`
         // are unobservable — only normal `return` paths that bypass `m` are
-        // forbidden, lest a written variant payload leak onto another arm.
+        // forbidden, for BOTH offset 0 and GEP sub-fields and BOTH full-range
+        // and partial writers, lest an early write overwrite what another
+        // return arm put in `sret` (e.g. `self.dtype.unwrap_or(default)`).
         if let Some(e) = returns_between(ctx, st, &writers, m) {
-            why!("sret gep dst: normal return between a writer and the copy ({e})");
+            why!("sret dst: normal return between a writer and the copy ({e})");
         }
     }
     let mut all_touch = None;
@@ -4337,6 +4339,70 @@ mod tests {
         assert!(!run_case(1, 16, 8, 8));
         // Out of sret bounds: refused.
         assert!(!run_case(12, 16, 8, 4));
+    }
+
+    /// Regression (Burn `TensorCreationOptions::resolve_dtype` + systematic sret
+    /// exit-path audit): rebasing writers of `tmp` onto `sret` at offset 0 must
+    /// refuse whenever a normal `ReturnOp` is reachable from a writer without
+    /// passing through `m`, for BOTH full-range writers (Burn `unwrap_or(default)`
+    /// clobbered `default` in `sret` with `Option::None`) and dominating partial
+    /// writers. Unwinds between a writer and `m` remain legal (sret is dead on
+    /// unwind).
+    fn run_sret_offset0_case(full_writer: bool, has_early_return: bool) -> bool {
+        let write_line = if full_writer {
+            "llvm.store *tmp <- v;"
+        } else {
+            "llvm.store *tmp <- v32;"
+        };
+        let branch = if has_early_return {
+            r#"            llvm.cond_br if flag ^out() else ^copy()
+          ^out():
+            llvm.return
+          ^copy():"#
+        } else {
+            r#"            c = llvm.call @g () : llvm.func <llvm.void () variadic = false>;
+            llvm.br ^copy()
+          ^copy():"#
+        };
+        let input = format!(
+            r#"
+        builtin.module @m {{
+        ^block_0_0():
+          llvm.func @t: llvm.func <llvm.void (llvm.ptr (0), builtin.integer i1) variadic = false> [] {{
+          ^entry(p: llvm.ptr (0), flag: builtin.integer i1):
+            eight = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+            tmp = llvm.alloca [builtin.integer i8 x eight] : llvm.ptr (0);
+            v = llvm.constant <builtin.integer <7: i64>> : builtin.integer i64;
+            v32 = llvm.constant <builtin.integer <7: i32>> : builtin.integer i32;
+            {write_line}
+{branch}
+            m = llvm.call_intrinsic @"llvm.memcpy" (p, tmp, eight) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+            llvm.return
+          }};
+          llvm.func @g: llvm.func <llvm.void () variadic = false> []
+        }}
+"#
+        );
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let (f, m) = fixture(&input, st, ctx);
+        let tmp = m.deref(ctx).get_operand(ctx, 1);
+        st.allocas.insert(tmp, (8, 8));
+        let entry = f.deref(ctx).get_region(ctx, 0).deref(ctx).get_head().unwrap();
+        let p = entry.deref(ctx).get_argument(ctx, 0);
+        try_forward_sret(ctx, st, f, &mut None, &mut None, &mut None, &mut WalkMemo::default(), &[p], 8, 8, m)
+    }
+
+    #[test]
+    fn sret_offset0_full_writer_return_between_refused() {
+        assert!(!run_sret_offset0_case(true, true), "full-range writer at sret+0 must refuse early return bypassing m");
+        assert!(run_sret_offset0_case(true, false), "full-range writer at sret+0 across may-unwind call should still forward");
+    }
+
+    #[test]
+    fn sret_offset0_partial_dom_writer_return_between_refused() {
+        assert!(!run_sret_offset0_case(false, true), "partial dominating writer at sret+0 must refuse early return bypassing m");
+        assert!(run_sret_offset0_case(false, false), "partial dominating writer at sret+0 across may-unwind call should still forward");
     }
 
     /// A call that may unwind between the redirected writer and the copy:
