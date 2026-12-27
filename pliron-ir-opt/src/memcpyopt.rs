@@ -567,6 +567,41 @@ fn kill_nopcopy(ctx: &mut Context, st: &mut State, m: Ptr<Operation>) -> bool {
     true
 }
 
+/// True if `op` unconditionally writes every byte of its `[lo, hi)` range in
+/// `src` through a direct constant-offset GEP chain (no block-argument pointer
+/// merges). `sret` calls are excluded: a callee may write only part of an
+/// `sret` slot (e.g. an enum discriminant leaving payload bytes untouched), so
+/// they remain in `may_wmask` only.
+fn direct_tmp_write(ctx: &Context, st: &State, src: Value, op: Ptr<Operation>) -> bool {
+    let ptr = if Operation::is_op::<StoreOp>(op, ctx) {
+        Some(op.deref(ctx).get_operand(ctx, 1))
+    } else if matches!(
+        st.intrinsics.get(op).map(|s| s.as_str()),
+        Some("llvm.memcpy" | "llvm.memmove" | "llvm.memset")
+    ) {
+        Some(op.deref(ctx).get_operand(ctx, 0))
+    } else {
+        None
+    };
+    let Some(mut p) = ptr else {
+        return false;
+    };
+    for _ in 0..8 {
+        if p == src {
+            return true;
+        }
+        let Some(def) = p.defining_op() else {
+            return false;
+        };
+        if Operation::is_op::<GetElementPtrOp>(def, ctx) {
+            p = def.deref(ctx).get_operand(ctx, 0);
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
 /// Move `mk`, a `lifetime.start` of `dbase` that sits between the
 /// forwarded writers and their copy, to just ahead of the first writer.
 /// Only when every writer is in `mk`'s block ahead of it, no operation
@@ -1621,39 +1656,102 @@ fn try_forward_sret(
             .collect();
         if !dmarks.is_empty() {
             let wset: FxHashSet<Ptr<Operation>> = writers.iter().map(|&(w, _, _)| w).collect();
-            let mut stack: Vec<(Ptr<BasicBlock>, Option<Ptr<Operation>>)> = Vec::new();
-            for c in std::iter::once(m).chain(readers.iter().map(|r| r.0)) {
-                if let Some(cb) = c.deref(ctx).get_parent_block() {
-                    stack.push((cb, Some(c)));
-                }
+            // Whole-slot lifetime markers on `tmp` (`llvm.lifetime.start` /
+            // `llvm.lifetime.end` covering `[0, n)`). In the original IR,
+            // crossing one of these renders every byte of `tmp` poison/undef,
+            // so no write to `tmp` before it can supply a defined byte to any
+            // consumer after it. Note: we NEVER stop at `m` or `dst` markers
+            // (a loop-carried write to `tmp` without `lifetime.start(tmp)`
+            // stays live in `tmp` across `m` and `lifetime.end(dst)`).
+            let tmarks: FxHashSet<Ptr<Operation>> = marks
+                .iter()
+                .copied()
+                .filter(|&o| {
+                    let od = o.deref(ctx);
+                    od.get_num_operands() < 2
+                        || const_int(ctx, st, od.get_operand(ctx, 0))
+                            .is_some_and(|sz| sz < 0 || (sz as u64) >= n)
+                })
+                .collect();
+            // Partition `[0, n)` into atomic byte pieces at all writer range
+            // endpoints (same bitset model as the dst-interference scan).
+            // Fall back to a single 1-bit piece (cutting only at full-range
+            // must-writers) if `bounds.len() > 65`.
+            let mut bounds: Vec<u64> = vec![0, n];
+            for &(_, lo, hi) in &writers {
+                bounds.extend([lo, hi]);
             }
-            let mut seen: FxHashSet<(Ptr<BasicBlock>, Option<Ptr<Operation>>)> =
-                FxHashSet::default();
-            let mut steps = 0usize;
-            // Markers met on the way back from a consumer; `over`: the
-            // scan ran out of budget and may have missed some.
-            let mut hits: Vec<Ptr<Operation>> = Vec::new();
-            let mut over = false;
-            // One lookup per op: `true` for a `dst` marker, `false` for a
-            // writer that alone covers all of `[0, n)`. Partial writers must
-            // NOT cut the scan: an earlier writer to other bytes may sit
-            // ahead of a `dst` marker (`syn::pat::parsing::multi_pat_impl`:
-            // `^entry` stores bytes `[56, 64)`, `^tail` starts `dst`'s
-            // lifetime and writes `[0, 56)` before copying `[0, 64)`).
-            let mut stop: FxHashMap<Ptr<Operation>, bool> = FxHashMap::default();
+            bounds.sort_unstable();
+            bounds.dedup();
+            let exact_pieces = bounds.len() <= 65;
+            let pieces = |lo: u64, hi: u64, overlap: bool| -> u64 {
+                if !exact_pieces {
+                    return if overlap || (lo == 0 && hi >= n) { 1 } else { 0 };
+                }
+                let mut k = 0u64;
+                for (i, w) in bounds.windows(2).enumerate() {
+                    let inside = if overlap {
+                        w[0] < hi && lo < w[1]
+                    } else {
+                        lo <= w[0] && w[1] <= hi
+                    };
+                    if inside {
+                        k |= 1u64 << i;
+                    }
+                }
+                k
+            };
+            // `must_wmask`: pieces unconditionally overwritten by a direct
+            // (non-phi-merged) write to `src`, safe to clear from `left` in
+            // `'scan`. `may_wmask`: pieces any writer in `writers` may write,
+            // checked against uncovered pieces `need` in `'wcheck`.
+            let mut must_wmask: FxHashMap<Ptr<Operation>, u64> = FxHashMap::default();
+            let mut may_wmask: FxHashMap<Ptr<Operation>, u64> = FxHashMap::default();
             for &(w, lo, hi) in &writers {
-                if lo == 0 && hi >= n {
-                    stop.insert(w, false);
+                let ov = pieces(lo, hi, true);
+                if ov != 0 {
+                    *may_wmask.entry(w).or_default() |= ov;
+                }
+                if direct_tmp_write(ctx, st, src, w) {
+                    let cov = pieces(lo, hi, false);
+                    if cov != 0 {
+                        *must_wmask.entry(w).or_default() |= cov;
+                    }
                 }
             }
-            for &d in &dmarks {
-                stop.insert(d, true);
+            let mut stack: Vec<(Ptr<BasicBlock>, Option<Ptr<Operation>>, u64)> = Vec::new();
+            if let Some(mb) = m.deref(ctx).get_parent_block() {
+                let k = pieces(0, n, true);
+                if k != 0 {
+                    stack.push((mb, Some(m), k));
+                }
             }
+            for &(r, ro, rh) in &readers {
+                if let Some(rb) = r.deref(ctx).get_parent_block() {
+                    let k = pieces(ro, rh, true);
+                    if k != 0 {
+                        stack.push((rb, Some(r), k));
+                    }
+                }
+            }
+            // Linear per-bit dedup: each `(block, upto)` processes every
+            // piece bit at most once.
+            let mut seen_bits: FxHashMap<(Ptr<BasicBlock>, Option<Ptr<Operation>>), u64> =
+                FxHashMap::default();
+            let mut steps = 0usize;
+            // Markers met on the way back from a consumer with uncovered
+            // byte pieces (`hit_need[h] != 0`); `over`: scan ran out of budget.
+            let mut hits: Vec<Ptr<Operation>> = Vec::new();
+            let mut hit_need: FxHashMap<Ptr<Operation>, u64> = FxHashMap::default();
+            let mut over = false;
             let mut ops: Vec<Ptr<Operation>> = Vec::new();
-            'scan: while let Some((b, upto)) = stack.pop() {
-                if !seen.insert((b, upto)) {
+            'scan: while let Some((b, upto, req)) = stack.pop() {
+                let ent = seen_bits.entry((b, upto)).or_insert(0);
+                let mut left = req & !*ent;
+                if left == 0 {
                     continue;
                 }
+                *ent |= left;
                 ops.clear();
                 b.deref(ctx).extend_vec(ctx, &mut ops);
                 let end = upto
@@ -1666,27 +1764,46 @@ fn try_forward_sret(
                         over = true;
                         break 'scan;
                     }
-                    if let Some(&mark) = stop.get(&o) {
-                        if mark && !hits.contains(&o) {
-                            hits.push(o);
-                        }
+                    if dmarks.contains(&o) {
+                        hit_need
+                            .entry(o)
+                            .and_modify(|m| *m |= left)
+                            .or_insert_with(|| {
+                                hits.push(o);
+                                left
+                            });
                         cut = true;
                         break;
                     }
+                    if tmarks.contains(&o) {
+                        cut = true;
+                        break;
+                    }
+                    if let Some(&k) = must_wmask.get(&o) {
+                        left &= !k;
+                        if left == 0 {
+                            cut = true;
+                            break;
+                        }
+                    }
                 }
                 if !cut {
-                    stack.extend(b.preds(ctx).into_iter().map(|p| (p, None)));
+                    stack.extend(b.preds(ctx).into_iter().map(|p| (p, None, left)));
                 }
             }
-            // Filter out markers that no writer can actually reach (e.g.
-            // `lifetime.start(dst); w_part1; w_part2; copy` outside a loop),
-            // so skipping partial writers above does not drop valid bounds.
+            // Filter out markers that no writer overlapping the marker's
+            // uncovered pieces `need` can actually reach along a `tmp`-live
+            // path (stopping only at `tmarks`, never at `m` or `dmarks`).
             if !over && !hits.is_empty() {
                 let mut wstack: Vec<(Ptr<BasicBlock>, Option<Ptr<Operation>>)> = Vec::new();
                 let mut wseen: FxHashSet<(Ptr<BasicBlock>, Option<Ptr<Operation>>)> =
                     FxHashSet::default();
                 let mut true_hits: Vec<Ptr<Operation>> = Vec::new();
                 'wcheck: for h in hits {
+                    let need = hit_need.get(&h).copied().unwrap_or(0);
+                    if need == 0 {
+                        continue;
+                    }
                     wstack.clear();
                     wseen.clear();
                     if let Some(hb) = h.deref(ctx).get_parent_block() {
@@ -1702,21 +1819,28 @@ fn try_forward_sret(
                         let end = upto
                             .and_then(|u| ops.iter().position(|&o| o == u))
                             .unwrap_or(ops.len());
+                        let mut wcut = false;
                         for &o in ops[..end].iter().rev() {
                             steps += 1;
                             if steps > 8192 {
                                 over = true;
                                 break 'wcheck;
                             }
-                            if wset.contains(&o) {
+                            if may_wmask.get(&o).is_some_and(|&k| (k & need) != 0) {
                                 reached = true;
+                                break;
+                            }
+                            if tmarks.contains(&o) {
+                                wcut = true;
                                 break;
                             }
                         }
                         if reached {
                             break;
                         }
-                        wstack.extend(b.preds(ctx).into_iter().map(|p| (p, None)));
+                        if !wcut {
+                            wstack.extend(b.preds(ctx).into_iter().map(|p| (p, None)));
+                        }
                     }
                     if reached {
                         true_hits.push(h);
@@ -4057,6 +4181,62 @@ mod tests {
         ));
         TEST_MOVEMARK.with(|c| c.set(None));
         assert_eq!(n, 1, "dst's lifetime.start ahead of all partial writers was dropped");
+    }
+
+    /// Loop-scoped partial writers covering all `[0, 8)` bytes after
+    /// `lifetime.start(dst)` (the `ruzstd` `MatchGenerator::next_sequence`
+    /// `Zip<ChunksExact<8>, ChunksExact<8>>` shape): every byte copied by
+    /// `m` is unconditionally written after `lifetime.start(dst)` before `m`,
+    /// so no write from a prior iteration crosses `lifetime.start(dst)` and
+    /// the marker must be preserved.
+    #[test]
+    fn dst_marker_before_loop_partial_writers_full_cover_kept() {
+        TEST_MOVEMARK.with(|c| c.set(Some(false)));
+        let n = dst_markers_after_forward(&format!(
+            "            four = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;\n            v32 = llvm.constant <builtin.integer <7: i32>> : builtin.integer i32;\n            cond = llvm.constant <builtin.integer <1: i1>> : builtin.integer i1;\n            llvm.br ^loop()\n          ^loop():\n{LT}            llvm.store *tmp <- v32;\n            p4 = llvm.gep <builtin.integer i8> (tmp, four)[OperandIdx(1)] : llvm.ptr (0);\n            llvm.store *p4 <- v32;\n{MC}            r_lp = llvm.load dst : builtin.integer i64;\n            llvm.cond_br if cond ^loop() else ^exit()\n          ^exit():\n"
+        ));
+        TEST_MOVEMARK.with(|c| c.set(None));
+        assert_eq!(
+            n, 1,
+            "loop-scoped dst lifetime.start ahead of full-covering partial writers was dropped"
+        );
+    }
+
+    /// Loop-scoped partial write with unwritten padding `[4, 8)` and
+    /// `lifetime.start(tmp)` killing prior-iteration writes to `tmp`:
+    /// no prior-iteration write can cross `lifetime.start(tmp)` into
+    /// `lifetime.start(dst)`, and `[0, 4)` does not overlap uncovered `[4, 8)`.
+    #[test]
+    fn dst_marker_in_loop_with_tmp_lifetime_start_kept() {
+        let lt_tmp = LT.replace("lt = ", "lt_tmp = ").replace("(eight, dst)", "(eight, tmp)");
+        TEST_MOVEMARK.with(|c| c.set(Some(false)));
+        let n = dst_markers_after_forward(&format!(
+            "            v32 = llvm.constant <builtin.integer <7: i32>> : builtin.integer i32;\n            cond = llvm.constant <builtin.integer <1: i1>> : builtin.integer i1;\n            llvm.br ^loop()\n          ^loop():\n{lt_tmp}{LT}            llvm.store *tmp <- v32;\n{MC}            r_lp = llvm.load dst : builtin.integer i64;\n            llvm.cond_br if cond ^loop() else ^exit()\n          ^exit():\n"
+        ));
+        TEST_MOVEMARK.with(|c| c.set(None));
+        assert_eq!(
+            n, 1,
+            "dst lifetime.start behind lifetime.start(tmp) in a loop with padding was dropped"
+        );
+    }
+
+    /// Adversarial soundness case: a loop with NO `lifetime.start(tmp)`
+    /// conditionally writes `tmp[4..8]` on some iterations and always writes
+    /// `tmp[0..4]` before copying `[0, 8)` to `dst`. On iterations skipping
+    /// the `[4, 8)` write, `tmp[4..8]` carries across the loop back-edge and
+    /// across `lifetime.start(dst)` into `m`, so `dst`'s marker MUST be
+    /// dropped (we must NOT cut `'wcheck` at `m` or `lifetime.end(dst)`).
+    #[test]
+    fn dst_marker_in_loop_carried_partial_write_dropped() {
+        TEST_MOVEMARK.with(|c| c.set(Some(false)));
+        let n = dst_markers_after_forward(&format!(
+            "            four = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;\n            v32 = llvm.constant <builtin.integer <7: i32>> : builtin.integer i32;\n            cond = llvm.constant <builtin.integer <1: i1>> : builtin.integer i1;\n            llvm.br ^loop()\n          ^loop():\n{LT}            llvm.cond_br if cond ^write_hi() else ^write_lo()\n          ^write_hi():\n            p4 = llvm.gep <builtin.integer i8> (tmp, four)[OperandIdx(1)] : llvm.ptr (0);\n            llvm.store *p4 <- v32;\n            llvm.br ^write_lo()\n          ^write_lo():\n            llvm.store *tmp <- v32;\n{MC}            llvm.cond_br if cond ^loop() else ^exit()\n          ^exit():\n"
+        ));
+        TEST_MOVEMARK.with(|c| c.set(None));
+        assert_eq!(
+            n, 0,
+            "loop-carried partial write across dst lifetime.start must drop dst's marker"
+        );
     }
 
     // ---- `PLIRON_MEMCPYOPT_NOALIASDST`: the copy goes to `*p`, `p` a
