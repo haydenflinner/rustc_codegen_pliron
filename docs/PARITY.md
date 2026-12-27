@@ -174,6 +174,19 @@ rebuilt in the same harness for the comparison:
   `quicksort -5.53M` tying LLVM 21-for-21, `small_sort_general`/`sort8_stable -357k`,
   `from_unary -262k`; combined Wave 1+2 **`-12.34M`**, closing 66% of the
   original `+18.64M` gap), plus `csv -202k` and Heldout-8 `-5.7k` (`0.9982x`).
+  **Wave 6 (inliner cost-model precision audit,
+  [`history/2026-12-26-inliner-precision-audit.md`](history/2026-12-26-inliner-precision-audit.md))**:
+  `PLIRON_INLINE_TWOPASS_WARMLEAF` + `PLIRON_INLINE_TWOPASS_ZW_WARMOPS` fix two
+  Pass 1 vs Pass 2 raw-vs-lean/warm-ops mismatches on loop-body helpers with
+  zero extra IR walks, cutting **`-2,324,656` exact Ir** across x86-64 Heldout-8
+  to geomean **`0.9929x`** (unweighted sum **`0.9909x`**, `-3.54M` below LLVM;
+  `pulldown-cmark -1.43M` to **`1.0093x`**, `rust-protobuf -904k` to
+  **`0.9747x`** at `.text -84 B`, `rust-json -13k`, `rust-html-rewriter -5.6k`,
+  0 regressions > `+0.08%`) and **`-112` net Ir** across all 10 Popular crates
+  (0 regressions, `.text +0 B` on 7/10 crates, 18/18 checksums exact), while
+  closing the remaining `arrow` `from_unary` (`freeframe`), `pulldown-cmark`
+  big-frame, and `tokio` `poll` questions as documented register-pressure /
+  control-flow boundaries.
   Both aarch64 and x86-64 heldout-8 suites remain strictly below 1.000x LLVM parity.
 - **wasm kernels (`70e9a5f1`+`b475b154`)**: 16-kernel geomean **`0.914x`** single-layout
   (`0.937x` `--perturb=4`) — `contains_rng` closed `+13.7% -> +0.6%`

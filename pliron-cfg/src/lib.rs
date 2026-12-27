@@ -42,6 +42,36 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-26 (`docs/history/2026-12-26-inliner-precision-audit.md`):
+    // Two Pass 1 vs Pass 2 cost-model precision fixes in `inline.rs`
+    // (`twopass=2`):
+    // 1. `PLIRON_INLINE_TWOPASS_WARMLEAF`: re-evaluate `warm_leaf` loop-bonus
+    //    eligibility using the already-computed clean `lc.n` (zero extra IR
+    //    walks), rescuing warm-call-sparse loop helpers whose raw MIR
+    //    alloca/lifetime/br scaffolding exceeded Pass 1's raw `nwarm_ops` /
+    //    `fanin` check (`scan_containers` 581->295, `scan_code_fence`
+    //    991->182). Non-loop `fanin` and `freeframe` guards remain unchanged.
+    // 2. `PLIRON_INLINE_TWOPASS_ZW_WARMOPS`: check `ci.nwarm_ops <= limit`
+    //    instead of raw `ci.n <= limit` for `twopass_zero_warm` so dead
+    //    `noreturn` panic-block ops do not disqualify zero-warm-call leaves
+    //    (`FirstPass::pop`: `n=344`, `nwarm_ops=312`) from waiving `CALL_OP_W`
+    //    on cold panic calls.
+    // Paired x86-64 exact-callgrind 18/18 sweep (18/18 checksums/stdouts exact):
+    // - Heldout-8: `-2,324,656` net Ir, geomean `0.9982x -> 0.9929x`, `.text`
+    //   `+25.3 KB`, 0 regressions > `+0.08%` (`pulldown-cmark` `-1,430,555` /
+    //   `-2.80%` to `1.0093x`, `rust-protobuf` `-903,952` / `-1.31%` to
+    //   `0.9747x` with `.text -84 B`, `rust-json -13k`, `rust-html-rewriter
+    //   -5.6k`, `blake3-scalar`/`rust-compression`/`regex` flat, `blind-sig
+    //   +25.7k` / `+0.08%`).
+    // - Popular-10: `-112` net Ir, 0 regressions (`ripgrep -1.3k`, `tokio -21`,
+    //   `rayon -1`, `httparse`/`sha2`/`zstd`/`csv`/`image`/`arrow` exact `+0`,
+    //   `blake3 +1.2k` / `+0.00%`; `.text +0 B` on 7/10 crates).
+    // - `syn` SIZ unchanged (`0.71x -> 0.71x`).
+    // Test: `twopass_warmleaf_and_zw_warmops_rescue_scaffolded_loop_leaf`.
+    // Off switches: `PLIRON_INLINE_TWOPASS_WARMLEAF=0`,
+    // `PLIRON_INLINE_TWOPASS_ZW_WARMOPS=0`.
+    "PLIRON_INLINE_TWOPASS_WARMLEAF",
+    "PLIRON_INLINE_TWOPASS_ZW_WARMOPS",
     // 2026-12-26 (`docs/history/2026-12-26-html-rewriter-x64-sweep.md`):
     // x86-64 heldout (6 det.) + popular (10/10) exact-callgrind sweep (119/119
     // OK, `csv` `visit_map` exact 0 across all 7 sides):
