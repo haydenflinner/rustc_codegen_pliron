@@ -8383,7 +8383,7 @@ impl Context {
         }
     }
 
-    /// PLIRON (`PLIRON_DERIVED_LOOPPARAM=1`, opt-in): at a loop header `h`,
+    /// PLIRON (`PLIRON_DERIVED_LOOPPARAM`, default on, `=0` off): at a loop header `h`,
     /// if block parameter `j` equals `base + (param_i << shift)` (`shift` in
     /// `0..=4`, `base` loop-invariant) on every incoming edge — including an
     /// entry edge passing `arg_i = 0, arg_j = base` — and `p_j` is only used
@@ -8406,7 +8406,7 @@ impl Context {
 
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| {
-            std::env::var_os("PLIRON_DERIVED_LOOPPARAM").is_some_and(|v| v == "1")
+            std::env::var("PLIRON_DERIVED_LOOPPARAM").as_deref() != Ok("0")
         }) {
             return;
         }
@@ -8767,7 +8767,7 @@ impl Context {
         }
     }
 
-    /// PLIRON (`PLIRON_X64_SELADD_IMM=1`, opt-in, x86-64 only): rewrite
+    /// PLIRON (`PLIRON_X64_SELADD_IMM`, default on, `=0` off, x86-64 only): rewrite
     /// `iadd(p, select(cond, k, 0))` (single-use `select`, `k` a nonzero
     /// `simm32` constant, either arm order) into `select(cond, iadd(p, k), p)`.
     /// Avoids materializing `0` + loading `k` from a RIP-relative constant pool
@@ -8784,7 +8784,7 @@ impl Context {
         }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| {
-            std::env::var_os("PLIRON_X64_SELADD_IMM").is_some_and(|v| v == "1")
+            std::env::var("PLIRON_X64_SELADD_IMM").as_deref() != Ok("0")
         }) {
             return;
         }
@@ -8879,7 +8879,7 @@ impl Context {
         self.func.dfg.resolve_all_aliases();
     }
 
-    /// PLIRON (`PLIRON_BOOL_NE_XOR=1`, opt-in): rewrite `icmp.i8 ne a, b`
+    /// PLIRON (`PLIRON_BOOL_NE_XOR`, default on, `=0` off): rewrite `icmp.i8 ne a, b`
     /// into `bxor.i8 a, b` when both `a` and `b` are provably `{0, 1}`
     /// (non-constant) booleans (from `icmp`/`fcmp`/`band(_, 1)`) and the
     /// result is materialized as a value rather than consumed exclusively by
@@ -8892,7 +8892,7 @@ impl Context {
 
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| {
-            std::env::var_os("PLIRON_BOOL_NE_XOR").is_some_and(|v| v == "1")
+            std::env::var("PLIRON_BOOL_NE_XOR").as_deref() != Ok("0")
         }) {
             return;
         }

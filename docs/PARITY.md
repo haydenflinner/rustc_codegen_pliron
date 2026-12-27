@@ -165,8 +165,16 @@ rebuilt in the same harness for the comparison:
   `image -1.08M`), and x86-64 heldout-8 further down to **`0.9960x`** (`-1.15M`:
   `rust-json -652k` to `0.9570x`, `rust-compression -206k` to `0.9656x`,
   `rust-protobuf -118k` to `0.9870x`, `blind-sig -114k` to `1.0303x`,
-  `pulldown-cmark -70k` to `1.0372x`). Both aarch64 and
-  x86-64 heldout-8 suites are now strictly below 1.000x LLVM parity.
+  `pulldown-cmark -70k` to `1.0372x`). **Wave 5b (`arrow` x86-64 Wave 2,
+  [`history/2026-12-26-arrow-x64-wave2.md`](history/2026-12-26-arrow-x64-wave2.md))**:
+  `PLIRON_DERIVED_LOOPPARAM` + `PLIRON_X64_SELADD_IMM` + `PLIRON_BOOL_NE_XOR`
+  cut another **`-6.35M`** exact Ir across 18/18 paired x86-64 programs at
+  `f8d3aaf5` (0 regressions > `+0.003%`, 18/18 checksums/stdouts exact), taking
+  `arrow` x86-64 from `1.0636x` to **`1.0322x`** vs board LLVM (`-6.14M`:
+  `quicksort -5.53M` tying LLVM 21-for-21, `small_sort_general`/`sort8_stable -357k`,
+  `from_unary -262k`; combined Wave 1+2 **`-12.34M`**, closing 66% of the
+  original `+18.64M` gap), plus `csv -202k` and Heldout-8 `-5.7k` (`0.9982x`).
+  Both aarch64 and x86-64 heldout-8 suites remain strictly below 1.000x LLVM parity.
 - **wasm kernels (`70e9a5f1`+`b475b154`)**: 16-kernel geomean **`0.914x`** single-layout
   (`0.937x` `--perturb=4`) — `contains_rng` closed `+13.7% -> +0.6%`
   (`PLIRON_PUNROLL_BASEINV`), `strwork` improved to `+6.5%` (`PLIRON_INLINE_WASM_LEAF`;
@@ -877,7 +885,7 @@ column; instructions take the minimum over rounds.
 | blake3 (`pure`) | 1.009x | 1.041x | 1.011x (**1.0102x**◩; x86-64: **1.0354x**◪) |
 | ruzstd (zstd slot) | 1.127x (**0.965x**☆) | 1.076x (**0.960x**☆) | 1.137x (1.130x at `e3c71e43`, 1.125x♭, 1.121x♭, 1.123x♭, 1.123x‡‡, 0.9774x☆, 1.0397x◩, **0.9390x**◪; x86-64: 1.0277x⊞ -> 1.0357x -> **0.9859x**◪) |
 | image (png) | 1.106x (1.033x\*, 1.000x\*\*, 0.986x\*\*\*, 0.982x\*\*\*\*, 0.979x†, 0.979x‡, 0.974x§, 0.949x¶, **0.920x**☆) | 1.182x (1.071x\*, 1.034x\*\*\*, 1.027x\*\*\*\*, 1.020x†, 0.976x‡, **0.943x**☆, see §, ¶) | **1.045x** (1.026x\*, 0.992x\*\*, 0.980x\*\*\*, 0.976x\*\*\*\*, 0.974x†, 0.972x‡, 0.968x§, 0.942x¶, 0.963x‖, 0.950x‡‡, 0.9171x☆, **0.9322x**◪ [`0.9177x` at `DROPLIM=64`]; x86-64: 1.1771x⊞ -> **1.1409x**◪) |
-| arrow (polars slot) | 1.355x (1.132x⋄, **1.058x**❖) | 1.010x (0.942x⋄, **0.905x**❖) | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, 1.267x‖, 1.175x⋄, 1.095x⋄, 1.091x‡‡, 1.0325x❖, 1.0318x◩, **1.0056x**◪; x86-64: 1.0953x⊞ -> 1.0647x⊠ -> **1.0620x**◪) |
+| arrow (polars slot) | 1.355x (1.132x⋄, **1.058x**❖) | 1.010x (0.942x⋄, **0.905x**❖) | 1.311x (1.308x at `6e3202ec`, 1.300x♯, 1.298x♭, 1.267x‖, 1.175x⋄, 1.095x⋄, 1.091x‡‡, 1.0325x❖, 1.0318x◩, **1.0056x**◪; x86-64: 1.0953x⊞ -> 1.0647x⊠ -> 1.0620x◪ -> **1.0322x**⊠) |
 | csv | 1.093x | 0.984x | 1.097x (1.036x‡‡, **1.0276x**◩; x86-64: **1.0296x**◪) |
 | sha2 | 1.511x (**1.013x**★) | 1.016x (1.021x★, wall **0.970x**★) | 1.250x (0.9849x★, **0.9864x**◩; x86-64: **0.9953x**◪) |
 | httparse | 1.173x (**1.016x**✦) | 0.943x (**0.768x**✦) | 1.187x (1.028x✦, **1.0161x**◩; x86-64: **1.0114x**◪) |
@@ -891,7 +899,7 @@ column; instructions take the minimum over rounds.
 
 ▣ **`tokio` x86-64 Wave 3 (`2026-12-26`, `big-vps`, exact callgrind `2x - 1x`; [`history/2026-12-26-tokio-x64-wave3.md`](history/2026-12-26-tokio-x64-wave3.md))**: 9 general passes default-on (`PLIRON_UNINITCOPY_EARLY`, `PLIRON_SLOT_SPLITBYTE`, `PLIRON_EDGEARG_EQ`, `PLIRON_DSE_COV_MERGE`, `PLIRON_X64_CAS_FLAGS`, `PLIRON_X64_ATOMIC_SUB_IMM`, `PLIRON_X64_ATOMFREE`, `PLIRON_X64_ATOMIC_AMODE`, `PLIRON_SHRINKWRAP_PREHEAD`) drop `popular-tokio` from `286,401,168` (`1.1436x`) to **`267,021,169` (`1.0644x`, `-19.38M`, `-6.77%`)**, with collateral wins on `rayon` (`-0.30%`), `image` (`-0.07%`), `blake3`/`sha2`/`httparse`, and flat across the rest of popular-10 (max `+0.04%` on `csv`, 10/10 checksums exact; popular-10 x86-64 geomean `1.0512x` -> **`~1.043x`**).
 
-⊠ **2026-12-26 `arrow` x86-64 greenfield attribution & fixes ([`history/2026-12-26-arrow-x64.md`](history/2026-12-26-arrow-x64.md))**: `PLIRON_ELABKEEP_EXACT` (cross-target default-on) + `PLIRON_EXIT_OFFPARAM` + `PLIRON_X64_TWOADDR_DEFBLK` cut `arrow` x86-64 by **`-5.95M`** (`214.31M -> 208.36M`, `1.0951x -> 1.0647x` vs board LLVM, 0 function regressions; `searcher_kind_avx2 -4.12M`, `quicksort -1.83M`), with **`-6.72M`** collateral across Popular-9 (`ripgrep -5.69M`, `image -1.08M`, 9/9 chk=OK, max `+0.01%`) and **`-1.15M`** across x86-64 Heldout-8 (geomean **`0.9990x -> 0.9960x`**, 8/8 stdout exact). Remaining `arrow` x86-64 gap is documented by genus (`quicksort` carry/unfolded-cmp/`small_sort_general`, `from_unary` EH/6-callee-saved GPR spilling, `length_impl` 5.86x dual-exit vectorization boundary, `searcher_kind_avx2` unrotated `jmp` handed to `helium-hd`).
+⊠ **2026-12-26 `arrow` x86-64 greenfield attribution & fixes (Wave 1 [`history/2026-12-26-arrow-x64.md`](history/2026-12-26-arrow-x64.md), Wave 2 [`history/2026-12-26-arrow-x64-wave2.md`](history/2026-12-26-arrow-x64-wave2.md))**: Wave 1 (`PLIRON_ELABKEEP_EXACT` cross-target + `PLIRON_EXIT_OFFPARAM` + `PLIRON_X64_TWOADDR_DEFBLK`) cut `arrow` x86-64 by `-5.95M` (`214.31M -> 208.36M`, `1.0951x -> 1.0647x`), Popular-9 `-6.72M` (`ripgrep -5.69M`, `image -1.08M`), and Heldout-8 `-1.15M` (`0.9960x`). Wave 2 (`PLIRON_DERIVED_LOOPPARAM` + `PLIRON_X64_SELADD_IMM` + `PLIRON_BOOL_NE_XOR`) cut another **`-6.14M`** on `arrow` (`208.13M -> 201.99M`, **`1.0322x`** vs board LLVM; `quicksort -5.53M` tying LLVM 21-for-21, `small_sort_general`/`sort8_stable -357k`, `from_unary -262k`) plus `csv -202k` and Heldout-8 `-5.7k` (`-6.35M` total across paired 18/18 at `f8d3aaf5`, 0 regressions > `+0.003%`, 18/18 exact). Remaining `arrow` x86-64 gap is documented by genus (`from_unary` inliner + regalloc2 call-split boundary, `length_impl`/`min-max`/`cast`/`count_set_bits` structural vectorization boundaries, `searcher_kind_avx2` unrotated `jmp` handed to `helium-hd`).
 
 Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
 (1.082x), exact **1.142x** (1.177x). Only image's code moved (exact
