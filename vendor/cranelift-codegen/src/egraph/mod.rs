@@ -1007,6 +1007,24 @@ impl<'a> EgraphPass<'a> {
             sib_clone.resize(nvals);
             let mut sub_cost: SecondaryMap<Value, u8> = SecondaryMap::with_default(0);
             sub_cost.resize(nvals);
+            // For `sib_mode == 4` (`=imul`), track the unique int-mul inst id
+            // (`0` = none, `1..u32::MAX` = single distinct mul, `u32::MAX` = div
+            // or >= 2 distinct muls) so a single `imul` reused across a DAG
+            // (e.g. `select((y & 3) != 0, acc + y, acc)` in `rayon`) is not
+            // double-counted as cost 2.
+            let mut sub_mul: SecondaryMap<Value, u32> = SecondaryMap::with_default(0);
+            if sib_mode == 4 {
+                sub_mul.resize(nvals);
+            }
+            let merge_mul = |a: u32, b: u32| -> u32 {
+                if a == 0 {
+                    b
+                } else if b == 0 || a == b {
+                    a
+                } else {
+                    u32::MAX
+                }
+            };
 
             let mut order: Vec<Block> = Vec::new();
             for block in EgraphBlockIter::new(self.domtree) {
@@ -1018,6 +1036,29 @@ impl<'a> EgraphPass<'a> {
                 for inst in self.func.layout.block_insts(block) {
                     if is_pure_for_egraph(self.func, inst) {
                         let op = self.func.dfg.insts[inst].opcode();
+                        if sib_mode == 4 {
+                            let mut m = match op {
+                                Opcode::Udiv | Opcode::Sdiv => u32::MAX,
+                                Opcode::Imul | Opcode::Umulhi | Opcode::Smulhi => {
+                                    inst.as_u32().saturating_add(1).min(u32::MAX - 1)
+                                }
+                                _ => 0,
+                            };
+                            for v in self.func.dfg.inst_values(inst) {
+                                let v = self.func.dfg.resolve_aliases(v);
+                                if let ValueDef::Result(di, _) = self.func.dfg.value_def(v)
+                                    && let Some(db) = self.func.layout.inst_block(di)
+                                    && self.loop_analysis.innermost_loop(db) == blk_lp
+                                {
+                                    m = merge_mul(m, sub_mul[v]);
+                                }
+                            }
+                            let c = if m == u32::MAX { 2 } else { 0 };
+                            for &r in self.func.dfg.inst_results(inst) {
+                                sub_mul[r] = m;
+                                sub_cost[r] = c;
+                            }
+                        } else {
                         let self_cost: u8 = if sib_mode == 3 {
                             match op {
                                 Opcode::Fdiv | Opcode::Udiv | Opcode::Sdiv | Opcode::Sqrt => 2,
@@ -1063,6 +1104,7 @@ impl<'a> EgraphPass<'a> {
                         }
                         for &r in self.func.dfg.inst_results(inst) {
                             sub_cost[r] = c;
+                        }
                         }
                     }
                     for v in self.func.dfg.inst_values(inst) {

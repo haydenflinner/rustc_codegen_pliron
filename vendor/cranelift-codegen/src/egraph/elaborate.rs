@@ -191,13 +191,15 @@ pub(crate) fn keep_sym_inst(func: &Function, inst: Inst) -> bool {
 /// `=1` keeps non-trivial subtrees (cost >= 2 or expensive ops like `imul`);
 /// `=all` keeps all non-remat multi-sibling pure ops;
 /// `=mul` keeps only subtrees containing >= 2 mul/fma ops or a div/sqrt
-/// (so cheap adds/shifts/loads aren't pinned across sibling branches).
+/// (so cheap adds/shifts/loads aren't pinned across sibling branches);
+/// `=imul` is the integer-only variant of `=mul` (excludes float `fmul`/`fma`/`fdiv`/`sqrt`).
 pub(crate) fn elab_keep_sib_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("PLIRON_ELABKEEP_SIB").as_deref() {
         Ok("1") => 1,
         Ok("all") => 2,
         Ok("mul") => 3,
+        Ok("imul") => 4,
         _ => 0,
     })
 }

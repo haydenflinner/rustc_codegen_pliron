@@ -135,6 +135,16 @@ fn slp_widen2_on() -> bool {
     pliron_cfg::env_is("PLIRON_SLP_WIDEN2", "1")
 }
 
+/// `PLIRON_SLP_FPROMOTE` (opt-in): pack 4 adjacent `fpromote.f32(load.f16)`
+/// lanes into `load.f16x4` + `fvpromote_f16.f32x4` (`fcvtl.4s, .4h` on
+/// AArch64 NEON). Targets mixed-precision `f16 -> f32` matmul inner loops
+/// (`matmul_entry_lhs_f16`).
+fn slp_fpromote_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SLP_FPROMOTE", "1"));
+    *ON
+}
+
 /// Shift opcodes whose vector form takes `(vec, scalar_shift_amt)`.
 fn is_shift(op: Opcode) -> bool {
     matches!(op, Opcode::Ishl | Opcode::Ushr | Opcode::Sshr)
@@ -239,6 +249,13 @@ enum Pack {
     /// taken apart by shifts, masks and truncations): `scalar_to_vector`,
     /// two `uwiden_low`s and one vector `fcvt_from_uint`.
     WordBytesF32 { word: Value },
+    /// `PLIRON_SLP_FPROMOTE`: 4 adjacent `fpromote.f32(load.f16)` lanes emitted
+    /// as `load.f16x4` + `fvpromote_f16.f32x4` (`fcvtl.4s, .4h`).
+    FpromoteF16 {
+        base: Value,
+        off: i64,
+        flags: MemFlagsData,
+    },
     /// Lanes are isomorphic insts of `op`. `row` indexes the xpack member
     /// table so extracts can find each pair's emitted vector.
     Op {
@@ -450,6 +467,8 @@ struct Ctx<'a> {
     acc_params: Option<&'a [Value]>,
     /// True when 64-bit vector `icmp` is cheap (AArch64 or x86-64 with SSE4.2+).
     cmp64: bool,
+    /// True when `fpromote.f32(load.f16)` vectorization (`fvpromote_f16`) is allowed.
+    allow_fpromote_f16: bool,
     /// Set when `Pack::AccParam` matched at least once while packing.
     used_acc_param: bool,
     /// Linear DAG memo `(column_vals, vt, id)` for `acc_sel` so shared loads /
@@ -578,6 +597,10 @@ impl Ctx<'_> {
             .or_else(|| {
                 reset(self);
                 self.pack_word_bytes_f32(&vals)
+            })
+            .or_else(|| {
+                reset(self);
+                self.pack_fpromote_f16(&vals)
             })
             .or_else(|| {
                 reset(self);
@@ -1440,6 +1463,41 @@ impl Ctx<'_> {
             off: imm,
             flags: flags?,
         })
+    }
+
+    /// `PLIRON_SLP_FPROMOTE`: pack 4 adjacent `fpromote.f32(load.f16)` lanes
+    /// into a single `load.f16x4` + `fvpromote_f16.f32x4`.
+    fn pack_fpromote_f16(&mut self, vals: &[Value]) -> Option<Pack> {
+        use cranelift_codegen::ir::types;
+        if !self.allow_fpromote_f16 || !slp_fpromote_on() || vals.len() != 4 {
+            return None;
+        }
+        let mut fp_insts = SmallVec::<[Inst; 4]>::new();
+        let mut args = SmallVec::<[Value; 4]>::new();
+        for &v in vals {
+            if self.func.dfg.value_type(v) != types::F32 {
+                return None;
+            }
+            let (inst, _) = self.inst_in_block(v)?;
+            let InstructionData::Unary {
+                opcode: Opcode::Fpromote,
+                arg,
+            } = self.func.dfg.insts[inst]
+            else {
+                return None;
+            };
+            let arg = self.func.dfg.resolve_aliases(arg);
+            if self.func.dfg.value_type(arg) != types::F16 {
+                return None;
+            }
+            fp_insts.push(inst);
+            args.push(arg);
+        }
+        let Some(Pack::Load { base, off, flags }) = self.pack_loads(&args) else {
+            return None;
+        };
+        self.tree.extend(fp_insts);
+        Some(Pack::FpromoteF16 { base, off, flags })
     }
 
     /// Find the highest-dominating `stack_addr` of `(ss, offset = 0)` with type
@@ -2574,6 +2632,7 @@ fn pack_ops_gathers(p: &Pack) -> (usize, usize) {
             (1 + oc + ot + of, gc + gt + gf)
         }
         Pack::AccParam | Pack::Ref(_) | Pack::ExtSplat { .. } => (0, 0),
+        Pack::FpromoteF16 { .. } => (1, 0),
         _ => (0, 0),
     }
 }
@@ -2855,6 +2914,16 @@ fn emit_pack_inner(
             hi = pos.ins().umin(hi, max);
             pos.ins().unarrow(lo, hi)
         }
+        &Pack::FpromoteF16 { base, off, flags } => {
+            use cranelift_codegen::ir::types;
+            let v = pos.ins().load(
+                types::F16X4,
+                wide_flags(flags),
+                base,
+                i32::try_from(off).expect("checked at pack time"),
+            );
+            pos.ins().fvpromote_f16(types::F32X4, v)
+        }
         Pack::Op { op, args, row } => {
             let vs: Vec<Value> = args
                 .iter()
@@ -3109,6 +3178,7 @@ fn try_block<'d>(
                                     slot_derived: FxHashMap::default(),
                                     acc_params: None,
                                     cmp64: false,
+                                    allow_fpromote_f16: false,
                                     used_acc_param: false,
                                     memo: None,
                                 }
@@ -3199,6 +3269,7 @@ fn try_block<'d>(
                                 slot_derived: FxHashMap::default(),
                                 acc_params: None,
                                 cmp64: false,
+                                allow_fpromote_f16: !x64,
                                 used_acc_param: false,
                                 memo: None,
                             }
@@ -5302,6 +5373,7 @@ impl X<'_> {
             Pack::FcvtU32x4ToU16x8 { .. } => (7, 0),
             Pack::U32ByteToU16x8 { .. } => (7, 0),
             Pack::WordBytesF32 { .. } => (5, 0),
+            Pack::FpromoteF16 { .. } => (2, 0),
             Pack::Gather(_) => (2, 0),
             Pack::Vec(_) | Pack::Scalar(_) | Pack::AccParam | Pack::Ref(_) => (0, 0),
             Pack::ExtSplat { .. } => (2, 0),
@@ -5682,7 +5754,8 @@ fn finish_plan(
             | Pack::Vec(v)
             | Pack::Load { base: v, .. }
             | Pack::Stride4U8ToU16 { base: v, .. }
-            | Pack::FcvtU32x4ToU16x8 { base: v, .. } => {
+            | Pack::FcvtU32x4ToU16x8 { base: v, .. }
+            | Pack::FpromoteF16 { base: v, .. } => {
                 if let Some(d) = x.def(*v) {
                     leaf_defs.insert(d);
                 }
@@ -6445,7 +6518,8 @@ fn pack_vals(p: &Pack, func: &Function, out: &mut FxHashSet<Value>) {
         Pack::VConst(_) | Pack::ConstScalar(_, _) => {}
         Pack::Load { base, .. }
         | Pack::Stride4U8ToU16 { base, .. }
-        | Pack::FcvtU32x4ToU16x8 { base, .. } => {
+        | Pack::FcvtU32x4ToU16x8 { base, .. }
+        | Pack::FpromoteF16 { base, .. } => {
             out.insert(func.dfg.resolve_aliases(*base));
         }
         Pack::Op { args, .. } => {
@@ -7395,6 +7469,7 @@ fn acc_plan(
                 slot_derived: FxHashMap::default(),
                 acc_params: is_sel.then_some(ps.as_slice()),
                 cmp64: cmp64 || (is_sel && acc_sel_cmp64_on()),
+                allow_fpromote_f16: false,
                 used_acc_param: false,
                 memo: is_sel.then(Vec::new),
             };
@@ -8873,6 +8948,7 @@ fn run_acc_partial_loop(
             slot_derived: FxHashMap::default(),
             acc_params: None,
             cmp64: false,
+            allow_fpromote_f16: false,
             used_acc_param: false,
             memo: None,
         };

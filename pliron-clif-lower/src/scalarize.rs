@@ -87,7 +87,14 @@ fn native_leafwise(ctx: &Context, op: Ptr<Operation>) -> bool {
                 && simd_leaves(ctx, t)
         })
         .count();
-    let ok = if bfv + hfv == 0 {
+    let scalar_vselect = crate::env_is("PLIRON_VSELECT_MASK", "1")
+        && Operation::get_op::<SelectOp>(op, ctx).is_some()
+        && vec_of(ctx, tys[0]).is_none()
+        && tys.len() >= 3
+        && vec_of(ctx, tys[1]).is_some();
+    let ok = if scalar_vselect {
+        true
+    } else if bfv + hfv == 0 {
         leafwise_kind(ctx, op)
     } else {
         (cast && bfv + hfv == 1) || (bfv == 0 && native_f16() && f16_native_arith(ctx, op))
@@ -956,9 +963,75 @@ pub fn vsplat_rewrite(ctx: &mut Context, func: Ptr<Operation>) {
     }
 }
 
+/// `PLIRON_VSELECT_MASK=1`: rewrite `select(splat(scalar_i1), x, y)` (emitted
+/// by LLVM/CubeCL as `insertelement(poison, c, 0)` + `shuffle_vector [0, 0, ...]`)
+/// to `select(scalar_i1, x, y)` so `native_leafwise` keeps the vector select
+/// intact for `opts/pliron.isle`'s broadcast-mask `band`/`bitselect` rule.
+fn peel_splat_bool_selects(ctx: &mut Context, func: Ptr<Operation>) {
+    if !crate::env_is("PLIRON_VSELECT_MASK", "1") {
+        return;
+    }
+    let mut todo = Vec::new();
+    let regions: Vec<_> = func.deref(ctx).regions(ctx).collect();
+    for r in regions {
+        for b in r.deref(ctx).iter(ctx) {
+            for op in b.deref(ctx).iter(ctx) {
+                if Operation::get_op::<SelectOp>(op, ctx).is_none() {
+                    continue;
+                }
+                let o = op.deref(ctx);
+                let c = o.get_operand(ctx, 0);
+                if vec_of(ctx, o.get_result(ctx, 0).get_type(ctx)).is_none()
+                    || vec_of(ctx, c.get_type(ctx)).is_none()
+                {
+                    continue;
+                }
+                let Some(sh_op) = c.defining_op() else {
+                    continue;
+                };
+                let Some(sh) = Operation::get_op::<ShuffleVectorOp>(sh_op, ctx) else {
+                    continue;
+                };
+                let Some(mask) = sh.get_attr_llvm_shuffle_vector_mask(ctx) else {
+                    continue;
+                };
+                if mask.0.is_empty() || !mask.0.iter().all(|&m| m == 0) {
+                    continue;
+                }
+                let ins_v = sh_op.deref(ctx).get_operand(ctx, 0);
+                let Some(ins_op) = ins_v.defining_op() else {
+                    continue;
+                };
+                if Operation::get_op::<InsertElementOp>(ins_op, ctx).is_none() {
+                    continue;
+                }
+                let idx_v = ins_op.deref(ctx).get_operand(ctx, 2);
+                if const_index(ctx, idx_v) != Some(0) {
+                    continue;
+                }
+                let scalar_c = ins_op.deref(ctx).get_operand(ctx, 1);
+                if vec_of(ctx, scalar_c.get_type(ctx)).is_some() {
+                    continue;
+                }
+                todo.push((op, scalar_c, sh_op, ins_op));
+            }
+        }
+    }
+    for (sel, scalar_c, sh_op, ins_op) in todo {
+        Operation::replace_operand(sel, ctx, 0, scalar_c);
+        if sh_op.deref(ctx).get_result(ctx, 0).num_uses(ctx) == 0 {
+            Operation::erase(sh_op, ctx);
+        }
+        if ins_op.deref(ctx).get_result(ctx, 0).num_uses(ctx) == 0 {
+            Operation::erase(ins_op, ctx);
+        }
+    }
+}
+
 pub fn run(ctx: &mut Context, func: Ptr<Operation>) {
     vsplat_rewrite(ctx, func);
     promote(ctx, func);
+    peel_splat_bool_selects(ctx, func);
     vselect_fuse(ctx, func);
     let mut todo = Vec::new();
     let mut shuffles = Vec::new();

@@ -9,8 +9,9 @@ pub use crate::ir::immediates::{Ieee16, Ieee32, Ieee64, Ieee128, Imm64, Offset32
 use crate::ir::instructions::InstructionFormat;
 pub use crate::ir::types::*;
 pub use crate::ir::{
-    AtomicRmwOp, Block, BlockCall, Constant, DynamicStackSlot, FuncRef, GlobalValue, Immediate,
-    InstructionData, JumpTable, MemFlagsData, Opcode, StackSlot, TrapCode, Type, Value,
+    AtomicRmwOp, Block, BlockCall, Constant, DynamicStackSlot, Endianness, FuncRef, GlobalValue,
+    Immediate, InstructionData, JumpTable, MemFlags, MemFlagsData, Opcode, StackSlot, TrapCode,
+    Type, Value,
 };
 use crate::isle_common_prelude_methods;
 use crate::machinst::isle::*;
@@ -743,6 +744,20 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
     fn pliron_bitmux_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("PLIRON_BITMUX").as_deref() != Ok("0"))
+    }
+
+    fn pliron_vselect_mask_on(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_VSELECT_MASK").as_deref() == Ok("1"))
+    }
+
+    fn pliron_memflags_le(&mut self) -> MemFlags {
+        self.ctx
+            .func
+            .dfg
+            .mem_flags
+            .insert(MemFlagsData::new().with_endianness(Endianness::Little))
+            .expect("MemFlagsSet overflow")
     }
 
     fn pliron_value_known_nonzero(&mut self, v: Value) -> bool {
