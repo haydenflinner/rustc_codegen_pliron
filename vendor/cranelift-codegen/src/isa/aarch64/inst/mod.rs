@@ -1065,11 +1065,25 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             collector.reg_use(rn);
             collector.reg_use(rm);
         }
-        Inst::VecRRRMod { rd, ri, rn, rm, .. } | Inst::VecFmlaElem { rd, ri, rn, rm, .. } => {
+        Inst::VecRRRMod { rd, ri, rn, rm, .. } => {
             collector.reg_reuse_def(rd, 1); // `rd` == `ri`.
             collector.reg_use(ri);
             collector.reg_use(rn);
             collector.reg_use(rm);
+        }
+        Inst::VecFmlaElem {
+            rd, ri, rn, rm, size, ..
+        } => {
+            collector.reg_reuse_def(rd, 1); // `rd` == `ri`.
+            collector.reg_use(ri);
+            collector.reg_use(rn);
+            // ARMv8.2-A FP16 indexed FMLA/FMLS uses bit 20 (Rm[4]) for idx[0]
+            // (M), so `rm` must stay in v0..v15.
+            if matches!(size, VectorSize::Size16x4 | VectorSize::Size16x8) {
+                collector.reg_limit_use(rm, 16);
+            } else {
+                collector.reg_use(rm);
+            }
         }
         Inst::MovToNZCV { rn } => {
             collector.reg_use(rn);

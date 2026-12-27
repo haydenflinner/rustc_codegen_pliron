@@ -1018,26 +1018,38 @@ impl<'a> EgraphPass<'a> {
                 for inst in self.func.layout.block_insts(block) {
                     if is_pure_for_egraph(self.func, inst) {
                         let op = self.func.dfg.insts[inst].opcode();
-                        let self_cost: u8 = match op {
-                            Opcode::Iconst
-                            | Opcode::F32const
-                            | Opcode::F64const
-                            | Opcode::Vconst => 0,
-                            Opcode::Imul
-                            | Opcode::Umulhi
-                            | Opcode::Smulhi
-                            | Opcode::Fmul
-                            | Opcode::Fdiv
-                            | Opcode::Fma
-                            | Opcode::Sqrt
-                            | Opcode::Load
-                            | Opcode::Uload8
-                            | Opcode::Sload8
-                            | Opcode::Uload16
-                            | Opcode::Sload16
-                            | Opcode::Uload32
-                            | Opcode::Sload32 => 2,
-                            _ => 1,
+                        let self_cost: u8 = if sib_mode == 3 {
+                            match op {
+                                Opcode::Fdiv | Opcode::Udiv | Opcode::Sdiv | Opcode::Sqrt => 2,
+                                Opcode::Imul
+                                | Opcode::Umulhi
+                                | Opcode::Smulhi
+                                | Opcode::Fmul
+                                | Opcode::Fma => 1,
+                                _ => 0,
+                            }
+                        } else {
+                            match op {
+                                Opcode::Iconst
+                                | Opcode::F32const
+                                | Opcode::F64const
+                                | Opcode::Vconst => 0,
+                                Opcode::Imul
+                                | Opcode::Umulhi
+                                | Opcode::Smulhi
+                                | Opcode::Fmul
+                                | Opcode::Fdiv
+                                | Opcode::Fma
+                                | Opcode::Sqrt
+                                | Opcode::Load
+                                | Opcode::Uload8
+                                | Opcode::Sload8
+                                | Opcode::Uload16
+                                | Opcode::Sload16
+                                | Opcode::Uload32
+                                | Opcode::Sload32 => 2,
+                                _ => 1,
+                            }
                         };
                         let mut c = self_cost;
                         for v in self.func.dfg.inst_values(inst) {
@@ -1099,7 +1111,9 @@ impl<'a> EgraphPass<'a> {
                     let mut needed = false;
                     for &r in self.func.dfg.inst_results(inst) {
                         if keep_val[r]
-                            || (sib_clone[r] && !is_const && (sib_mode >= 2 || sub_cost[r] >= 2))
+                            || (sib_clone[r]
+                                && !is_const
+                                && (sib_mode == 2 || sub_cost[r] >= 2))
                         {
                             needed = true;
                             break;

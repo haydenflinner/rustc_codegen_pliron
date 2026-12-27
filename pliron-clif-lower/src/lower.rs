@@ -3516,7 +3516,11 @@ pub fn lower_module_with_eh(
                             .iter()
                             .any(|v| v.name == "has_fp16" && v.as_bool() == Some(true)),
                     fn_has_bf16: st.target.is_aarch64()
-                        && pliron_cfg::env_is("PLIRON_A64_BF16", "1"),
+                        && pliron_cfg::env_is("PLIRON_A64_BF16", "1")
+                        && isa
+                            .isa_flags()
+                            .iter()
+                            .any(|v| v.name == "has_bf16" && v.as_bool() == Some(true)),
                     exn: None,
                     vars: std::mem::take(&mut scratch.vars),
                 nonnull: FxHashSet::default(),
@@ -9288,7 +9292,21 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             (true, false) => self.b.ins().fvpromote_f16(t, x),
                             (false, false) => self.b.ins().fvdemote_f16(t, x),
                             (true, true) => self.b.ins().fvpromote_bf16(t, x),
-                            (false, true) => self.b.ins().fvdemote_bf16(t, x),
+                            (false, true) if self.fn_has_bf16 => {
+                                self.b.ins().fvdemote_bf16(t, x)
+                            }
+                            (false, true) => {
+                                // Software fallback when `has_bf16` is false:
+                                // narrow via `f32x4_to_bf16_bits` + `unarrow`
+                                // and take the low 64 bits as `t` (`f16x4`).
+                                let mf = MemFlagsData::new()
+                                    .with_endianness(ir::Endianness::Little);
+                                let lo = self.f32x4_to_bf16_bits(x);
+                                let narrow = self.b.ins().unarrow(lo, lo);
+                                let q = self.b.ins().bitcast(clt::I64X2, mf, narrow);
+                                let h = self.b.ins().extractlane(q, 0);
+                                self.b.ins().bitcast(t, mf, h)
+                            }
                         });
                     }
                 } else if is!(FPExtOp) {

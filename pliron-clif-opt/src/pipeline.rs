@@ -5689,6 +5689,20 @@ fn s_selknown2(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_a64_loadsink(p: &mut Pipe, an: &mut Analysis) -> usize {
+    if !p.target.is_aarch64() {
+        return 0;
+    }
+    let k = crate::clifpeep::a64_sink_loads_to_first_use(&mut p.clctx.func);
+    if k > 0 {
+        an.invalidate(&p.clctx.func);
+        if p.dump {
+            p.dump("a64_loadsink");
+        }
+    }
+    k
+}
+
 fn s_x64_loadsink(p: &mut Pipe, an: &mut Analysis) -> usize {
     if !p.target.is_x64() {
         return 0;
@@ -8780,6 +8794,13 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             "clifpeep",
             Gate::OptIn("PLIRON_X64_LOADSINK_USE"),
             s_x64_loadsink,
+        )
+        .needs(shape::LOAD),
+        step(
+            "a64_loadsink",
+            "clifpeep",
+            Gate::OptIn("PLIRON_A64_LOADSINK_USE"),
+            s_a64_loadsink,
         )
         .needs(shape::LOAD),
         step("constsink", "constsink", Gate::OptIn("PLIRON_CONSTSINK"), s_constsink)

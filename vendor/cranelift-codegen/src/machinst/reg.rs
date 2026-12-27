@@ -431,6 +431,24 @@ pub trait OperandVisitorImpl: OperandVisitor {
         self.reg_maybe_fixed(reg.as_mut(), OperandKind::Use, OperandPos::Early);
     }
 
+    /// Add a register use constrained to hardware encodings `< max`
+    /// (`max` must be a power of two; e.g. `16` for AArch64 `v0..v15`).
+    fn reg_limit_use(&mut self, reg: &mut impl AsMut<Reg>, max: usize) {
+        let reg = reg.as_mut();
+        if let Some(rreg) = reg.to_real_reg() {
+            debug_assert!((rreg.hw_enc() as usize) < max);
+            self.reg_fixed_nonallocatable(rreg.into());
+        } else {
+            debug_assert!(reg.is_virtual());
+            self.add_operand(
+                reg,
+                OperandConstraint::Limit(max),
+                OperandKind::Use,
+                OperandPos::Early,
+            );
+        }
+    }
+
     /// Add a register use, at the end of the instruction (`After` position).
     fn reg_late_use(&mut self, reg: &mut impl AsMut<Reg>) {
         self.reg_maybe_fixed(reg.as_mut(), OperandKind::Use, OperandPos::Late);

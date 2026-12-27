@@ -2825,7 +2825,157 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
     /// panic-on-divide-by-zero check right before `udiv`/`urem`/`sdiv`/`srem`)?
     /// Walks at most 8 immediate dominators (bounded O(1) per division).
     pub(crate) fn div_guarded_nonzero(&mut self, val: Value) -> bool {
-        use crate::ir::condcodes::IntCC;
+        use crate::ir::Opcode;
+        use crate::ir::condcodes::{CondCode, IntCC};
+
+        let val = self.f.dfg.resolve_aliases(val);
+
+        let iconst_u64 = |v: Value| -> Option<u64> {
+            let v = self.f.dfg.resolve_aliases(v);
+            let inst = self.f.dfg.value_def(v).inst()?;
+            match self.f.dfg.insts[inst] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => {
+                    let bits = self.f.dfg.value_type(v).bits();
+                    let mask = if bits >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << bits) - 1
+                    };
+                    Some((imm.bits() as u64) & mask)
+                }
+                _ => None,
+            }
+        };
+
+        let iconst_s64 = |v: Value| -> Option<i64> {
+            let u = iconst_u64(v)?;
+            let bits = self.f.dfg.value_type(self.f.dfg.resolve_aliases(v)).bits();
+            if bits == 0 || bits >= 64 {
+                Some(u as i64)
+            } else {
+                let shift = 64 - bits;
+                Some(((u as i64) << shift) >> shift)
+            }
+        };
+
+        // Check whether `cmp_val` being `when_true` proves `x != 0`.
+        let cmp_implies_nonzero = |cmp_val: Value, x: Value, when_true: bool| -> bool {
+            let cmp_val = self.f.dfg.resolve_aliases(cmp_val);
+            let x = self.f.dfg.resolve_aliases(x);
+            if cmp_val == x && when_true {
+                return true;
+            }
+            let Some(cinst) = self.f.dfg.value_def(cmp_val).inst() else {
+                return false;
+            };
+            let InstructionData::IntCompare { cond, args, .. } = self.f.dfg.insts[cinst] else {
+                return false;
+            };
+            let cond = if when_true { cond } else { cond.complement() };
+            let a0 = self.f.dfg.resolve_aliases(args[0]);
+            let a1 = self.f.dfg.resolve_aliases(args[1]);
+            if a0 == x {
+                match (cond, iconst_u64(a1), iconst_s64(a1)) {
+                    (IntCC::NotEqual, Some(0), _) => true,
+                    (IntCC::UnsignedGreaterThan, Some(_), _) => true,
+                    (IntCC::UnsignedGreaterThanOrEqual, Some(k), _) if k >= 1 => true,
+                    (IntCC::SignedGreaterThan, _, Some(k)) if k >= 0 => true,
+                    (IntCC::SignedGreaterThanOrEqual, _, Some(k)) if k >= 1 => true,
+                    (IntCC::SignedLessThan, _, Some(k)) if k <= 0 => true,
+                    (IntCC::SignedLessThanOrEqual, _, Some(k)) if k < 0 => true,
+                    _ => false,
+                }
+            } else if a1 == x {
+                match (cond, iconst_u64(a0), iconst_s64(a0)) {
+                    (IntCC::NotEqual, Some(0), _) => true,
+                    (IntCC::UnsignedLessThan, Some(_), _) => true,
+                    (IntCC::UnsignedLessThanOrEqual, Some(k), _) if k >= 1 => true,
+                    (IntCC::SignedLessThan, _, Some(k)) if k >= 0 => true,
+                    (IntCC::SignedLessThanOrEqual, _, Some(k)) if k >= 1 => true,
+                    (IntCC::SignedGreaterThan, _, Some(k)) if k <= 0 => true,
+                    (IntCC::SignedGreaterThanOrEqual, _, Some(k)) if k < 0 => true,
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        };
+
+        // Definition-local proof (e.g. `umax(x, 1)` / `select(x >u 0, x, 1)` /
+        // `select(x >s 0, x, 1)` / `bor(x, 1)` / `uextend(nz)`).
+        fn def_nonzero(
+            f: &Function,
+            iconst_u64: &impl Fn(Value) -> Option<u64>,
+            iconst_s64: &impl Fn(Value) -> Option<i64>,
+            cmp_implies_nonzero: &impl Fn(Value, Value, bool) -> bool,
+            v: Value,
+            depth: u32,
+        ) -> bool {
+            if depth == 0 {
+                return false;
+            }
+            let v = f.dfg.resolve_aliases(v);
+            if iconst_u64(v).is_some_and(|k| k != 0) {
+                return true;
+            }
+            let Some(d) = f.dfg.value_def(v).inst() else {
+                return false;
+            };
+            match f.dfg.insts[d] {
+                InstructionData::Binary {
+                    opcode: Opcode::Umax | Opcode::Bor,
+                    args,
+                } => {
+                    def_nonzero(f, iconst_u64, iconst_s64, cmp_implies_nonzero, args[0], depth - 1)
+                        || def_nonzero(
+                            f,
+                            iconst_u64,
+                            iconst_s64,
+                            cmp_implies_nonzero,
+                            args[1],
+                            depth - 1,
+                        )
+                }
+                InstructionData::Binary {
+                    opcode: Opcode::Smax,
+                    args,
+                } => {
+                    iconst_s64(args[0]).is_some_and(|k| k > 0)
+                        || iconst_s64(args[1]).is_some_and(|k| k > 0)
+                }
+                InstructionData::Unary {
+                    opcode: Opcode::Uextend | Opcode::Sextend,
+                    arg,
+                } => def_nonzero(f, iconst_u64, iconst_s64, cmp_implies_nonzero, arg, depth - 1),
+                InstructionData::Ternary {
+                    opcode: Opcode::Select,
+                    args: [c, x, y],
+                } => {
+                    let x_nz =
+                        def_nonzero(f, iconst_u64, iconst_s64, cmp_implies_nonzero, x, depth - 1);
+                    let y_nz =
+                        def_nonzero(f, iconst_u64, iconst_s64, cmp_implies_nonzero, y, depth - 1);
+                    (x_nz && y_nz)
+                        || (y_nz && cmp_implies_nonzero(c, x, true))
+                        || (x_nz && cmp_implies_nonzero(c, y, false))
+                }
+                _ => false,
+            }
+        }
+
+        if def_nonzero(
+            self.f,
+            &iconst_u64,
+            &iconst_s64,
+            &cmp_implies_nonzero,
+            val,
+            4,
+        ) {
+            return true;
+        }
 
         let Some(cur_inst) = self.cur_inst else {
             return false;
@@ -2833,22 +2983,9 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         let Some(cur_block) = self.f.layout.inst_block(cur_inst) else {
             return false;
         };
-        let val = self.f.dfg.resolve_aliases(val);
 
         // Ensure lazy CFG + domtree are initialized.
         let _ = self.postindex_dominates(cur_block, cur_block);
-
-        let iconst_u64 = |v: Value| -> Option<u64> {
-            let v = self.f.dfg.resolve_aliases(v);
-            let inst = self.f.dfg.value_def(v).inst()?;
-            match self.f.dfg.insts[inst] {
-                InstructionData::UnaryImm {
-                    opcode: crate::ir::Opcode::Iconst,
-                    imm,
-                } => Some(imm.bits() as u64),
-                _ => None,
-            }
-        };
 
         let mut blk = cur_block;
         for _ in 0..8 {

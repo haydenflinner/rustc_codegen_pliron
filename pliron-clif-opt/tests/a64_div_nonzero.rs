@@ -111,3 +111,57 @@ block3:
         "multi-pred urem with an unguarded path must keep trap:\n{asm2}"
     );
 }
+
+#[test]
+fn select_max_one_skips_zero_trap_and_unsafe_select_keeps_it() {
+    let ugt_clamp = "
+function %ugt(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = iconst.i64 1
+    v4 = icmp ugt v1, v2
+    v5 = select v4, v1, v3
+    v6 = udiv v0, v5
+    return v6
+}";
+    let asm = compile_disasm(ugt_clamp);
+    assert_eq!(
+        count_traps(&asm),
+        0,
+        "expected select(x >u 0, x, 1) divisor to skip trap:\n{asm}"
+    );
+
+    let sgt_clamp = "
+function %sgt(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = iconst.i64 1
+    v4 = icmp sgt v1, v2
+    v5 = select v4, v1, v3
+    v6 = udiv v0, v5
+    return v6
+}";
+    let asm2 = compile_disasm(sgt_clamp);
+    assert_eq!(
+        count_traps(&asm2),
+        0,
+        "expected select(x >s 0, x, 1) divisor to skip trap:\n{asm2}"
+    );
+
+    // Negative test: `x >s -1` allows `x == 0`! Must keep trap.
+    let unsafe_clamp = "
+function %unsafe(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 -1
+    v3 = iconst.i64 1
+    v4 = icmp sgt v1, v2
+    v5 = select v4, v1, v3
+    v6 = udiv v0, v5
+    return v6
+}";
+    let asm3 = compile_disasm(unsafe_clamp);
+    assert!(
+        count_traps(&asm3) >= 1,
+        "expected select(x >s -1, x, 1) divisor to keep trap:\n{asm3}"
+    );
+}

@@ -3962,6 +3962,29 @@ impl MachInstEmit for Inst {
                 };
 
                 let (h, l) = match size {
+                    // PLIRON: ARMv8.2-A FP16 indexed FMLA/FMLS uses a different
+                    // encoding (bit 23 = 0, H:L:M = idx[2:0] with M in bit 20,
+                    // restricting `rm` to v0..v15 via `reg_limit_use(rm, 16)`).
+                    VectorSize::Size16x4 | VectorSize::Size16x8 => {
+                        assert!(idx < 8);
+                        let rm_hw = machreg_to_vec(rm);
+                        assert!(
+                            rm_hw < 16,
+                            "FP16 indexed FMLA/FMLS requires rm in v0..v15, got v{rm_hw}"
+                        );
+                        let h = idx >> 2;
+                        let l = (idx >> 1) & 1;
+                        let m = idx & 1;
+                        let top11 = 0b000_01111_00_0 | (q << 9) | l;
+                        let bit15_10 = 0b000100 | (o2 << 4) | (h << 1);
+                        let word = (top11 << 21)
+                            | (((m << 4) | rm_hw) << 16)
+                            | (bit15_10 << 10)
+                            | (machreg_to_vec(rn) << 5)
+                            | machreg_to_vec(rd.to_reg());
+                        sink.put4(word);
+                        return;
+                    }
                     // PLIRON: `.2s` is a valid arrangement of the
                     // lane-indexed floating-point FMLA/FMLS encodings;
                     // SLP produces f32x2 kernels in the CubeCL JIT.

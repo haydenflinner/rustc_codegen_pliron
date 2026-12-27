@@ -2446,6 +2446,16 @@
 (decl pure use_fp16 () bool)
 (extern constructor use_fp16 use_fp16)
 
+(spec (use_bf16) (provide (not result)))
+(decl pure use_bf16 () bool)
+(extern constructor use_bf16 use_bf16)
+
+(decl pure use_fmla16 () bool)
+(extern constructor use_fmla16 use_fmla16)
+
+(decl pure a64_madd_fold_ok (Value) bool)
+(extern constructor a64_madd_fold_ok a64_madd_fold_ok)
+
 (decl pure use_csdb () bool)
 (extern constructor use_csdb use_csdb)
 

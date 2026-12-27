@@ -9970,6 +9970,136 @@ pub fn x64_sink_loads_to_use(func: &mut Function) -> usize {
     moved
 }
 
+/// Sink non-volatile `notrap` loads down to right before their first same-block
+/// consumer inside load-heavy effect-free epochs (`PLIRON_A64_LOADSINK_USE=1`,
+/// aarch64 only, post-`egraph2`). Also sinks a single-use `splat(load)` pair
+/// together to the `splat`'s first same-block use so scalar A-loads feeding
+/// groups of `fmla`s (`cpu_gemm_kernel` f32/f16) do not cluster ahead of the
+/// first group and force NEON accumulator spills. Strictly linear `O(N)`.
+pub fn a64_sink_loads_to_first_use(func: &mut Function) -> usize {
+    let is_sinkable_load = |func: &Function, inst: Inst| -> bool {
+        let fd = match func.dfg.insts[inst] {
+            InstructionData::Load {
+                opcode:
+                    Opcode::Load
+                    | Opcode::Uload8
+                    | Opcode::Sload8
+                    | Opcode::Uload16
+                    | Opcode::Sload16
+                    | Opcode::Uload32
+                    | Opcode::Sload32,
+                flags,
+                ..
+            } => func.dfg.mem_flags[flags],
+            _ => return false,
+        };
+        fd.notrap() && !fd.volatile() && func.dfg.inst_results(inst).len() == 1
+    };
+
+    let blocks: Vec<Block> = func.layout.blocks().collect();
+    let mut moved = 0usize;
+    for b in blocks {
+        let mut epoch = 0usize;
+        let mut epoch_loads: Vec<u32> = vec![0];
+        let mut load_at: FxHashMap<Value, (Inst, usize, usize)> = FxHashMap::default();
+        let mut first_use: FxHashMap<Value, (Inst, usize, usize)> = FxHashMap::default();
+        let mut use_cnt: FxHashMap<Value, u32> = FxHashMap::default();
+        let mut splat_of: FxHashMap<Value, (Inst, Value, usize)> = FxHashMap::default();
+        let mut order: Vec<Value> = Vec::new();
+
+        for (pos, inst) in func.layout.block_insts(b).enumerate() {
+            for v in func.dfg.inst_values(inst) {
+                let rv = func.dfg.resolve_aliases(v);
+                if load_at.contains_key(&rv) {
+                    first_use.entry(rv).or_insert((inst, pos, epoch));
+                    *use_cnt.entry(rv).or_default() += 1;
+                }
+            }
+            let op = func.dfg.insts[inst].opcode();
+            if op.can_load() {
+                epoch_loads[epoch] += 1;
+            }
+            if is_sinkable_load(func, inst) {
+                let res = func.dfg.first_result(inst);
+                load_at.insert(res, (inst, pos, epoch));
+                order.push(res);
+            } else if op == Opcode::Splat
+                && func.dfg.inst_results(inst).len() == 1
+                && let [arg] = func.dfg.inst_args(inst)
+            {
+                let ra = func.dfg.resolve_aliases(*arg);
+                if load_at.contains_key(&ra) {
+                    let sres = func.dfg.first_result(inst);
+                    // Register `sres` so we track its first use in this block.
+                    load_at.insert(sres, (inst, pos, epoch));
+                    splat_of.insert(ra, (inst, sres, epoch));
+                }
+            }
+            let barrier = op.can_store()
+                || op.is_call()
+                || op.other_side_effects()
+                || (op.can_trap()
+                    && !matches!(
+                        func.dfg.insts[inst],
+                        InstructionData::Load { flags, .. }
+                            if func.dfg.mem_flags[flags].notrap()
+                    ));
+            if barrier {
+                epoch += 1;
+                epoch_loads.push(0);
+            }
+        }
+        if order.is_empty() {
+            continue;
+        }
+        // Only require that a load's FIRST use is inside this block and epoch;
+        // if it is also used in later blocks, it must still be live at the
+        // first use in this block, so sinking to that first use is always safe
+        // and strictly shortens the live range.
+        // Also note: if a load feeds a single in-block `splat`, verify the load
+        // has no uses outside this block before moving the pair.
+        let mut cands: Vec<(Inst, Option<Inst>, Inst)> = Vec::new();
+        for res in order {
+            let (l_inst, l_pos, l_ep) = load_at[&res];
+            if let Some(&(s_inst, s_res, s_ep)) = splat_of.get(&res)
+                && use_cnt.get(&res).copied().unwrap_or(0) == 1
+                && l_ep == s_ep
+                && let Some(&(u_inst, u_pos, u_ep)) = first_use.get(&s_res)
+                && u_inst != s_inst
+                && u_ep == l_ep
+                && u_pos >= l_pos + 4
+                && epoch_loads[l_ep] >= 3
+            {
+                cands.push((l_inst, Some(s_inst), u_inst));
+                continue;
+            }
+            let Some(&(u_inst, u_pos, u_ep)) = first_use.get(&res) else {
+                continue;
+            };
+            if u_inst != l_inst
+                && l_ep == u_ep
+                && u_pos >= l_pos + 8
+                && epoch_loads[l_ep] >= 4
+            {
+                cands.push((l_inst, None, u_inst));
+            }
+        }
+        for (l_inst, s_inst, u_inst) in cands.into_iter().rev() {
+            if let Some(si) = s_inst {
+                func.layout.remove_inst(si);
+                func.layout.insert_inst(si, u_inst);
+                func.layout.remove_inst(l_inst);
+                func.layout.insert_inst(l_inst, si);
+            } else {
+                func.layout.remove_inst(l_inst);
+                func.layout.insert_inst(l_inst, u_inst);
+            }
+            moved += 1;
+        }
+    }
+    moved
+}
+
 pub fn run(func: &mut Function, x64: bool) -> usize {
     let mut n = 0;
     // Read the checked recurrences before `deflag` rewrites their

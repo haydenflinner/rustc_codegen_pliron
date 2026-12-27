@@ -12,18 +12,23 @@ use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::Function;
 use cranelift_codegen::settings::{self, Configurable};
 
-fn compile(clif: &str) -> Vec<u8> {
+fn compile_with(clif: &str, has_bf16: bool) -> Result<Vec<u8>, String> {
     let mut b = settings::builder();
     b.set("opt_level", "speed").unwrap();
-    let isa = cranelift_codegen::isa::lookup_by_name("aarch64-apple-darwin")
-        .unwrap()
-        .finish(settings::Flags::new(b))
-        .unwrap();
+    let mut ib = cranelift_codegen::isa::lookup_by_name("aarch64-apple-darwin").unwrap();
+    if has_bf16 {
+        ib.set("has_bf16", "true").unwrap();
+    }
+    let isa = ib.finish(settings::Flags::new(b)).unwrap();
     let f: Function = cranelift_reader::parse_functions(clif).unwrap().remove(0);
     let mut ctx = Context::for_function(f);
     ctx.compile(&*isa, &mut ControlPlane::default())
-        .unwrap_or_else(|e| panic!("cranelift rejected bf16 op: {e:?}"));
-    ctx.compiled_code().unwrap().buffer.data().to_vec()
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(ctx.compiled_code().unwrap().buffer.data().to_vec())
+}
+
+fn compile(clif: &str) -> Vec<u8> {
+    compile_with(clif, true).unwrap_or_else(|e| panic!("cranelift rejected bf16 op: {e}"))
 }
 
 fn words(clif: &str) -> Vec<u32> {
@@ -132,6 +137,35 @@ block0(v0: i16x8):
         wh.iter().any(|x| x & 0xFFFF_FC00 == SHLL2_4S_16),
         "no shll2 v.4s, v.8h, #16 in {wh:08x?}"
     );
+}
+
+#[test]
+fn rejects_bf16_without_has_bf16() {
+    for clif in [
+        "
+function %f(f32) -> f16 apple_aarch64 {
+block0(v0: f32):
+    v1 = a64_bfcvt v0
+    return v1
+}",
+        "
+function %f(f32x4) -> f16x4 apple_aarch64 {
+block0(v0: f32x4):
+    v1 = fvdemote_bf16.f16x4 v0
+    return v1
+}",
+        "
+function %f(f32x4, f32x4) -> f16x8 apple_aarch64 {
+block0(v0: f32x4, v1: f32x4):
+    v2 = fvdemote_bf16_pair.f32x4 v0, v1
+    return v2
+}",
+    ] {
+        assert!(
+            compile_with(clif, false).is_err(),
+            "expected bf16 op to be rejected when has_bf16=false:\n{clif}"
+        );
+    }
 }
 
 #[test]

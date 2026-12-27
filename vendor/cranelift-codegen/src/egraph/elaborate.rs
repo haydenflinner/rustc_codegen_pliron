@@ -189,12 +189,15 @@ pub(crate) fn keep_sym_inst(func: &Function, inst: Inst) -> bool {
 /// uses span incomparable sibling blocks in the domtree (so elaboration would
 /// otherwise clone the entire expression tree into each sibling arm).
 /// `=1` keeps non-trivial subtrees (cost >= 2 or expensive ops like `imul`);
-/// `=all` keeps all non-remat multi-sibling pure ops.
+/// `=all` keeps all non-remat multi-sibling pure ops;
+/// `=mul` keeps only subtrees containing >= 2 mul/fma ops or a div/sqrt
+/// (so cheap adds/shifts/loads aren't pinned across sibling branches).
 pub(crate) fn elab_keep_sib_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("PLIRON_ELABKEEP_SIB").as_deref() {
         Ok("1") => 1,
         Ok("all") => 2,
+        Ok("mul") => 3,
         _ => 0,
     })
 }

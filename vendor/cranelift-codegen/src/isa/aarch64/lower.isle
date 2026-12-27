@@ -194,10 +194,12 @@
       (add_shift ty y x amt))
 
 ;; Fold an `iadd` and `imul` combination into a `madd` instruction.
-(rule iadd_imul_right 7 (lower (iadd (ty_int_ref_scalar_64_extract ty) x (imul _ y z)))
+(rule iadd_imul_right 7 (lower (iadd (ty_int_ref_scalar_64_extract ty) x m @ (imul _ y z)))
+      (if-let true (a64_madd_fold_ok m))
       (madd ty y z x))
 
-(rule iadd_imul_left 6 (lower (iadd (ty_int_ref_scalar_64_extract ty) (imul _ x y) z))
+(rule iadd_imul_left 6 (lower (iadd (ty_int_ref_scalar_64_extract ty) m @ (imul _ x y) z))
+      (if-let true (a64_madd_fold_ok m))
       (madd ty x y z))
 
 ;; PLIRON: `iadd (imul x, 2^n+1), y` is `add x,x,lsl #n` then the add of
@@ -271,24 +273,29 @@
         (add_imm ty m i2)))
 
 ;; Fold an `isub` and `imul` combination into a `msub` instruction.
-(rule isub_imul (lower (isub (ty_int_ref_scalar_64_extract ty) x (imul _ y z)))
+(rule isub_imul (lower (isub (ty_int_ref_scalar_64_extract ty) x m @ (imul _ y z)))
+      (if-let true (a64_madd_fold_ok m))
       (msub ty y z x))
 
 ;; Fold `iadd` of a 64-bit product of widened 32-bit operands into
 ;; `umaddl`/`smaddl`. Higher priority than the generic `madd` rules so the
 ;; widen instructions are consumed; distinct priorities per operand order so
 ;; the overlap checker can prove the symmetric rules disjoint.
-(rule 16 (lower (iadd $I64 (imul _ (uextend _ a @ (value_type $I32))
-                                  (uextend _ b @ (value_type $I32))) c))
+(rule 16 (lower (iadd $I64 m @ (imul _ (uextend _ a @ (value_type $I32))
+                                      (uextend _ b @ (value_type $I32))) c))
+      (if-let true (a64_madd_fold_ok m))
       (umaddl a b c))
-(rule 17 (lower (iadd $I64 c (imul _ (uextend _ a @ (value_type $I32))
-                                     (uextend _ b @ (value_type $I32)))))
+(rule 17 (lower (iadd $I64 c m @ (imul _ (uextend _ a @ (value_type $I32))
+                                        (uextend _ b @ (value_type $I32)))))
+      (if-let true (a64_madd_fold_ok m))
       (umaddl a b c))
-(rule 18 (lower (iadd $I64 (imul _ (sextend _ a @ (value_type $I32))
-                                  (sextend _ b @ (value_type $I32))) c))
+(rule 18 (lower (iadd $I64 m @ (imul _ (sextend _ a @ (value_type $I32))
+                                      (sextend _ b @ (value_type $I32))) c))
+      (if-let true (a64_madd_fold_ok m))
       (smaddl a b c))
-(rule 19 (lower (iadd $I64 c (imul _ (sextend _ a @ (value_type $I32))
-                                     (sextend _ b @ (value_type $I32)))))
+(rule 19 (lower (iadd $I64 c m @ (imul _ (sextend _ a @ (value_type $I32))
+                                        (sextend _ b @ (value_type $I32)))))
+      (if-let true (a64_madd_fold_ok m))
       (smaddl a b c))
 
 ;; vectors
@@ -1243,6 +1250,7 @@
 
 ;; PLIRON: ARMv8.6-A `bfcvt h, s` (f32 -> bf16, round to nearest even).
 (rule (lower (a64_bfcvt $F16 x))
+      (if-let true (use_bf16))
       (fpu_rr (FPUOp1.Bfcvt32To16) x (ScalarSize.Size32)))
 
 ;;;; Rules for `ceil` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -1351,8 +1359,22 @@
 ;; Special case: if one of the multiplicands are a splat then the element-based
 ;; fma can be used instead with 0 as the element index.
 ;; PLIRON: restrict to 32/64-bit lanes (matching `lower_fmul` and `emit.rs`'s
-;; `VecFmlaElem`; 16-bit indexed FMLA requires `rm` in v0..v15, so f16x8 uses
-;; `splat`/`ld1r` + `fmla.8h`).
+;; `VecFmlaElem`; 16-bit indexed FMLA requires `rm` in v0..v15, so by default
+;; f16x8 uses `splat`/`ld1r` + `fmla.8h`).
+;; PLIRON: ARMv8.2-A FP16 indexed FMLA/FMLS (`PLIRON_A64_FMLA16=1`, opt-in).
+;; `VecFmlaElem` constrains `rm` to `v0..v15` via `reg_limit_use(rm, 16)`.
+(rule 1 (lower_fmla op (splat _ x) y z size @ (VectorSize.Size16x4))
+        (if-let true (use_fmla16))
+        (vec_fmla_elem op z y x size 0))
+(rule 2 (lower_fmla op x (splat _ y) z size @ (VectorSize.Size16x4))
+        (if-let true (use_fmla16))
+        (vec_fmla_elem op z x y size 0))
+(rule 1 (lower_fmla op (splat _ x) y z size @ (VectorSize.Size16x8))
+        (if-let true (use_fmla16))
+        (vec_fmla_elem op z y x size 0))
+(rule 2 (lower_fmla op x (splat _ y) z size @ (VectorSize.Size16x8))
+        (if-let true (use_fmla16))
+        (vec_fmla_elem op z x y size 0))
 (rule 1 (lower_fmla op (splat _ x) y z size @ (VectorSize.Size32x2))
         (vec_fmla_elem op z y x size 0))
 (rule 2 (lower_fmla op x (splat _ y) z size @ (VectorSize.Size32x2))
@@ -1388,6 +1410,22 @@
 
 ;; PLIRON: Match `splat(extractlane(vec, n))` directly so `fmla` reads `vec[n]`
 ;; instead of emitting a `mov` into a scalar register followed by `vec[0]`.
+(rule 5 (lower_fmla op (splat _ (extractlane _ x @ (value_type (multi_lane 16 4)) (u8_from_uimm8 n))) y z size @ (VectorSize.Size16x4))
+        (if-let true (use_fmla16))
+        (if-let true (u64_lt n 4))
+        (vec_fmla_elem op z y x size n))
+(rule 6 (lower_fmla op x (splat _ (extractlane _ y @ (value_type (multi_lane 16 4)) (u8_from_uimm8 n))) z size @ (VectorSize.Size16x4))
+        (if-let true (use_fmla16))
+        (if-let true (u64_lt n 4))
+        (vec_fmla_elem op z x y size n))
+(rule 5 (lower_fmla op (splat _ (extractlane _ x @ (value_type $F16X8) (u8_from_uimm8 n))) y z size @ (VectorSize.Size16x8))
+        (if-let true (use_fmla16))
+        (if-let true (u64_lt n 8))
+        (vec_fmla_elem op z y x size n))
+(rule 6 (lower_fmla op x (splat _ (extractlane _ y @ (value_type $F16X8) (u8_from_uimm8 n))) z size @ (VectorSize.Size16x8))
+        (if-let true (use_fmla16))
+        (if-let true (u64_lt n 8))
+        (vec_fmla_elem op z x y size n))
 (rule 5 (lower_fmla op (splat _ (extractlane _ x @ (value_type $F32X4) (u8_from_uimm8 n))) y z size @ (VectorSize.Size32x4))
         (if-let true (u64_lt n 4))
         (vec_fmla_elem op z y x size n))
@@ -5093,9 +5131,11 @@
       (vec_rr_long (VecRRLongOp.Shll16) x false))
 
 (rule (lower (fvdemote_bf16 (multi_lane 16 4) x))
+      (if-let true (use_bf16))
       (bfcvtn x (ScalarSize.Size32)))
 
 (rule (lower (fvdemote_bf16_pair $F16X8 x y))
+      (if-let true (use_bf16))
       (let ((low Reg (bfcvtn x (ScalarSize.Size32)))
             (result Reg (bfcvtn2 low y (ScalarSize.Size32))))
         result))

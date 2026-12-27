@@ -25,6 +25,13 @@ pub(crate) fn define() -> TargetIsa {
         false,
     );
     settings.add_bool(
+        "has_bf16",
+        "Has BFloat16 (FEAT_BF16) support; enables lowering bf16 conversions \
+         to BFCVT/BFCVTN/BFCVTN2.",
+        "",
+        false,
+    );
+    settings.add_bool(
         "has_dotprod",
         "Has Dot Product (FEAT_DotProd) support; enables lowering i8 dot \
          products (e.g. the relaxed-SIMD i8x16 dot) to SDOT/UDOT instead of \

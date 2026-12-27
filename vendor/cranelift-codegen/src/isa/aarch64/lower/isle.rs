@@ -1628,6 +1628,27 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         self.backend.isa_flags.has_fp16()
     }
 
+    fn use_bf16(&mut self) -> bool {
+        self.backend.isa_flags.has_bf16()
+    }
+
+    fn use_fmla16(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.backend.isa_flags.has_fp16()
+            && *ON.get_or_init(|| std::env::var("PLIRON_A64_FMLA16").as_deref() == Ok("1"))
+    }
+
+    /// PLIRON (`PLIRON_A64_MADD_1USE`, opt-in): avoid folding a multi-use
+    /// `imul` into `madd`/`msub`/`umaddl`/`smaddl`, which duplicates the
+    /// multiply at every consumer (e.g. `k * stride` inside a GEMM K-loop).
+    fn a64_madd_fold_ok(&mut self, m: Value) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_A64_MADD_1USE").as_deref() == Ok("1")) {
+            return true;
+        }
+        self.lower_ctx.value_direct_use_count(m) <= 1
+    }
+
     fn use_csdb(&mut self) -> bool {
         self.backend.isa_flags.use_csdb()
     }

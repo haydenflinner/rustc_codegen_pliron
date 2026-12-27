@@ -364,6 +364,7 @@ pub(crate) fn build_isa(sess: &Session, tail_calls: bool) -> Arc<dyn TargetIsa> 
             ("dotprod", "has_dotprod"),
             ("i8mm", "has_i8mm"),
             ("fp16", "has_fp16"),
+            ("bf16", "has_bf16"),
             ("bti", "use_bti"),
         ],
         // The VEX families (avx/avx2/fma/avx512*) are mapped by default on
