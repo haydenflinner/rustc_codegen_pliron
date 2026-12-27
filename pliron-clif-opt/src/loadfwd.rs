@@ -6064,12 +6064,164 @@ fn pre(
             func.dfg.change_to_alias(p, v);
         }
     }
+    // `PLIRON_LF_DEDUPPHI=1` (opt-in): drop any newly inserted PRE param that
+    // is coinductively identical to an existing block param of the same block
+    // on every incoming edge (resolving `trivial` and `fwd` aliases). On
+    // `ripgrep::PikeVM::search_imp`, `loadfwd2` runs after `webmerge2`/`dupweb`
+    // and previously appended 12 duplicate `SparseSet::len` params across 8
+    // join blocks (`~100` edges, causing `dup-src`/`vfail-direct` copies on
+    // wasm and extra register pressure on native).
+    let mut dedup: FxHashMap<(Block, Loc), Value> = FxHashMap::default();
+    if crate::env_is("PLIRON_LF_DEDUPPHI", "1") && !resolved.is_empty() {
+        let mut live_keys: Vec<(Block, Loc)> = Vec::new();
+        let mut key_of_param: FxHashMap<Value, (Block, Loc)> = FxHashMap::default();
+        let mut live_by_blk: FxHashMap<Block, Vec<(Block, Loc)>> = FxHashMap::default();
+        for &k in &pre.pending {
+            if dead.contains(&k) || trivial.contains_key(&k) || !resolved.contains_key(&k) {
+                continue;
+            }
+            if key_of_param.contains_key(&pre.start[&k]) {
+                continue;
+            }
+            let p = pre.start[&k];
+            key_of_param.insert(p, k);
+            live_keys.push(k);
+            live_by_blk.entry(k.0).or_default().push(k);
+        }
+        if !live_keys.is_empty() {
+            // Alias table including pending `fwd` replacements (not yet
+            // committed to `func.dfg` until after edge args are appended).
+            let mut fwd_alias: FxHashMap<Value, Value> = FxHashMap::default();
+            for &(i, v) in &fwd {
+                if !dead_vals.contains(&v) {
+                    fwd_alias.insert(func.dfg.first_result(i), v);
+                }
+            }
+            let canon = |dfg: &cranelift_codegen::ir::DataFlowGraph, mut v: Value| -> Value {
+                for _ in 0..32 {
+                    let v2 = dfg.resolve_aliases(v);
+                    if let Some(&w) = fwd_alias.get(&v2) {
+                        if w == v {
+                            return v2;
+                        }
+                        v = w;
+                    } else {
+                        return v2;
+                    }
+                }
+                dfg.resolve_aliases(v)
+            };
+            // Pre-collect incoming `BlockCall` args targeting `b` on each
+            // `pinst` in `resolved[k]`, plus candidate existing params of `b`.
+            let mut cands: FxHashMap<(Block, Loc), Vec<(usize, Value)>> = FxHashMap::default();
+            for (&b, ks) in &live_by_blk {
+                let ps = func.dfg.block_params(b);
+                // Existing params (not created by this `pre()` run) with
+                // their original slot index.
+                let existing: Vec<(usize, Value)> = ps
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|(_, q)| !param_of.contains_key(q))
+                    .collect();
+                if existing.is_empty() || existing.len().saturating_mul(ks.len()) > 1024 {
+                    continue;
+                }
+                for &k in ks {
+                    let ty = k.1.2;
+                    let cs: Vec<(usize, Value)> = existing
+                        .iter()
+                        .copied()
+                        .filter(|&(_, q)| func.dfg.value_type(q) == ty)
+                        .collect();
+                    if !cs.is_empty() {
+                        cands.insert(k, cs);
+                    }
+                }
+            }
+            // Greatest fixpoint: drop any `(k, q_old)` that disagrees on any
+            // incoming edge slot targeting `k.0`.
+            if !cands.is_empty() {
+                let mut converged = false;
+                for _ in 0..16 {
+                    let mut changed = false;
+                    for &k in &live_keys {
+                        let Some(cs) = cands.get(&k) else { continue };
+                        if cs.is_empty() {
+                            continue;
+                        }
+                        let b = k.0;
+                        let args = &resolved[&k];
+                        let mut keep: Vec<(usize, Value)> = Vec::with_capacity(cs.len());
+                        'cand: for &(ix_old, q_old) in cs {
+                            for &(_, pinst, v_new_raw) in args {
+                                let v_new = canon(&func.dfg, v_new_raw);
+                                let k_new_opt = key_of_param.get(&v_new).copied();
+                                let mut saw = false;
+                                for bc in func.dfg.insts[pinst].branch_destination(
+                                    &func.dfg.jump_tables,
+                                    &func.dfg.exception_tables,
+                                ) {
+                                    if bc.block(&func.dfg.value_lists) != b {
+                                        continue;
+                                    }
+                                    saw = true;
+                                    let Some(cranelift_codegen::ir::BlockArg::Value(vo_raw)) =
+                                        bc.args(&func.dfg.value_lists).nth(ix_old)
+                                    else {
+                                        continue 'cand;
+                                    };
+                                    let v_old = canon(&func.dfg, vo_raw);
+                                    if v_new == v_old {
+                                        continue;
+                                    }
+                                    let coind = k_new_opt.is_some_and(|kn| {
+                                        cands
+                                            .get(&kn)
+                                            .is_some_and(|ncs| ncs.iter().any(|&(_, q)| q == v_old))
+                                    });
+                                    if !coind {
+                                        continue 'cand;
+                                    }
+                                }
+                                if !saw {
+                                    continue 'cand;
+                                }
+                            }
+                            keep.push((ix_old, q_old));
+                        }
+                        if keep.len() != cs.len() {
+                            cands.insert(k, keep);
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        converged = true;
+                        break;
+                    }
+                }
+                if converged {
+                    for &k in &live_keys {
+                        if let Some(&(_, q_old)) = cands.get(&k).and_then(|v| v.first()) {
+                            let p = pre.start[&k];
+                            func.dfg.remove_block_param(p);
+                            func.dfg.change_to_alias(p, q_old);
+                            dedup.insert(k, q_old);
+                        }
+                    }
+                }
+            }
+        }
+    }
     for (b, loc) in pre.pending.iter().copied() {
         // A pair that died during propagation had its param removed — its
         // resolved args (which can be dead pairs' own params, now
         // unattached) must not reach the edges (rustlantis seed 410:
         // dangling `v5971` in a block10 call arg).
-        if dead.contains(&(b, loc)) || trivial.contains_key(&(b, loc)) {
+        if dead.contains(&(b, loc))
+            || trivial.contains_key(&(b, loc))
+            || dedup.contains_key(&(b, loc))
+        {
             continue;
         }
         let Some(args) = resolved.get(&(b, loc)) else {
