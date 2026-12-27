@@ -68,6 +68,28 @@ and [`history/2026-12-26-cubecl-x86-64.md`](history/2026-12-26-cubecl-x86-64.md)
   with **1,908 → 0 `fmaf` libcalls** (`gemm_f32` 3.2× → 0.93–1.05× LLVM), and
   AArch64 drops 51 insns with 0 regressions.
 
+- **Latest upstream master E2E update (2026-12-27, [`history/2026-12-27-burn-e2e-report.md`](history/2026-12-27-burn-e2e-report.md)):**
+  Rebased onto latest upstream `burn d81fd7b09` (zero `.rs` compat edits),
+  `cubecl ffcd704b8`, and `cubek b5c1f785` (patches in
+  [`docs/cubecl-burn/latest/`](cubecl-burn/latest/)) at `rustc_codegen_pliron`
+  `01e5a53a`. **Full zero-LLVM double integration** (`burn-backend-tests`
+  `cpu,std,fusion` compiled by keyed `-Zcodegen-backend` + `CUBECL_PLIRON_CLIF=1`):
+  **2,930 passed, 0 pliron-only failures, 1 shared upstream failure, 8 ignored**
+  (`17,924` CLIF kernels, `0` LLVM kernels; host build `2.89 GB` peak RSS vs Oct
+  `4.5–6.3 GB`), plus `cubecl-cpu` **1,503/1,503 passed** (`1,844` CLIF kernels)
+  — **4,433 passing tests, 0 pliron-only failures, 19,768 CLIF kernels**.
+  Latest-master CubeCL card (`01e5a53a`, `load 33.8→10.1`, 3 interleaved reps):
+  **107 overall** (**SPD 86 / `1.211x`** across 36 rows, **`0.993x`** across the
+  25 steady-state rows; **CMP 150 / `0.277x`** = 3.61× faster across 405 kernels,
+  `1.92 vs 8.11 ms` median, 1/405 slower; **COR 100**; **MEM 101 / `0.988x`**
+  lower on 9/9 runs; object size **`1.085x`** with `40.7%` `<=` LLVM). Only two
+  newly-introduced upstream kernel shapes remain above parity (`checked_io`
+  whole-tensor `reduce` `3.49×–4.92×`, targeted by opt-in `PLIRON_VSELECT_MASK`;
+  new `tile-DSL` `CpuGemm` f16/bf16 `1.92×–2.08×`, halved from `3.57×–3.67×` by
+  `PLIRON_A64_FMLA16` while f32 `CpuGemm` is already at `1.017×–1.086×`). Caught
+  and fixed 3 default-pipeline miscompiles (`1ee521b2`, `2188dca2`, `01e5a53a`)
+  + `llvm.ldexp` (`86867a28`).
+
 ## Checkouts and branches
 
 | repo | path | branch | base | what the branch adds |
@@ -315,6 +337,7 @@ kernels; median 1132 vs 712 B). Not rated on the card.
 | 2026-12-26 Post-campaign (`ccb5ede1`, load 75–76) | 97 (1.045x) | 150 (0.282x) | 100 | 100 (1.001x) | 111 |
 | 2026-12-27 `lower_to_jit_object` (`bac48fe1`, load 46–56; obj size `1.058x`) | 102 (0.976x) | 150 (0.487x) | 100 | 100 (0.999x) | 113 |
 | **2026-12-27 `+ LEAF_NOFP + a0e06508` (quiet box, load 8.5–19.7; obj size `1.044x`)** | **103 (0.955x)** | **150 (0.226x)** | **100** | **100 (0.996x)** | **114** |
+| 2026-12-27 latest master (`cubecl ffcd704b8`, `01e5a53a`, 36 rows, load 33.8–10.1; obj size `1.085x`) | 86 (1.211x; 0.993x on 25 steady rows) | 150 (0.277x) | 100 | 101 (0.988x) | 107 |
 
 Follow-up `96d6b98c` (`PLIRON_EDGESINK_PUSHLOAD` default-on) further improved
 the 10-row `pool` interleaved geomean from `1.043x` to **`0.990x`** (and cuts

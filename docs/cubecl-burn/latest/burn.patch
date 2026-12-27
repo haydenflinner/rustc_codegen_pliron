@@ -1,0 +1,48 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 96de0cf81..489efa12e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -215,17 +215,17 @@ burn-wgpu = { path = "crates/burn-wgpu", version = "0.23.0-pre.4", default-featu
+ pytorch-reader = { path = "crates/pytorch-reader", version = "0.23.0-pre.4" }
+ 
+ ### For the main burn branch. ###
+-cubecl = { git = "https://github.com/tracel-ai/cubecl", default-features = false, rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb" }
+-cubecl-common = { git = "https://github.com/tracel-ai/cubecl", default-features = false, rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb" }
+-cubecl-environment = { git = "https://github.com/tracel-ai/cubecl", default-features = false, rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb" }
+-cubecl-zspace = { git = "https://github.com/tracel-ai/cubecl", default-features = false, rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb" }
+-cubek = { git = "https://github.com/tracel-ai/cubek", default-features = false, rev = "b5c1f785facca64f4c4a89dcb64f20adbc4eac1c" }
++# cubecl = { git = "https://github.com/tracel-ai/cubecl", default-features = false, rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb" }
++# cubecl-common = { git = "https://github.com/tracel-ai/cubecl", default-features = false, rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb" }
++# cubecl-environment = { git = "https://github.com/tracel-ai/cubecl", default-features = false, rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb" }
++# cubecl-zspace = { git = "https://github.com/tracel-ai/cubecl", default-features = false, rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb" }
++# cubek = { git = "https://github.com/tracel-ai/cubek", default-features = false, rev = "b5c1f785facca64f4c4a89dcb64f20adbc4eac1c" }
+ ### For local development. ###
+-# cubecl = { path = "../cubecl/crates/cubecl", default-features = false }
+-# cubecl-common = { path = "../cubecl/crates/cubecl-common", default-features = false }
+-# cubecl-environment = { path = "../cubecl/crates/cubecl-environment", default-features = false }
+-# cubecl-zspace = { path = "../cubecl/crates/cubecl-zspace", default-features = false }
+-# cubek = { path = "../cubek/crates/cubek", default-features = false }
++cubecl = { path = "../cubecl-latest/crates/cubecl", default-features = false }
++cubecl-common = { path = "../cubecl-latest/crates/cubecl-common", default-features = false }
++cubecl-environment = { path = "../cubecl-latest/crates/cubecl-environment", default-features = false }
++cubecl-zspace = { path = "../cubecl-latest/crates/cubecl-zspace", default-features = false }
++cubek = { path = "../cubek-latest/crates/cubek", default-features = false }
+ ### For the release. ###
+ # cubecl = { version = "=0.12.0-pre.4", default-features = false }
+ # cubecl-common = { version = "=0.12.0-pre.4", default-features = false }
+@@ -252,3 +252,15 @@ opt-level = 3
+ 
+ [profile.dev.package.naga]
+ opt-level = 3
++
++# LOCAL (pliron/kernel-jit-latest): paths below point at one rustc_codegen_pliron checkout
++[patch.crates-io]
++regalloc2 = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/regalloc2" }
++cranelift-codegen = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/cranelift-codegen" }
++cranelift-codegen-meta = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/cranelift-codegen-meta" }
++cranelift-object = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/cranelift-object" }
++cranelift-assembler-x64 = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/cranelift-assembler-x64" }
++cranelift-assembler-x64-meta = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/cranelift-assembler-x64-meta" }
++cranelift-interpreter = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/cranelift-interpreter" }
++cranelift-reader = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/cranelift-reader" }
++rsasm = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/rsasm" }

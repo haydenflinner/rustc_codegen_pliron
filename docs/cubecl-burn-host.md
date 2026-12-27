@@ -14,6 +14,17 @@ still compiled by LLVM; only the Rust that launches them is ours.
 Investigation log (the depthwise weight-gradient bug, two compiler bugs found
 here): [`history/2026-10-29-burn-host.md`](history/2026-10-29-burn-host.md).
 
+**2026-12-27 latest-master double-integration update:** Building latest
+upstream Burn (`d81fd7b09`, `burn-backend-tests --no-default-features --features
+cpu,std,fusion`) with keyed `-Zcodegen-backend` (`rustc_codegen_pliron 01e5a53a`)
+and running kernels with `CUBECL_PLIRON_CLIF=1` (zero LLVM codegen anywhere)
+completed on attempt 1 at **`2.89 GB` peak RSS** (down from `4.5–6.3 GB` in Oct)
+and passed **2,930 / 2,930** non-upstream tests (`0` pliron-only failures, `1`
+shared upstream failure, `8` ignored, `17,924` CLIF kernels, `0` LLVM kernels),
+after catching and fixing 3 default-pipeline miscompiles (`1ee521b2`, `2188dca2`,
+`01e5a53a`). Full evidence and switch-case report:
+[`history/2026-12-27-burn-e2e-report.md`](history/2026-12-27-burn-e2e-report.md).
+
 ## Recipe
 
 Machine this was done on: macOS arm64, 36 GB shared, `nightly-2026-10-22`.

@@ -1,0 +1,57 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 80b416cc..fe103020 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -41,15 +41,15 @@ cubek-swiglu = { path = "crates/cubek-swiglu", version = "0.4.0-pre.4", default-
+ cubek-test-utils = { path = "crates/cubek-test-utils", version = "0.4.0-pre.4", default-features = false }
+ 
+ ### For local development. ###
+-# cubecl = { path = "../cubecl/crates/cubecl", default-features = false }
+-# cubecl-common = { path = "../cubecl/crates/cubecl-common", default-features = false }
+-# cubecl-environment = { path = "../cubecl/crates/cubecl-environment", default-features = false }
+-# cubecl-ir = { path = "../cubecl/crates/cubecl-ir", default-features = false }
++cubecl = { path = "../cubecl-latest/crates/cubecl", default-features = false }
++cubecl-common = { path = "../cubecl-latest/crates/cubecl-common", default-features = false }
++cubecl-environment = { path = "../cubecl-latest/crates/cubecl-environment", default-features = false }
++cubecl-ir = { path = "../cubecl-latest/crates/cubecl-ir", default-features = false }
+ ### For the main cubek branch. ###
+-cubecl = { git = "https://github.com/tracel-ai/cubecl", rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb", default-features = false }
+-cubecl-common = { git = "https://github.com/tracel-ai/cubecl", rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb", default-features = false }
+-cubecl-environment = { git = "https://github.com/tracel-ai/cubecl", rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb", default-features = false }
+-cubecl-ir = { git = "https://github.com/tracel-ai/cubecl", rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb", default-features = false }
++# cubecl = { git = "https://github.com/tracel-ai/cubecl", rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb", default-features = false }
++# cubecl-common = { git = "https://github.com/tracel-ai/cubecl", rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb", default-features = false }
++# cubecl-environment = { git = "https://github.com/tracel-ai/cubecl", rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb", default-features = false }
++# cubecl-ir = { git = "https://github.com/tracel-ai/cubecl", rev = "ffcd704b8805329dd3a2db234c4aecbf9fa73afb", default-features = false }
+ ### For releases ###
+ # cubecl = { version = "=0.12.0-pre.4", default-features = false }
+ # cubecl-common = { version = "=0.12.0-pre.4", default-features = false }
+@@ -105,3 +105,15 @@ opt-level = 3
+ opt-level = 3
+ [profile.dev.package.cubecl-llvm]
+ opt-level = 3
++
++# LOCAL (pliron/kernel-jit-latest): paths below point at one rustc_codegen_pliron checkout
++[patch.crates-io]
++regalloc2 = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/regalloc2" }
++cranelift-codegen = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/cranelift-codegen" }
++cranelift-codegen-meta = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/cranelift-codegen-meta" }
++cranelift-object = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/cranelift-object" }
++cranelift-assembler-x64 = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/cranelift-assembler-x64" }
++cranelift-assembler-x64-meta = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/cranelift-assembler-x64-meta" }
++cranelift-interpreter = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/cranelift-interpreter" }
++cranelift-reader = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/cranelift-reader" }
++rsasm = { path = "/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow/vendor/rsasm" }
+diff --git a/benchmarks/Cargo.toml b/benchmarks/Cargo.toml
+index 5e75646b..330917da 100644
+--- a/benchmarks/Cargo.toml
++++ b/benchmarks/Cargo.toml
+@@ -49,7 +49,7 @@ cubek-std = { workspace = true, default-features = true, features = ["benchmarks
+ cubek-swiglu = { workspace = true, default-features = true, features = ["benchmarks"] }
+ cubek-test-utils = { workspace = true, default-features = true }
+ 
+-cubecl = { workspace = true, features = ["test-runtime", "stdlib"] }
++cubecl = { workspace = true, features = ["test-runtime", "stdlib", "cpu", "pliron-dump"] }
+ half = { workspace = true }
+ 
+ [[bench]]
