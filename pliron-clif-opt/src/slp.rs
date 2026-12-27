@@ -7016,6 +7016,14 @@ fn acc_sel_on() -> bool {
     *ON
 }
 
+fn acc_partial_on() -> bool {
+    pliron_cfg::env_is("PLIRON_SLP_ACC_PARTIAL", "1")
+}
+
+fn acc_sel_cmp64_on() -> bool {
+    pliron_cfg::env_is("PLIRON_SLP_ACC_SEL_CMP64", "1")
+}
+
 /// True if `u` is a `Brif` inside `lp.body` whose condition does NOT use
 /// `val`, and `val` appears ONLY in the `BlockArg` list of loop-exit
 /// destination(s) (`!lp.body.contains(&dest)`), never on any in-loop edge.
@@ -7354,7 +7362,7 @@ fn acc_plan(
                 ps_iso: &mut ps_iso,
                 slot_derived: FxHashMap::default(),
                 acc_params: is_sel.then_some(ps.as_slice()),
-                cmp64,
+                cmp64: cmp64 || (is_sel && acc_sel_cmp64_on()),
                 used_acc_param: false,
                 memo: is_sel.then(Vec::new),
             };
@@ -7910,6 +7918,1443 @@ fn run_acc(
             an.invalidate(func);
             n += 1;
         }
+        if acc_partial_on() && n < 16 {
+            for _ in 0..4 {
+                if n >= 16 {
+                    return n;
+                }
+                if !run_acc_partial_loop(func, an, na, lp) {
+                    break;
+                }
+                func.dfg.resolve_all_aliases();
+                an.invalidate(func);
+                n += 1;
+            }
+        }
     }
     n
+}
+
+// ---- `PLIRON_SLP_ACC_PARTIAL`: partial-width `i16x8` Paeth-style byte loops ----
+
+struct PaethLane {
+    a_j: usize,
+    c_j: usize,
+    /// Optional strength-reduced shadow param `s = imul(c, 3)`.
+    shadow_j: Option<usize>,
+    curr_ld: Inst,
+    curr_arg: Value,
+    curr_imm: i64,
+    curr_lin: Lin,
+    curr_flags: MemFlagsData,
+    prev_ld: Inst,
+    prev_arg: Value,
+    prev_imm: i64,
+    prev_lin: Lin,
+    prev_flags: MemFlagsData,
+    /// Optional separate reload of `prev` feeding `c_next` on the back edge.
+    prev_ld2: Option<(Inst, Value, i64, MemFlagsData)>,
+    st: Inst,
+}
+
+/// Match `uload8.{i16,i32}` (optionally wrapped in `ireduce.i16`) or
+/// `uextend.i16(load.i8)`. Returns `(load_inst, val_arg, imm_off, flags, opt_wrap)`.
+fn match_u8_to_i16_load(
+    func: &Function,
+    blk: Block,
+    v: Value,
+) -> Option<(Inst, Value, i64, MemFlagsData, Option<Inst>)> {
+    use cranelift_codegen::ir::Endianness;
+    let v = func.dfg.resolve_aliases(v);
+    if func.dfg.value_type(v) != cranelift_codegen::ir::types::I16 {
+        return None;
+    }
+    let ValueDef::Result(inst, 0) = func.dfg.try_value_def(v)? else {
+        return None;
+    };
+    if func.layout.inst_block(inst) != Some(blk) {
+        return None;
+    }
+    let check_ld = |li: Inst| -> Option<(Inst, Value, i64, MemFlagsData)> {
+        match func.dfg.insts[li] {
+            InstructionData::Load {
+                opcode,
+                arg,
+                offset,
+                flags,
+            } if matches!(opcode, Opcode::Uload8 | Opcode::Load) => {
+                let fl = func.dfg.mem_flags[flags];
+                if !fl.notrap() || fl.explicit_endianness() == Some(Endianness::Big) {
+                    return None;
+                }
+                if opcode == Opcode::Load
+                    && func.dfg.value_type(func.dfg.first_result(li))
+                        != cranelift_codegen::ir::types::I8
+                {
+                    return None;
+                }
+                Some((
+                    li,
+                    func.dfg.resolve_aliases(arg),
+                    i64::from(i32::from(offset)),
+                    fl,
+                ))
+            }
+            _ => None,
+        }
+    };
+    match func.dfg.insts[inst] {
+        InstructionData::Load {
+            opcode: Opcode::Uload8,
+            ..
+        } => {
+            let (li, arg, off, fl) = check_ld(inst)?;
+            Some((li, arg, off, fl, None))
+        }
+        InstructionData::Unary {
+            opcode: Opcode::Ireduce,
+            arg,
+        } => {
+            let arg = func.dfg.resolve_aliases(arg);
+            let ValueDef::Result(li, 0) = func.dfg.try_value_def(arg)? else {
+                return None;
+            };
+            if func.layout.inst_block(li) != Some(blk) {
+                return None;
+            }
+            if func.dfg.insts[li].opcode() != Opcode::Uload8 {
+                return None;
+            }
+            let (li, a, off, fl) = check_ld(li)?;
+            Some((li, a, off, fl, Some(inst)))
+        }
+        InstructionData::Unary {
+            opcode: Opcode::Uextend,
+            arg,
+        } => {
+            let arg = func.dfg.resolve_aliases(arg);
+            let ValueDef::Result(li, 0) = func.dfg.try_value_def(arg)? else {
+                return None;
+            };
+            if func.layout.inst_block(li) != Some(blk) {
+                return None;
+            }
+            if func.dfg.insts[li].opcode() != Opcode::Load {
+                return None;
+            }
+            let (li, a, off, fl) = check_ld(li)?;
+            Some((li, a, off, fl, Some(inst)))
+        }
+        _ => None,
+    }
+}
+
+/// True if `v` is proven to fit in `0..=255` on entry to the loop.
+fn proven_u8_i16(func: &Function, v: Value) -> bool {
+    let v = func.dfg.resolve_aliases(v);
+    if let Some(k) = const_int(func, v, 4) {
+        return (0..=255).contains(&(k as u16));
+    }
+    let Some(ValueDef::Result(inst, 0)) = func.dfg.try_value_def(v) else {
+        return false;
+    };
+    match func.dfg.insts[inst] {
+        InstructionData::Unary {
+            opcode: Opcode::Uextend,
+            arg,
+        } => func.dfg.value_type(func.dfg.resolve_aliases(arg)) == cranelift_codegen::ir::types::I8,
+        InstructionData::Load {
+            opcode: Opcode::Uload8,
+            ..
+        } => true,
+        InstructionData::Unary {
+            opcode: Opcode::Ireduce,
+            arg,
+        } => {
+            let arg = func.dfg.resolve_aliases(arg);
+            matches!(
+                func.dfg.try_value_def(arg),
+                Some(ValueDef::Result(li, 0)) if func.dfg.insts[li].opcode() == Opcode::Uload8
+            )
+        }
+        _ => false,
+    }
+}
+
+fn match_imul3_i16(func: &Function, v: Value) -> Option<(Value, Inst)> {
+    let v = func.dfg.resolve_aliases(v);
+    let ValueDef::Result(inst, 0) = func.dfg.try_value_def(v)? else {
+        return None;
+    };
+    let InstructionData::Binary {
+        opcode: Opcode::Imul,
+        args: [x, y],
+    } = func.dfg.insts[inst]
+    else {
+        return None;
+    };
+    let (x, y) = (func.dfg.resolve_aliases(x), func.dfg.resolve_aliases(y));
+    if const_int(func, y, 4).map(|k| k as u16) == Some(3) {
+        Some((x, inst))
+    } else if const_int(func, x, 4).map(|k| k as u16) == Some(3) {
+        Some((y, inst))
+    } else {
+        None
+    }
+}
+
+/// Match `icmp` equivalent to `lhs >= rhs` (returning `true`) or `lhs < rhs`
+/// (returning `false`) for signed `i16`.
+fn match_icmp_sge(func: &Function, blk: Block, v: Value, lhs: Value, rhs: Value) -> Option<(Inst, bool)> {
+    use cranelift_codegen::ir::condcodes::IntCC;
+    let v = func.dfg.resolve_aliases(v);
+    let ValueDef::Result(inst, 0) = func.dfg.try_value_def(v)? else {
+        return None;
+    };
+    if func.layout.inst_block(inst) != Some(blk) {
+        return None;
+    }
+    let InstructionData::IntCompare {
+        opcode: Opcode::Icmp,
+        cond,
+        args: [a, b],
+    } = func.dfg.insts[inst]
+    else {
+        return None;
+    };
+    let (a, b) = (func.dfg.resolve_aliases(a), func.dfg.resolve_aliases(b));
+    match cond {
+        IntCC::SignedGreaterThanOrEqual if a == lhs && b == rhs => Some((inst, true)),
+        IntCC::SignedLessThanOrEqual if a == rhs && b == lhs => Some((inst, true)),
+        IntCC::SignedLessThan if a == lhs && b == rhs => Some((inst, false)),
+        IntCC::SignedGreaterThan if a == rhs && b == lhs => Some((inst, false)),
+        _ => None,
+    }
+}
+
+/// Match `icmp` equivalent to `lhs <= rhs` (returning `true`) or `lhs > rhs`
+/// (returning `false`) for signed `i16`.
+fn match_icmp_sle(func: &Function, blk: Block, v: Value, lhs: Value, rhs: Value) -> Option<(Inst, bool)> {
+    use cranelift_codegen::ir::condcodes::IntCC;
+    let v = func.dfg.resolve_aliases(v);
+    let ValueDef::Result(inst, 0) = func.dfg.try_value_def(v)? else {
+        return None;
+    };
+    if func.layout.inst_block(inst) != Some(blk) {
+        return None;
+    }
+    let InstructionData::IntCompare {
+        opcode: Opcode::Icmp,
+        cond,
+        args: [a, b],
+    } = func.dfg.insts[inst]
+    else {
+        return None;
+    };
+    let (a, b) = (func.dfg.resolve_aliases(a), func.dfg.resolve_aliases(b));
+    match cond {
+        IntCC::SignedLessThanOrEqual if a == lhs && b == rhs => Some((inst, true)),
+        IntCC::SignedGreaterThanOrEqual if a == rhs && b == lhs => Some((inst, true)),
+        IntCC::SignedGreaterThan if a == lhs && b == rhs => Some((inst, false)),
+        IntCC::SignedLessThan if a == rhs && b == lhs => Some((inst, false)),
+        _ => None,
+    }
+}
+
+fn match_paeth_channel(
+    func: &Function,
+    us: &crate::uses::Uses,
+    lp: &AccLoop,
+    bargs: &[BlockArg],
+    params: &[Value],
+    param_idx: &FxHashMap<Value, usize>,
+    a_j: usize,
+) -> Option<PaethLane> {
+    use cranelift_codegen::ir::Endianness;
+    let h = lp.h;
+    let a_p = params[a_j];
+    if func.dfg.value_type(a_p) != cranelift_codegen::ir::types::I16 {
+        return None;
+    }
+    let Some(BlockArg::Value(a_next)) = bargs.get(a_j).copied() else {
+        return None;
+    };
+    let a_next = func.dfg.resolve_aliases(a_next);
+    let ValueDef::Result(a_next_inst, 0) = func.dfg.try_value_def(a_next)? else {
+        return None;
+    };
+    if func.layout.inst_block(a_next_inst) != Some(h) {
+        return None;
+    }
+    let InstructionData::Unary {
+        opcode: Opcode::Uextend,
+        arg: out_u8,
+    } = func.dfg.insts[a_next_inst]
+    else {
+        return None;
+    };
+    let out_u8 = func.dfg.resolve_aliases(out_u8);
+    if func.dfg.value_type(out_u8) != cranelift_codegen::ir::types::I8 {
+        return None;
+    }
+    let ValueDef::Result(out_inst, 0) = func.dfg.try_value_def(out_u8)? else {
+        return None;
+    };
+    if func.layout.inst_block(out_inst) != Some(h) {
+        return None;
+    }
+    let InstructionData::Binary {
+        opcode: Opcode::Iadd,
+        args: [oa0, oa1],
+    } = func.dfg.insts[out_inst]
+    else {
+        return None;
+    };
+    let (oa0, oa1) = (func.dfg.resolve_aliases(oa0), func.dfg.resolve_aliases(oa1));
+    // Try both operand orders for `curr_ld + ireduce.i8(sel2)`.
+    let (curr_val, pred_u8) = {
+        let is_red = |v: Value| {
+            matches!(
+                func.dfg.try_value_def(v),
+                Some(ValueDef::Result(i, 0))
+                    if func.layout.inst_block(i) == Some(h)
+                        && func.dfg.insts[i].opcode() == Opcode::Ireduce
+            )
+        };
+        if is_red(oa1) {
+            (oa0, oa1)
+        } else if is_red(oa0) {
+            (oa1, oa0)
+        } else {
+            return None;
+        }
+    };
+    let ValueDef::Result(curr_ld, 0) = func.dfg.try_value_def(curr_val)? else {
+        return None;
+    };
+    if func.layout.inst_block(curr_ld) != Some(h) {
+        return None;
+    }
+    let InstructionData::Load {
+        opcode: Opcode::Load,
+        arg: curr_arg,
+        offset: curr_off,
+        flags: curr_fl_id,
+    } = func.dfg.insts[curr_ld]
+    else {
+        return None;
+    };
+    let curr_flags = func.dfg.mem_flags[curr_fl_id];
+    if !curr_flags.notrap() || curr_flags.explicit_endianness() == Some(Endianness::Big) {
+        return None;
+    }
+    let curr_arg = func.dfg.resolve_aliases(curr_arg);
+    let curr_imm = i64::from(i32::from(curr_off));
+    let (ck, co) = lin(func, curr_arg)?;
+    let curr_lin = (ck, co + curr_imm);
+
+    // `out_u8` must feed `a_next_inst` and one matching `store.i8` (and nothing else).
+    let mut st_opt = None;
+    for &(_, u) in us.sites(out_u8) {
+        if u == a_next_inst {
+            continue;
+        }
+        if st_opt.is_some() || func.layout.inst_block(u) != Some(h) {
+            return None;
+        }
+        let InstructionData::Store {
+            opcode: Opcode::Store,
+            args: [sv, sa],
+            offset: soff,
+            flags: sfl_id,
+        } = func.dfg.insts[u]
+        else {
+            return None;
+        };
+        let sfl = func.dfg.mem_flags[sfl_id];
+        if !sfl.notrap()
+            || sfl.explicit_endianness() == Some(Endianness::Big)
+            || func.dfg.resolve_aliases(sv) != out_u8
+        {
+            return None;
+        }
+        let (sk, so) = lin(func, func.dfg.resolve_aliases(sa))?;
+        if (sk, so + i64::from(i32::from(soff))) != curr_lin {
+            return None;
+        }
+        st_opt = Some(u);
+    }
+    let st = st_opt?;
+
+    // Unpack `ireduce.i8(sel2)`.
+    let ValueDef::Result(pred_inst, 0) = func.dfg.try_value_def(pred_u8)? else {
+        return None;
+    };
+    let InstructionData::Unary {
+        opcode: Opcode::Ireduce,
+        arg: sel2_v,
+    } = func.dfg.insts[pred_inst]
+    else {
+        return None;
+    };
+    let sel2_v = func.dfg.resolve_aliases(sel2_v);
+    let ValueDef::Result(sel2_inst, 0) = func.dfg.try_value_def(sel2_v)? else {
+        return None;
+    };
+    if func.layout.inst_block(sel2_inst) != Some(h) {
+        return None;
+    }
+    let InstructionData::Ternary {
+        opcode: Opcode::Select,
+        args: [c2_v, t2_v, f2_v],
+    } = func.dfg.insts[sel2_inst]
+    else {
+        return None;
+    };
+    let (c2_v, t2_v, f2_v) = (
+        func.dfg.resolve_aliases(c2_v),
+        func.dfg.resolve_aliases(t2_v),
+        func.dfg.resolve_aliases(f2_v),
+    );
+    // Find `(max_ab, sel1)` from `sel2` (handling inverted compare polarity).
+    let try_sel2 = |max_ab: Value, sel1_v: Value, expect_sle: bool| -> Option<(
+        Inst,
+        Inst,
+        Value,
+        usize,
+        Value,
+        Value,
+        Inst,
+        Inst,
+        Inst,
+        Inst,
+        Inst,
+        Inst,
+        Value,
+        i64,
+        MemFlagsData,
+        Option<Inst>,
+        Option<(usize, Value, Inst)>,
+    )> {
+        let ValueDef::Result(max_inst, 0) = func.dfg.try_value_def(max_ab)? else {
+            return None;
+        };
+        if func.layout.inst_block(max_inst) != Some(h) {
+            return None;
+        }
+        let InstructionData::Binary {
+            opcode: Opcode::Smax,
+            args: [mx0, mx1],
+        } = func.dfg.insts[max_inst]
+        else {
+            return None;
+        };
+        let (mx0, mx1) = (func.dfg.resolve_aliases(mx0), func.dfg.resolve_aliases(mx1));
+        let b_val = if mx0 == a_p {
+            mx1
+        } else if mx1 == a_p {
+            mx0
+        } else {
+            return None;
+        };
+        let ValueDef::Result(sel1_inst, 0) = func.dfg.try_value_def(sel1_v)? else {
+            return None;
+        };
+        if func.layout.inst_block(sel1_inst) != Some(h) {
+            return None;
+        }
+        let InstructionData::Ternary {
+            opcode: Opcode::Select,
+            args: [c1_v, t1_v, f1_v],
+        } = func.dfg.insts[sel1_inst]
+        else {
+            return None;
+        };
+        let (c1_v, t1_v, f1_v) = (
+            func.dfg.resolve_aliases(c1_v),
+            func.dfg.resolve_aliases(t1_v),
+            func.dfg.resolve_aliases(f1_v),
+        );
+        // `sel1 = select(p >= max, min, c)` (or flipped polarity).
+        let (min_ab, c_p, expect_sge) = if let Some(&_) = param_idx.get(&f1_v) {
+            (t1_v, f1_v, true)
+        } else if let Some(&_) = param_idx.get(&t1_v) {
+            (f1_v, t1_v, false)
+        } else {
+            return None;
+        };
+        let c_j = *param_idx.get(&c_p)?;
+        if c_j == a_j || func.dfg.value_type(c_p) != cranelift_codegen::ir::types::I16 {
+            return None;
+        }
+        let ValueDef::Result(min_inst, 0) = func.dfg.try_value_def(min_ab)? else {
+            return None;
+        };
+        if func.layout.inst_block(min_inst) != Some(h) {
+            return None;
+        }
+        let InstructionData::Binary {
+            opcode: Opcode::Smin,
+            args: [mn0, mn1],
+        } = func.dfg.insts[min_inst]
+        else {
+            return None;
+        };
+        let (mn0, mn1) = (func.dfg.resolve_aliases(mn0), func.dfg.resolve_aliases(mn1));
+        if !((mn0 == a_p && mn1 == b_val) || (mn0 == b_val && mn1 == a_p)) {
+            return None;
+        }
+        // Extract `p_val` from `c2_v` (`p <= min` or `p > min`).
+        let ValueDef::Result(cmp2_inst, 0) = func.dfg.try_value_def(c2_v)? else {
+            return None;
+        };
+        if func.layout.inst_block(cmp2_inst) != Some(h) {
+            return None;
+        }
+        let InstructionData::IntCompare {
+            opcode: Opcode::Icmp,
+            args: [ca, cb],
+            ..
+        } = func.dfg.insts[cmp2_inst]
+        else {
+            return None;
+        };
+        let (ca, cb) = (func.dfg.resolve_aliases(ca), func.dfg.resolve_aliases(cb));
+        let p_val = if cb == min_ab {
+            ca
+        } else if ca == min_ab {
+            cb
+        } else {
+            return None;
+        };
+        let (cmp2_i, pol2) = match_icmp_sle(func, h, c2_v, p_val, min_ab)?;
+        if pol2 != expect_sle {
+            return None;
+        }
+        let (cmp1_i, pol1) = match_icmp_sge(func, h, c1_v, p_val, max_ab)?;
+        if pol1 != expect_sge {
+            return None;
+        }
+        // `p_val = isub(c3, iadd(a_p, b_val))`.
+        let ValueDef::Result(p_inst, 0) = func.dfg.try_value_def(p_val)? else {
+            return None;
+        };
+        if func.layout.inst_block(p_inst) != Some(h) {
+            return None;
+        }
+        let InstructionData::Binary {
+            opcode: Opcode::Isub,
+            args: [c3_v, sum_v],
+        } = func.dfg.insts[p_inst]
+        else {
+            return None;
+        };
+        let (c3_v, sum_v) = (func.dfg.resolve_aliases(c3_v), func.dfg.resolve_aliases(sum_v));
+        let ValueDef::Result(sum_inst, 0) = func.dfg.try_value_def(sum_v)? else {
+            return None;
+        };
+        if func.layout.inst_block(sum_inst) != Some(h) {
+            return None;
+        }
+        let InstructionData::Binary {
+            opcode: Opcode::Iadd,
+            args: [sa0, sa1],
+        } = func.dfg.insts[sum_inst]
+        else {
+            return None;
+        };
+        let (sa0, sa1) = (func.dfg.resolve_aliases(sa0), func.dfg.resolve_aliases(sa1));
+        if !((sa0 == a_p && sa1 == b_val) || (sa0 == b_val && sa1 == a_p)) {
+            return None;
+        }
+        // `c3_v` is either `imul(c_p, 3)` inside `h` or a shadow param `s_p`.
+        let mut c3_inst_opt = None;
+        let mut shadow = None;
+        if let Some((x, mi)) = match_imul3_i16(func, c3_v)
+            && x == c_p
+            && func.layout.inst_block(mi) == Some(h)
+        {
+            c3_inst_opt = Some(mi);
+        } else if let Some(&s_j) = param_idx.get(&c3_v) {
+            if s_j == a_j || s_j == c_j {
+                return None;
+            }
+            let Some(BlockArg::Value(s_next)) = bargs.get(s_j).copied() else {
+                return None;
+            };
+            let Some(BlockArg::Value(c_next_chk)) = bargs.get(c_j).copied() else {
+                return None;
+            };
+            let c_next_chk = func.dfg.resolve_aliases(c_next_chk);
+            let (sx, s_next_inst) = match_imul3_i16(func, s_next)?;
+            if sx != c_next_chk || func.layout.inst_block(s_next_inst) != Some(h) {
+                return None;
+            }
+            // Verify every entry edge satisfies `s_init == c_init * 3`.
+            for &ei in &lp.entries {
+                let eargs = edge_args(func, ei, h)?;
+                let (BlockArg::Value(si), BlockArg::Value(ci)) = (eargs[s_j], eargs[c_j]) else {
+                    return None;
+                };
+                let (si, ci) = (func.dfg.resolve_aliases(si), func.dfg.resolve_aliases(ci));
+                let ok_const = match (const_int(func, si, 4), const_int(func, ci, 4)) {
+                    (Some(sv), Some(cv)) => (sv as u16) == (cv as u16).wrapping_mul(3),
+                    _ => false,
+                };
+                let ok_mul = match_imul3_i16(func, si).is_some_and(|(x, _)| x == ci);
+                if !ok_const && !ok_mul {
+                    return None;
+                }
+            }
+            shadow = Some((s_j, c3_v, s_next_inst));
+        } else {
+            return None;
+        }
+        let (prev_ld, prev_arg, prev_imm, prev_flags, prev_wrap) =
+            match_u8_to_i16_load(func, h, b_val)?;
+        Some((
+            sel1_inst, cmp1_i, c_p, c_j, max_ab, min_ab, max_inst, min_inst, cmp2_i, p_inst,
+            sum_inst, prev_ld, prev_arg, prev_imm, prev_flags, prev_wrap, shadow,
+        ))
+    };
+
+    let (
+        sel1_inst,
+        cmp1_i,
+        c_p,
+        c_j,
+        _max_ab,
+        _min_ab,
+        max_inst,
+        min_inst,
+        cmp2_i,
+        p_inst,
+        sum_inst,
+        prev_ld,
+        prev_arg,
+        prev_imm,
+        prev_flags,
+        prev_wrap,
+        shadow,
+    ) = try_sel2(t2_v, f2_v, true).or_else(|| try_sel2(f2_v, t2_v, false))?;
+
+    let (pk, po) = lin(func, prev_arg)?;
+    let prev_lin = (pk, po + prev_imm);
+
+    // Match `c_next` on `lp.latch`: either `b_val` itself or a matching reload.
+    let Some(BlockArg::Value(c_next)) = bargs.get(c_j).copied() else {
+        return None;
+    };
+    let c_next = func.dfg.resolve_aliases(c_next);
+    let b_val = func.dfg.first_result(prev_wrap.unwrap_or(prev_ld));
+    let mut prev_ld2 = None;
+    let mut extra_tree = Vec::new();
+    if c_next != b_val {
+        let (l2, a2, o2, fl2, w2) = match_u8_to_i16_load(func, h, c_next)?;
+        let (k2, ko2) = lin(func, a2)?;
+        if (k2, ko2 + o2) != prev_lin {
+            return None;
+        }
+        prev_ld2 = Some((l2, a2, o2, fl2));
+        extra_tree.push(l2);
+        if let Some(w) = w2 {
+            extra_tree.push(w);
+        }
+    }
+
+    // Verify entry range soundness (`a_init`, `c_init` in `0..=255`).
+    for &ei in &lp.entries {
+        let eargs = edge_args(func, ei, h)?;
+        let (BlockArg::Value(ai), BlockArg::Value(ci)) = (eargs[a_j], eargs[c_j]) else {
+            return None;
+        };
+        if !proven_u8_i16(func, ai) || !proven_u8_i16(func, ci) {
+            return None;
+        }
+    }
+
+    // Collect every inst belonging exclusively to this channel.
+    let mut tree = vec![
+        curr_ld,
+        prev_ld,
+        sum_inst,
+        p_inst,
+        min_inst,
+        max_inst,
+        cmp1_i,
+        cmp2_i,
+        sel1_inst,
+        sel2_inst,
+        pred_inst,
+        out_inst,
+        a_next_inst,
+    ];
+    if let Some(w) = prev_wrap {
+        tree.push(w);
+    }
+    if let Some(mi) = {
+        // Re-check whether `c3` was an in-block `imul(c_p, 3)` (not a shadow param).
+        if shadow.is_none() {
+            let InstructionData::Binary {
+                args: [c3_v, _], ..
+            } = func.dfg.insts[p_inst]
+            else {
+                return None;
+            };
+            match_imul3_i16(func, c3_v).map(|(_, mi)| mi)
+        } else {
+            None
+        }
+    } {
+        tree.push(mi);
+    }
+    if let Some((_, _, s_next_inst)) = shadow {
+        tree.push(s_next_inst);
+    }
+    tree.extend(extra_tree);
+
+    let tree_set: FxHashSet<Inst> = tree.iter().copied().collect();
+    // Helper: is `u` a completely dead pure inst (safe to ignore / removed by DCE)?
+    let is_dead_pure = |u: Inst| -> bool {
+        let op = func.dfg.insts[u].opcode();
+        !op.can_load()
+            && !op.can_store()
+            && !op.is_call()
+            && !op.can_trap()
+            && !op.other_side_effects()
+            && !op.is_branch()
+            && !op.is_return()
+            && func
+                .dfg
+                .inst_results(u)
+                .iter()
+                .all(|&r| us.sites(func.dfg.resolve_aliases(r)).is_empty())
+    };
+    // Verify `a_p`, `c_p`, and `shadow.s_p` have NO uses outside `tree_set`.
+    for &p in &[Some(a_p), Some(c_p), shadow.map(|x| x.1)] {
+        let Some(p) = p else { continue };
+        if us.sites(p)
+            .iter()
+            .any(|&(_, u)| !tree_set.contains(&u) && !is_dead_pure(u))
+        {
+            return None;
+        }
+    }
+    // Verify no result of `tree` escapes outside `tree_set` (except `a_next`,
+    // `c_next`, `s_next` on `lp.latch`'s exact slots).
+    let s_next_val = shadow.map(|(_, _, si)| func.dfg.first_result(si));
+    let latch_slot_ok = |val: Value, want_slot: usize| -> bool {
+        match func.dfg.insts[lp.latch] {
+            InstructionData::Jump { .. } => true,
+            InstructionData::Brif { arg, blocks, .. } => {
+                func.dfg.resolve_aliases(arg) != val
+                    && blocks.iter().all(|bc| {
+                        if bc.block(&func.dfg.value_lists) == h {
+                            bc.args(&func.dfg.value_lists)
+                                .enumerate()
+                                .all(|(k, ba)| {
+                                    k == want_slot
+                                        || !matches!(ba, BlockArg::Value(v) if func.dfg.resolve_aliases(v) == val)
+                                })
+                        } else {
+                            !bc.args(&func.dfg.value_lists).any(|ba| {
+                                matches!(ba, BlockArg::Value(v) if func.dfg.resolve_aliases(v) == val)
+                            })
+                        }
+                    })
+            }
+            _ => false,
+        }
+    };
+    for &ti in &tree {
+        for &r in func.dfg.inst_results(ti) {
+            let rv = func.dfg.resolve_aliases(r);
+            for &(_, u) in us.sites(rv) {
+                if tree_set.contains(&u) || is_dead_pure(u) {
+                    continue;
+                }
+                if u == st && rv == out_u8 {
+                    continue;
+                }
+                if u == lp.latch {
+                    if rv == a_next && latch_slot_ok(rv, a_j) {
+                        continue;
+                    }
+                    if rv == c_next && latch_slot_ok(rv, c_j) {
+                        continue;
+                    }
+                    if let Some((_, _, _)) = shadow
+                        && Some(rv) == s_next_val
+                        && latch_slot_ok(rv, shadow.unwrap().0)
+                    {
+                        continue;
+                    }
+                }
+                return None;
+            }
+        }
+    }
+
+    Some(PaethLane {
+        a_j,
+        c_j,
+        shadow_j: shadow.map(|x| x.0),
+        curr_ld,
+        curr_arg,
+        curr_imm,
+        curr_lin,
+        curr_flags,
+        prev_ld,
+        prev_arg,
+        prev_imm,
+        prev_lin,
+        prev_flags,
+        prev_ld2,
+        st,
+    })
+}
+
+fn load_nbytes_i8x16(
+    cur: &mut FuncCursor,
+    n: usize,
+    zero_v16: Value,
+    base: Value,
+    off: i32,
+    flags: MemFlagsData,
+) -> Value {
+    use cranelift_codegen::ir::{Endianness, types};
+    let fl = wide_flags(flags);
+    let mut bfl = MemFlagsData::new();
+    bfl.set_endianness(Endianness::Little);
+    match n {
+        2 => {
+            let w = cur.ins().load(types::I16, fl, base, off);
+            let v = cur.ins().insertlane(zero_v16, w, 0);
+            cur.ins().bitcast(types::I8X16, bfl, v)
+        }
+        4 => {
+            let w = cur.ins().load(types::I32, fl, base, off);
+            let z = cur.ins().bitcast(types::I32X4, bfl, zero_v16);
+            let v = cur.ins().insertlane(z, w, 0);
+            cur.ins().bitcast(types::I8X16, bfl, v)
+        }
+        8 => {
+            let w = cur.ins().load(types::I64, fl, base, off);
+            let z = cur.ins().bitcast(types::I64X2, bfl, zero_v16);
+            let v = cur.ins().insertlane(z, w, 0);
+            cur.ins().bitcast(types::I8X16, bfl, v)
+        }
+        _ => unreachable!("partial paeth width must be 2, 4, or 8"),
+    }
+}
+
+fn store_nbytes_i8x16(
+    cur: &mut FuncCursor,
+    n: usize,
+    out_i8: Value,
+    base: Value,
+    off: i32,
+    flags: MemFlagsData,
+) {
+    use cranelift_codegen::ir::{Endianness, types};
+    let fl = wide_flags(flags);
+    let mut bfl = MemFlagsData::new();
+    bfl.set_endianness(Endianness::Little);
+    let w = match n {
+        2 => {
+            let v = cur.ins().bitcast(types::I16X8, bfl, out_i8);
+            cur.ins().extractlane(v, 0)
+        }
+        4 => {
+            let v = cur.ins().bitcast(types::I32X4, bfl, out_i8);
+            cur.ins().extractlane(v, 0)
+        }
+        8 => {
+            let v = cur.ins().bitcast(types::I64X2, bfl, out_i8);
+            cur.ins().extractlane(v, 0)
+        }
+        _ => unreachable!("partial paeth width must be 2, 4, or 8"),
+    };
+    cur.ins().store(fl, w, base, off);
+}
+
+fn run_acc_partial_loop(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    na: &FxHashSet<Value>,
+    lp: &AccLoop,
+) -> bool {
+    // Restrict to single-block natural loops (e.g. `png::filter::unfilter`
+    // 2/3/4/6/8-bpp Paeth loops).
+    if lp.body.len() != 1 {
+        return false;
+    }
+    let h = lp.h;
+    let chosen: Option<(Vec<PaethLane>, bool)> = {
+        an.cfg_dt(func);
+        let an_ref = &*an;
+        let us = an_ref.uses(func);
+        let Some(bargs) = edge_args(func, lp.latch, h) else {
+            return false;
+        };
+        let params: Vec<Value> = func.dfg.block_params(h).to_vec();
+        let param_idx: FxHashMap<Value, usize> = params
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| (p, i))
+            .collect();
+        let mut cands = Vec::new();
+        for a_j in 0..params.len() {
+            if let Some(l) = match_paeth_channel(func, &us, lp, &bargs, &params, &param_idx, a_j) {
+                cands.push(l);
+            }
+        }
+        if cands.len() < 2 {
+            return false;
+        }
+        let insts: Vec<Inst> = func.layout.block_insts(h).collect();
+        let mut pos = PosMap::new(func);
+        pos.load(&insts);
+        let dead_set = std::cell::RefCell::new(FxHashSet::default());
+        let us_ctx = Uses {
+            shared: us.clone(),
+            dead: &dead_set,
+            extra: FxHashMap::default(),
+            covers: FxHashMap::default(),
+            snap: func.dfg.num_insts(),
+        };
+        let mut ps_iso = None;
+        let mut ctx = Ctx {
+            func,
+            domtree: an_ref.domtree(),
+            pos: &pos,
+            insts: &insts,
+            block: h,
+            emit: insts.len().saturating_sub(1),
+            min_load: usize::MAX,
+            uses: &us_ctx,
+            members: FxHashSet::default(),
+            tloads: Vec::new(),
+            tree: FxHashSet::default(),
+            na,
+            ps_iso: &mut ps_iso,
+            slot_derived: FxHashMap::default(),
+            acc_params: None,
+            cmp64: false,
+            used_acc_param: false,
+            memo: None,
+        };
+        // Group by `(curr_lin.0, prev_lin.0)` and sort by `curr_lin.1`.
+        let mut by_base: Vec<(
+            (SmallVec<[(LinBase, i64); 8]>, SmallVec<[(LinBase, i64); 8]>),
+            Vec<usize>,
+        )> = Vec::new();
+        for (i, l) in cands.iter().enumerate() {
+            if let Some((_, idxs)) = by_base
+                .iter_mut()
+                .find(|(k, _)| k.0 == l.curr_lin.0 && k.1 == l.prev_lin.0)
+            {
+                idxs.push(i);
+            } else {
+                by_base.push(((l.curr_lin.0.clone(), l.prev_lin.0.clone()), vec![i]));
+            }
+        }
+        by_base.sort_by_key(|(_, idxs)| std::cmp::Reverse(idxs.len()));
+        let mut pick: Option<(Vec<usize>, bool)> = None;
+        for (_, mut idxs) in by_base {
+            idxs.sort_by_key(|&i| cands[i].curr_lin.1);
+            // Find maximal contiguous runs stepping +1 on both `curr` and `prev`.
+            let mut rs = 0;
+            while rs < idxs.len() {
+                let mut re = rs + 1;
+                while re < idxs.len() {
+                    let prev = &cands[idxs[re - 1]];
+                    let cur = &cands[idxs[re]];
+                    if cur.curr_lin.1 == prev.curr_lin.1 + 1
+                        && cur.prev_lin.1 == prev.prev_lin.1 + 1
+                    {
+                        re += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let run = &idxs[rs..re];
+                let rlen = run.len();
+                let (start, width) = if rlen >= 8 {
+                    (0, 8)
+                } else if rlen >= 4 {
+                    (0, 4)
+                } else if rlen == 3 {
+                    // For 3-bpp, leave byte 0 scalar at offset +0 and pack bytes 1..3.
+                    (1, 2)
+                } else if rlen >= 2 {
+                    (0, 2)
+                } else {
+                    rs = re;
+                    continue;
+                };
+                let g = &run[start..start + width];
+                // Ensure distinct header params and distinct insts across lanes.
+                let mut seen_p = FxHashSet::default();
+                let mut uniq = true;
+                for &idx in g {
+                    let l = &cands[idx];
+                    if !seen_p.insert(l.a_j)
+                        || !seen_p.insert(l.c_j)
+                        || l.shadow_j.is_some_and(|sj| !seen_p.insert(sj))
+                    {
+                        uniq = false;
+                        break;
+                    }
+                }
+                if !uniq {
+                    rs = re;
+                    continue;
+                }
+                let g0 = &cands[g[0]];
+                if i32::try_from(g0.curr_imm).is_err() || i32::try_from(g0.prev_imm).is_err() {
+                    rs = re;
+                    continue;
+                }
+                let member_stores: FxHashSet<Inst> = g.iter().map(|&i| cands[i].st).collect();
+                let curr_min = g.iter().map(|&i| pos_at(&pos, cands[i].curr_ld)).min().unwrap();
+                let prev_min = g.iter().map(|&i| pos_at(&pos, cands[i].prev_ld)).min().unwrap();
+                let st_max = g.iter().map(|&i| pos_at(&pos, cands[i].st)).max().unwrap();
+                // Lane 0's address values must dominate the merged load/store points.
+                if !ctx.avail_at(g0.curr_arg, curr_min) || !ctx.avail_at(g0.prev_arg, prev_min) {
+                    rs = re;
+                    continue;
+                }
+                if !ctx.avail_at(g0.curr_arg, st_max) {
+                    rs = re;
+                    continue;
+                }
+                let w = width as i64;
+                let entry_blk = func.layout.entry_block();
+                let is_na_entry = |v: Value| -> bool {
+                    na.contains(&v)
+                        && matches!(
+                            func.dfg.try_value_def(v),
+                            Some(ValueDef::Param(b, _)) if Some(b) == entry_blk
+                        )
+                };
+                // True if `t` is manifestly a non-pointer integer offset (either
+                // a compile-time constant or an `h` param initialized to a
+                // constant / stepped by constant `iadd`, or `imul(such_param, k)`).
+                let is_int_iv = |v: Value| -> bool {
+                    if iconst_val(func, v).is_some() {
+                        return true;
+                    }
+                    let check_param = |p: Value| -> bool {
+                        if !matches!(func.dfg.try_value_def(p), Some(ValueDef::Param(b, _)) if b == h)
+                        {
+                            return false;
+                        }
+                        let Some(pj) = params.iter().position(|&x| x == p) else {
+                            return false;
+                        };
+                        let entry_const = lp.entries.iter().all(|&ei| {
+                            edge_args(func, ei, h)
+                                .and_then(|a| a.get(pj).copied())
+                                .is_some_and(|ba| match ba {
+                                    BlockArg::Value(ev) => iconst_val(func, ev).is_some(),
+                                    _ => false,
+                                })
+                        });
+                        if !entry_const {
+                            return false;
+                        }
+                        let Some(BlockArg::Value(lv)) = bargs.get(pj).copied() else {
+                            return false;
+                        };
+                        let lv = func.dfg.resolve_aliases(lv);
+                        matches!(
+                            func.dfg.try_value_def(lv).and_then(|d| d.inst()),
+                            Some(li) if matches!(
+                                func.dfg.insts[li],
+                                InstructionData::Binary { opcode: Opcode::Iadd, args: [x, y] }
+                                if (func.dfg.resolve_aliases(x) == p && iconst_val(func, y).is_some())
+                                    || (func.dfg.resolve_aliases(y) == p && iconst_val(func, x).is_some())
+                            )
+                        )
+                    };
+                    if check_param(v) {
+                        return true;
+                    }
+                    if let Some(li) = func.dfg.try_value_def(v).and_then(|d| d.inst())
+                        && let InstructionData::Binary {
+                            opcode: Opcode::Imul,
+                            args: [x, y],
+                        } = func.dfg.insts[li]
+                    {
+                        let (x, y) = (func.dfg.resolve_aliases(x), func.dfg.resolve_aliases(y));
+                        return (check_param(x) && iconst_val(func, y).is_some())
+                            || (check_param(y) && iconst_val(func, x).is_some());
+                    }
+                    false
+                };
+                let na_entry_base = |l: &Lin| -> Option<Value> {
+                    let mut base = None;
+                    for &(ref b, c) in &l.0 {
+                        if let LinBase::Val(v) = *b {
+                            if is_na_entry(v) && c == 1 {
+                                if base.is_some() {
+                                    return None;
+                                }
+                                base = Some(v);
+                            } else if is_int_iv(v) {
+                                continue;
+                            } else {
+                                return None;
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                    base
+                };
+                let mut paeth_disjoint =
+                    |ctx: &mut Ctx, ia: Inst, la: &Lin, sa: i64, ib: Inst, lb: &Lin, sb: i64| -> bool {
+                        if ctx.mem_disjoint(ia, la, sa, ib, lb, sb) {
+                            return true;
+                        }
+                        // Two distinct `noalias` entry-block pointer parameters
+                        // indexed by pure integer IV offsets cannot alias each
+                        // other (even when `may_overlap` is conservative on
+                        // distinct `Root::V`s).
+                        if let (Some(va), Some(vb)) = (na_entry_base(la), na_entry_base(lb))
+                            && va != vb
+                        {
+                            return true;
+                        }
+                        false
+                    };
+                // Check non-member writers between `min(curr_min, prev_min)` and `st_max`.
+                let mut ok = true;
+                for pp in curr_min.min(prev_min)..=st_max {
+                    let wi = insts[pp];
+                    if !writer(func, wi) || member_stores.contains(&wi) {
+                        continue;
+                    }
+                    let Some((wl, wsz, true)) = ctx.inst_lin(wi) else {
+                        ok = false;
+                        break;
+                    };
+                    if pp >= curr_min
+                        && !paeth_disjoint(&mut ctx, wi, &wl, wsz, g0.curr_ld, &g0.curr_lin, w)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    if pp >= prev_min
+                        && pp <= g.iter().map(|&i| pos_at(&pos, cands[i].prev_ld)).max().unwrap()
+                        && !paeth_disjoint(&mut ctx, wi, &wl, wsz, g0.prev_ld, &g0.prev_lin, w)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    rs = re;
+                    continue;
+                }
+                // Determine whether `b_vec` can be reused directly for `c_next_vec`.
+                let mut reuse_prev = true;
+                for &idx in g {
+                    if let Some((l2, _, _, _)) = cands[idx].prev_ld2 {
+                        let p2 = pos_at(&pos, l2);
+                        for pp in prev_min..=p2 {
+                            let wi = insts[pp];
+                            if !writer(func, wi) {
+                                continue;
+                            }
+                            let Some((wl, wsz, true)) = ctx.inst_lin(wi) else {
+                                reuse_prev = false;
+                                break;
+                            };
+                            if !paeth_disjoint(&mut ctx, wi, &wl, wsz, g0.prev_ld, &g0.prev_lin, w) {
+                                reuse_prev = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !reuse_prev {
+                    // Reload `prev` safely after the stores; verify lane 0 reload
+                    // address dominates and no non-member writer sits inside the reload span.
+                    let (p2_min, p2_max) = g
+                        .iter()
+                        .filter_map(|&i| cands[i].prev_ld2.map(|x| pos_at(&pos, x.0)))
+                        .fold((usize::MAX, 0usize), |(mn, mx), p| (mn.min(p), mx.max(p)));
+                    let Some((_, a2_0, o2_0, _)) = cands[g[0]].prev_ld2 else {
+                        rs = re;
+                        continue;
+                    };
+                    if i32::try_from(o2_0).is_err() || !ctx.avail_at(a2_0, p2_max) {
+                        rs = re;
+                        continue;
+                    }
+                    let mut reload_ok = true;
+                    for pp in p2_min..=p2_max {
+                        let wi = insts[pp];
+                        if !writer(func, wi) {
+                            continue;
+                        }
+                        let Some((wl, wsz, true)) = ctx.inst_lin(wi) else {
+                            reload_ok = false;
+                            break;
+                        };
+                        if !ctx.mem_disjoint(wi, &wl, wsz, g0.prev_ld, &g0.prev_lin, w) {
+                            reload_ok = false;
+                            break;
+                        }
+                    }
+                    if !reload_ok {
+                        rs = re;
+                        continue;
+                    }
+                }
+                pick = Some((g.to_vec(), reuse_prev));
+                break;
+            }
+            if pick.is_some() {
+                break;
+            }
+        }
+        let Some((g_idxs, reuse_prev)) = pick else {
+            return false;
+        };
+        let mut chosen_lanes = Vec::with_capacity(g_idxs.len());
+        let g_set: FxHashSet<usize> = g_idxs.into_iter().collect();
+        // Preserve offset order (`g_idxs` order).
+        let mut tmp: Vec<(usize, PaethLane)> = cands
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| g_set.contains(i))
+            .collect();
+        tmp.sort_by_key(|(_, l)| l.curr_lin.1);
+        for (_, l) in tmp {
+            chosen_lanes.push(l);
+        }
+        Some((chosen_lanes, reuse_prev))
+    };
+
+    let Some((lanes, reuse_prev)) = chosen else {
+        return false;
+    };
+    let n = lanes.len();
+    let vt = cranelift_codegen::ir::types::I16X8;
+
+    // Emit constants in the preheader when there is a single entry edge so
+    // `splat(0)` / `splat(3)` are hoisted out of the loop immediately.
+    let (zero_v16, three_v16) = {
+        let mut cur = if lp.entries.len() == 1 {
+            FuncCursor::new(func).at_inst(lp.entries[0])
+        } else {
+            FuncCursor::new(func).at_top(h)
+        };
+        let z = cur.ins().iconst(cranelift_codegen::ir::types::I16, 0);
+        let t = cur.ins().iconst(cranelift_codegen::ir::types::I16, 3);
+        (cur.ins().splat(vt, z), cur.ins().splat(vt, t))
+    };
+
+    let a_pv = func.dfg.append_block_param(h, vt);
+    let c_pv = func.dfg.append_block_param(h, vt);
+
+    // Emit packed `curr` and `prev` loads at their lane-0 positions, then the
+    // vector Paeth body + packed `store` right before the last scalar store.
+    let l0 = &lanes[0];
+    let curr_i8 = {
+        let mut cur = FuncCursor::new(func).at_inst(l0.curr_ld);
+        load_nbytes_i8x16(&mut cur, n, zero_v16, l0.curr_arg, l0.curr_imm as i32, l0.curr_flags)
+    };
+    let b_vec = {
+        let mut cur = FuncCursor::new(func).at_inst(l0.prev_ld);
+        if n == 8 {
+            cur.ins().uload8x8(wide_flags(l0.prev_flags), l0.prev_arg, l0.prev_imm as i32)
+        } else {
+            let v8 = load_nbytes_i8x16(
+                &mut cur,
+                n,
+                zero_v16,
+                l0.prev_arg,
+                l0.prev_imm as i32,
+                l0.prev_flags,
+            );
+            cur.ins().uwiden_low(v8)
+        }
+    };
+    let last_st = lanes
+        .iter()
+        .map(|l| l.st)
+        .max_by(|a, b| func.layout.pp_cmp(*a, *b))
+        .unwrap();
+    let a_next_vec = {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        let mut cur = FuncCursor::new(func).at_inst(last_st);
+        let c3 = cur.ins().imul(c_pv, three_v16);
+        let sum_ab = cur.ins().iadd(a_pv, b_vec);
+        let p = cur.ins().isub(c3, sum_ab);
+        let mn = cur.ins().smin(a_pv, b_vec);
+        let mx = cur.ins().smax(a_pv, b_vec);
+        // `sel1 = select(p >= mx, mn, c)` == `bitselect(mx > p, c, mn)`.
+        let gt_mx_p = cur.ins().icmp(IntCC::SignedGreaterThan, mx, p);
+        let sel1 = cur.ins().bitselect(gt_mx_p, c_pv, mn);
+        // `sel2 = select(p <= mn, mx, sel1)` == `bitselect(p > mn, sel1, mx)`.
+        let gt_p_mn = cur.ins().icmp(IntCC::SignedGreaterThan, p, mn);
+        let sel2 = cur.ins().bitselect(gt_p_mn, sel1, mx);
+        let pred_i8 = cur.ins().unarrow(sel2, sel2);
+        let out_i8 = cur.ins().iadd(curr_i8, pred_i8);
+        store_nbytes_i8x16(
+            &mut cur,
+            n,
+            out_i8,
+            l0.curr_arg,
+            l0.curr_imm as i32,
+            l0.curr_flags,
+        );
+        cur.ins().uwiden_low(out_i8)
+    };
+    let c_next_vec = if reuse_prev {
+        b_vec
+    } else {
+        let (l2_0, a2_0, o2_0, fl2_0) = l0.prev_ld2.expect("reload required when !reuse_prev");
+        let last_l2 = lanes
+            .iter()
+            .filter_map(|l| l.prev_ld2.map(|x| x.0))
+            .max_by(|a, b| func.layout.pp_cmp(*a, *b))
+            .unwrap_or(l2_0);
+        let mut cur = FuncCursor::new(func).at_inst(last_l2);
+        if n == 8 {
+            cur.ins().uload8x8(wide_flags(fl2_0), a2_0, o2_0 as i32)
+        } else {
+            let v8 = load_nbytes_i8x16(&mut cur, n, zero_v16, a2_0, o2_0 as i32, fl2_0);
+            cur.ins().uwiden_low(v8)
+        }
+    };
+
+    // Helper to build the initial `i16x8` vector for an entry edge (padding
+    // unused upper lanes with 0).
+    let build_init = |func: &mut Function, ei: Inst, inits: &[Value]| -> Value {
+        let mut c = FuncCursor::new(func).at_inst(ei);
+        if inits.len() == 8 && inits.iter().all(|&v| v == inits[0]) {
+            c.ins().splat(vt, inits[0])
+        } else if inits.iter().all(|&v| const_int(c.func, v, 4).is_some()) {
+            let mut bytes = [0u8; 16];
+            for (k, &v) in inits.iter().enumerate() {
+                let b = (const_int(c.func, v, 4).unwrap() as u16).to_le_bytes();
+                bytes[2 * k..2 * k + 2].copy_from_slice(&b);
+            }
+            if bytes.iter().all(|&x| x == 0) {
+                let z = c.ins().iconst(cranelift_codegen::ir::types::I16, 0);
+                c.ins().splat(vt, z)
+            } else {
+                let ch = c
+                    .func
+                    .dfg
+                    .constants
+                    .insert(cranelift_codegen::ir::ConstantData::from(&bytes[..]));
+                c.ins().vconst(vt, ch)
+            }
+        } else {
+            let mut v = if inits.iter().all(|&x| x == inits[0]) {
+                c.ins().splat(vt, inits[0])
+            } else {
+                let z = c.ins().iconst(cranelift_codegen::ir::types::I16, 0);
+                let mut acc = c.ins().splat(vt, z);
+                for (k, &x) in inits.iter().enumerate() {
+                    acc = c.ins().insertlane(acc, x, k as u8);
+                }
+                acc
+            };
+            if inits.len() == 1 {
+                v = c.ins().splat(vt, inits[0]);
+            }
+            v
+        }
+    };
+
+    for &ei in &lp.entries {
+        let Some(mut args) = edge_args(func, ei, h) else {
+            continue;
+        };
+        let a_inits: Vec<Value> = lanes
+            .iter()
+            .map(|l| match args[l.a_j] {
+                BlockArg::Value(v) => func.dfg.resolve_aliases(v),
+                _ => unreachable!("paeth a_j entry arg"),
+            })
+            .collect();
+        let c_inits: Vec<Value> = lanes
+            .iter()
+            .map(|l| match args[l.c_j] {
+                BlockArg::Value(v) => func.dfg.resolve_aliases(v),
+                _ => unreachable!("paeth c_j entry arg"),
+            })
+            .collect();
+        let a_iv = build_init(func, ei, &a_inits);
+        let c_iv = build_init(func, ei, &c_inits);
+        args.push(BlockArg::Value(a_iv));
+        args.push(BlockArg::Value(c_iv));
+        set_edge_args(func, ei, h, args);
+    }
+    {
+        let mut args = edge_args(func, lp.latch, h).unwrap();
+        args.push(BlockArg::Value(a_next_vec));
+        args.push(BlockArg::Value(c_next_vec));
+        set_edge_args(func, lp.latch, h, args);
+    }
+
+    // Drop the scalar `a`, `c`, and optional `shadow` params from `h`.
+    let mut drop: FxHashSet<usize> = FxHashSet::default();
+    for l in &lanes {
+        drop.insert(l.a_j);
+        drop.insert(l.c_j);
+        if let Some(sj) = l.shadow_j {
+            drop.insert(sj);
+        }
+    }
+    let old: Vec<Value> = func
+        .dfg
+        .detach_block_params(h)
+        .as_slice(&func.dfg.value_lists)
+        .to_vec();
+    for (k, &v) in old.iter().enumerate() {
+        if drop.contains(&k) {
+            continue;
+        }
+        let vty = func.dfg.value_type(v);
+        let nv = func.dfg.append_block_param(h, vty);
+        func.dfg.change_to_alias(v, nv);
+    }
+    for &e in &lp.entries {
+        let args: Vec<BlockArg> = edge_args(func, e, h)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .filter(|(k, _)| !drop.contains(k))
+            .map(|(_, a)| a)
+            .collect();
+        set_edge_args(func, e, h, args);
+    }
+    {
+        let args: Vec<BlockArg> = edge_args(func, lp.latch, h)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .filter(|(k, _)| !drop.contains(k))
+            .map(|(_, a)| a)
+            .collect();
+        set_edge_args(func, lp.latch, h, args);
+    }
+
+    // Remove the scalar stores (dead ALU / loads are swept by
+    // `remove_dead_insts` in `run_inner`).
+    for l in &lanes {
+        func.layout.remove_inst(l.st);
+    }
+    if pliron_cfg::env_is("PLIRON_XPACK_DEBUG", "1") {
+        tracing::debug!(target: "pliron::slp", "slpacc_partial: {} paeth lanes at {}", n, h);
+    }
+    true
 }

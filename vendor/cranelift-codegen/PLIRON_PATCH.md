@@ -6684,3 +6684,13 @@ into `bxor.i8 a, b` when both operands are non-constant `{0, 1}` booleans
 exclusively by `brif`/`select`. Turns `cmp; setne` (x86-64) or `cmp; cset`
 (aarch64) into a single `xor`/`eor` (e.g. `BooleanArray::from_unary` negate
 predicate). Test `pliron-clif-opt/tests/bool_ne_xor.rs`.
+
+### x86-64 `sshr.i64x2(vec, 63)` 2-op SSE2 lowering
+
+`src/isa/x64/lower.isle` (`lower_i64x2_sshr_imm`, rule 1 for `imm == 63`).
+Broadcasts each 64-bit lane's sign bit into all 64 bits with `psrad $31;
+pshufd $0xf5` (2 baseline SSE2 ops) instead of falling through to the
+general `imm > 32` weave (7 ops with duplicate `psrad`/`pshufd` and
+`punpckldq`). Combined with `PLIRON_SLP_ACC_SEL_CMP64=1`, cuts `popular-arrow`
+x86-64 from `205.01M` (`+2.78M` vs scalar) to `196.38M` (`-5.85M` vs scalar,
+`1.0035x` LLVM).

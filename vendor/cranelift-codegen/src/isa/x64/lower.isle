@@ -1452,6 +1452,13 @@
           )
           (x64_punpckldq low32 high32)))
 
+;; PLIRON: `sshr.i64x2(vec, 63)` broadcasts each lane's sign bit into all 64
+;; bits in 2 ops (`psrad $31; pshufd $0xf5`) instead of the 5-7 op general
+;; `imm > 32` weave below.
+(rule 1 (lower_i64x2_sshr_imm vec 63)
+        (let ((s Xmm (x64_psrad vec (xmi_imm 31))))
+          (x64_pshufd s 0b11_11_01_01)))
+
 ;; Shifts >= 32 use one `psrad` to generate the upper bits and second `psrad` to
 ;; generate the lower bits. Everything is then woven back together with
 ;; shuffles.
