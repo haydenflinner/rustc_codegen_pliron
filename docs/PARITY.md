@@ -2137,9 +2137,15 @@ in the scoreboard and in the linked history files.
   exactfull-off control is 23,143,791 (x0.959), so the full peel adds
   the last 734,421 I/op of the win. Kernel collateral is small exact-count
   noise (mostly ±0.2%; deterministic x64 strwork callgrind +0.001%).
-- **CubeCL kernels**: f16 GEMM is the largest gap (per-leaf widen and
-  narrow where LLVM keeps packed ops); x86-64 not run.
-  [`cubecl-burn.md`](cubecl-burn.md#what-is-next).
+- **CubeCL kernels** (2026-12-27 quiet-box re-measurement, [`history/2026-12-27-eh-gate-and-a64-leaf-nofp.md`](history/2026-12-27-eh-gate-and-a64-leaf-nofp.md)):
+  AArch64 card **114 overall** (**SPD 103** at **`0.955x`**, **CMP 150** at
+  **`0.226x`** = 4.42× faster across 348 kernels with `0/348` slower, **COR 100**
+  with `cubecl-cpu` 1,068/1,068 in `19 s` vs LLVM `35 s`, **MEM 100** at
+  **`0.996x`**); object size dropped `1.68x → 1.326x → 1.058x`
+  (`lower_to_jit_object`) **`→ 1.044x`** (`PLIRON_A64_LEAF_NOFP` + `a0e06508`,
+  `165/348` kernels `<=` LLVM); x86-64 cross-compile tail closed (Haswell
+  `-15.3%`, SSE2 `-42.9%` / `0` `fmaf` libcalls).
+  [`cubecl-burn.md`](cubecl-burn.md#the-card).
 
 ### Compile time
 

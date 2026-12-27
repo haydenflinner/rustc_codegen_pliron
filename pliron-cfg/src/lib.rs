@@ -31,7 +31,7 @@ pub struct PassConfig {
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
 /// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`,
-/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD`, `PLIRON_A64_PMULL_LANE`, `PLIRON_A64_UABDL`, `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT`, `PLIRON_A64_FLAGDUP`, `PLIRON_A64_NEGSHL`, `PLIRON_A64_ADDLSL1`, `PLIRON_A64_BITBIF`, `PLIRON_A64_SHIFTREG`, `PLIRON_A64_TLSOUT`, `PLIRON_A64_ATOMFREE`, `PLIRON_REMAT_SADDR_IDX`, `PLIRON_ELABKEEP_EXACT`, `PLIRON_ELABKEEP_ADDR`, `PLIRON_XORSEL`, `PLIRON_ROTVAR`, `PLIRON_SHIFT_NEG`, `PLIRON_UEXT32_ALU`, `PLIRON_A64_DIV_NONZERO`, `PLIRON_PREIDX`, `PLIRON_AMODESHARE_ISHL`, `PLIRON_A64_POPCNT_VEC` and `PLIRON_SHRINKWRAP_FRAME` (aarch64; its unset value is mode `2`), `PLIRON_X64_SSE2SHUF` (x86-64 without SSSE3), `PLIRON_X64_ANDZF` (x86-64), and the vendored
+/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD`, `PLIRON_A64_PMULL_LANE`, `PLIRON_A64_UABDL`, `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT`, `PLIRON_A64_FLAGDUP`, `PLIRON_A64_NEGSHL`, `PLIRON_A64_ADDLSL1`, `PLIRON_A64_BITBIF`, `PLIRON_A64_SHIFTREG`, `PLIRON_A64_TLSOUT`, `PLIRON_A64_ATOMFREE`, `PLIRON_REMAT_SADDR_IDX`, `PLIRON_ELABKEEP_EXACT`, `PLIRON_ELABKEEP_ADDR`, `PLIRON_XORSEL`, `PLIRON_ROTVAR`, `PLIRON_SHIFT_NEG`, `PLIRON_UEXT32_ALU`, `PLIRON_A64_DIV_NONZERO`, `PLIRON_PREIDX`, `PLIRON_AMODESHARE_ISHL`, `PLIRON_A64_POPCNT_VEC`, `PLIRON_A64_LEAF_NOFP` and `PLIRON_SHRINKWRAP_FRAME` (aarch64; its unset value is mode `2`), `PLIRON_X64_SSE2SHUF` (x86-64 without SSSE3), `PLIRON_X64_ANDZF` (x86-64), and the vendored
 /// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`,
 /// `PLIRON_WTREE_EFFECT`, `PLIRON_WDCE`, `PLIRON_WIVREBASE`
 /// (and `PLIRON_WBRIF`, whose unset value is the `lean` mode), and
@@ -42,6 +42,24 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-27 (`docs/history/2026-12-27-eh-gate-and-a64-leaf-nofp.md`):
+    // Gate native `.eh_frame`/`__eh_frame`/`.pdata` emission and Cranelift's
+    // `unwind_info` ISA flag on `unwind || sess.must_emit_unwind_tables()`
+    // instead of emitting unconditionally (`cgupool.rs`, `lib.rs`,
+    // `cgucache.rs`). Matches stock rustc: omits unwind tables on
+    // `-Cpanic=abort` when `must_emit_unwind_tables()` is false (`-Cforce-
+    // unwind-tables=no`, or targets without `default_uwtable`/`requires_uwtable`
+    // such as macOS/Linux AArch64 and `no_std`), while preserving them for
+    // `-Cpanic=unwind` (even under `-Cforce-unwind-tables=no`, since `emit_eh`
+    // is per-CGU), `-Cforce-unwind-tables=yes`, `default_uwtable`, and
+    // `requires_uwtable` (Windows x64). `ehomit` object: 1,592 -> 1,264 B
+    // (-20.6%, 0 B __eh_frame vs stock 1,392 B). Paired with vendored
+    // `PLIRON_A64_LEAF_NOFP` (default on in `aarch64/abi.rs`: -560 insns /
+    // -2,240 B across 140/296 CubeCL leaves; CubeCL card 114, object size
+    // 1.044x, `cubecl-cpu` 1,068/1,068 in 19 s). Tests: `test.sh` `ehomit`,
+    // `a64_leaf_nofp.rs`. Off switches: `PLIRON_OMIT_EH=0`,
+    // `PLIRON_A64_LEAF_NOFP=0`.
+    "PLIRON_OMIT_EH",
     // 2026-12-26 (`docs/history/2026-12-26-inliner-precision-audit.md`):
     // Two Pass 1 vs Pass 2 cost-model precision fixes in `inline.rs`
     // (`twopass=2`):

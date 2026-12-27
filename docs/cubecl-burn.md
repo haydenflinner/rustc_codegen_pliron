@@ -46,7 +46,16 @@ and [`history/2026-12-26-cubecl-x86-64.md`](history/2026-12-26-cubecl-x86-64.md)
   **1,068/1,068** in `40 s` vs LLVM `51 s`, **MEM 100** at **`0.999x`**, and
   object size dropping **`1.3255x → 1.0578x`** geomean / **`376.5 → 309.5 KB`**
   vs LLVM `284.4 KB`, `-67.0 KB` = `72.8%` of total object-size gap closed,
-  `139/348` kernels `<=` LLVM); see [The card](#the-card).
+  `139/348` kernels `<=` LLVM); adding default-on `PLIRON_A64_LEAF_NOFP`
+  (Tier 1 AArch64 leaf FP omission, `-560` insns / `-2,240 B` across `140/296`
+  leaves) + `PLIRON_OMIT_EH` (non-JIT `sess.must_emit_unwind_tables()` gating)
+  plus `a0e06508` reaches **114 overall** on a quiet box (`load 8.5→19.7`,
+  [`history/2026-12-27-eh-gate-and-a64-leaf-nofp.md`](history/2026-12-27-eh-gate-and-a64-leaf-nofp.md):
+  **SPD 103** at **`0.955x`**, **CMP 150** at **`0.226x`** = 4.42× faster with
+  `0/348` slower, **COR 100** with `cubecl-cpu` **1,068/1,068** in `19 s` vs
+  LLVM `35 s`, **MEM 100** at **`0.996x`**, object size **`1.044x`** /
+  `305.7 KB` with **`165/348` = `47.4%` kernels `<=` LLVM**); see
+  [The card](#the-card).
 - x86-64 cross-compile audit + tail closure (52/52 benchmark kernels compile,
   0 panics on Haswell + SSE2): `INLINE_ALWAYS` does not transfer to CubeCL JIT
   (single-fn pliron IR, zero `std::arch` wrappers); fixed `engine.rs` `F16C`
@@ -304,7 +313,8 @@ kernels; median 1132 vs 712 B). Not rated on the card.
 | 2026-12-26 Wave 1 (`2d958a24`, +`A64_FMINMAXNM` +`VSPLAT`) | 93 (1.102x) | 150 (0.271x) | 100 | 101 (0.985x) | 110 |
 | 2026-12-26 Lower-load (`2a6c1cdc`, load 34–39) | 98 (1.022x) | 125 (0.707x) | 100 | 100 (1.001x) | 106 |
 | 2026-12-26 Post-campaign (`ccb5ede1`, load 75–76) | 97 (1.045x) | 150 (0.282x) | 100 | 100 (1.001x) | 111 |
-| **2026-12-27 `lower_to_jit_object` (`bac48fe1`, load 46–56; obj size `1.058x`)** | **102 (0.976x)** | **150 (0.487x)** | **100** | **100 (0.999x)** | **113** |
+| 2026-12-27 `lower_to_jit_object` (`bac48fe1`, load 46–56; obj size `1.058x`) | 102 (0.976x) | 150 (0.487x) | 100 | 100 (0.999x) | 113 |
+| **2026-12-27 `+ LEAF_NOFP + a0e06508` (quiet box, load 8.5–19.7; obj size `1.044x`)** | **103 (0.955x)** | **150 (0.226x)** | **100** | **100 (0.996x)** | **114** |
 
 Follow-up `96d6b98c` (`PLIRON_EDGESINK_PUSHLOAD` default-on) further improved
 the 10-row `pool` interleaved geomean from `1.043x` to **`0.990x`** (and cuts

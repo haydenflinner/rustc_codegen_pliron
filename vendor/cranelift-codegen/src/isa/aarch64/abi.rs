@@ -52,14 +52,14 @@ enum SaveSlot {
     VecPair(Reg, Reg),
 }
 
-/// PLIRON (`PLIRON_A64_LEAF_NOFP`, opt-in `=1`): omit the x29/x30 linkage
-/// frame on frameless AArch64 leaf functions (`FunctionCalls::None`, zero
-/// clobbers/fixed/outgoing stack) that have `incoming_args_size > 0` on
-/// standard calling conventions (`AMode::IncomingArg` is already SP-relative
-/// in `emit.rs::mem_finalize`).
+/// PLIRON (`PLIRON_A64_LEAF_NOFP`, default on, `=0` off): omit the x29/x30
+/// linkage frame on frameless AArch64 leaf functions (`FunctionCalls::None`,
+/// zero clobbers/fixed/outgoing stack, non-Winch call conv) that have
+/// `incoming_args_size > 0` (`AMode::IncomingArg` is already SP-relative in
+/// `emit.rs::mem_finalize`).
 fn a64_leaf_nofp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_A64_LEAF_NOFP").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("PLIRON_A64_LEAF_NOFP").as_deref() != Ok("0"))
 }
 
 /// PLIRON: `PLIRON_A64_FLATSAVE=0` keeps upstream's pre-indexed pushes.
