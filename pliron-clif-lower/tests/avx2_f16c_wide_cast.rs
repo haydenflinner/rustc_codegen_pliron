@@ -39,7 +39,6 @@ fn test_isa() -> std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa> {
         isa_b.enable("has_avx").unwrap();
         isa_b.enable("has_avx2").unwrap();
         isa_b.enable("has_fma").unwrap();
-        isa_b.enable("has_f16c").unwrap();
         return isa_b.finish(flags).unwrap();
     }
     #[cfg(not(target_arch = "x86_64"))]
