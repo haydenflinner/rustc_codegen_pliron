@@ -34,7 +34,15 @@ and [`history/2026-12-26-cubecl-x86-64.md`](history/2026-12-26-cubecl-x86-64.md)
   0.841x, `avg_pool2d_backward` 0.866x).
 - CubeCL parity card ([`harness/cubecl_card.py`](../harness/cubecl_card.py)):
   **106 overall** (SPD **98**, CMP **125**, COR **100**, MEM **100**) on
-  `2a6c1cdc`; see [The card](#the-card).
+  `2a6c1cdc`; fresh post-campaign re-measurement on **`ccb5ede1`**
+  ([`history/2026-12-26-cubecl-main-recheck.md`](history/2026-12-26-cubecl-main-recheck.md),
+  load 75.0→75.8, 3 interleaved reps) reaches **111 overall** (**SPD 97** at
+  `1.045x` / `1.004x` ex-1 8-thread contention spike, **CMP 150** at **`0.282x`**
+  = 3.55× faster across 348 kernels with 1/348 slower, **COR 100** with fresh
+  `cubecl-cpu` **1,068/1,068** in `39 s` vs LLVM `53 s`, **MEM 100** at
+  `1.001x`, object size **`1.326x`**; `pool` all-10 **`0.964x`**,
+  `compute_direct` **`0.959x`**, `reduce` **`0.973x`**, `gemm_cpu f16`
+  **`0.996x`** ex-spike, `gemm_cpu f32` **`1.025x`**); see [The card](#the-card).
 - x86-64 cross-compile audit + tail closure (52/52 benchmark kernels compile,
   0 panics on Haswell + SSE2): `INLINE_ALWAYS` does not transfer to CubeCL JIT
   (single-fn pliron IR, zero `std::arch` wrappers); fixed `engine.rs` `F16C`
