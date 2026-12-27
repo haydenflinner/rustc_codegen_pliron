@@ -3199,6 +3199,12 @@ fn plan(
         if bad {
             vb = 128;
         }
+        // Unordered reductions halve 256-bit vectors to 128-bit via
+        // `x86_vextract128` before the 128-bit `i8x16` shuffle tree; 512-bit
+        // vectors have no 256-bit half extract in CLIF, so cap them at 256.
+        if vb == 512 && reducs.iter().any(|r| !r.ordered) {
+            vb = 256;
+        }
     }
     // `PLIRON_VEC_REM`'s remainder loop: plain map/store loops only (a
     // search loop's short trips paid the extra dispatch: lol_html's
@@ -6167,6 +6173,35 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
                 continue;
             }
             let mut lanes = r.lanes();
+            let mut vty = r.vty();
+            let le = MemFlagsData::new().with_endianness(Endianness::Little);
+            if vty.bytes() == 32 {
+                // `shuffle` is 128-bit (`i8x16`) in CLIF: fold the upper
+                // 128-bit half of a 256-bit AVX2 vector into the lower half
+                // via `x86_vextract128` before the 128-bit shuffle tree.
+                let half_ty = r.aty.by((lanes / 2) as u32).unwrap();
+                let v64 = if vty == types::I64X4 {
+                    v
+                } else {
+                    pos.ins().bitcast(types::I64X4, le, v)
+                };
+                let lo64 = pos.ins().x86_vextract128(v64, 0);
+                let hi64 = pos.ins().x86_vextract128(v64, 1);
+                let lo = if half_ty == types::I64X2 {
+                    lo64
+                } else {
+                    pos.ins().bitcast(half_ty, le, lo64)
+                };
+                let hi = if half_ty == types::I64X2 {
+                    hi64
+                } else {
+                    pos.ins().bitcast(half_ty, le, hi64)
+                };
+                v = red_emit(&mut pos, r.op, lo, hi);
+                vty = half_ty;
+                lanes /= 2;
+            }
+            debug_assert_eq!(vty.bytes(), 16);
             while lanes > 1 {
                 // Rotate the vector by half its live width so the upper
                 // half lands in the low lanes, then combine lane-wise;
@@ -6177,10 +6212,9 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
                     m[b] = ((b + half) % 16) as u8;
                 }
                 let imm = pos.func.dfg.immediates.push(ConstantData::from(&m[..]));
-                let le = MemFlagsData::new().with_endianness(Endianness::Little);
                 let b8 = pos.ins().bitcast(types::I8X16, le, v);
                 let sh = pos.ins().shuffle(b8, b8, imm);
-                let hi = pos.ins().bitcast(r.vty(), le, sh);
+                let hi = pos.ins().bitcast(vty, le, sh);
                 v = red_emit(&mut pos, r.op, v, hi);
                 lanes /= 2;
             }
@@ -8102,6 +8136,94 @@ mod tests {
         );
         assert_eq!(n, 1);
         assert!(has_typed_inst(&func, types::F32X16));
+    }
+
+    /// Regression for x86-64 AVX2 `test_workgroup_uniform_load_synchronizes`:
+    /// unordered integer reductions (`sum += k`) at `vbits = 256` previously
+    /// bitcast `i32x8` directly to 128-bit `i8x16` (verifier-illegal) and
+    /// shuffled with `half = 16 % 16 = 0` (identity), doubling the low 4 lanes
+    /// and dropping the high 4 lanes. At `vbits = 256` it must halve via
+    /// `x86_vextract128` before the 128-bit shuffle tree, and at `vbits = 512`
+    /// it must also produce verifier-valid CLIF.
+    #[test]
+    fn i32_unordered_sum_reduction_256_and_512_verify_cleanly() {
+        let mk_loop = || {
+            let mut func = Function::new();
+            func.signature
+                .params
+                .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+            func.signature
+                .returns
+                .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+            let mut ctx = FunctionBuilderContext::new();
+            {
+                let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+                let entry = b.create_block();
+                let header = b.create_block();
+                let body = b.create_block();
+                let exit = b.create_block();
+                b.append_block_params_for_function_params(entry);
+                b.append_block_param(header, types::I32); // sum
+                b.append_block_param(header, types::I32); // k
+                b.switch_to_block(entry);
+                let n = b.block_params(entry)[0];
+                let z = b.ins().iconst(types::I32, 0);
+                b.ins().jump(header, &[BlockArg::Value(z), BlockArg::Value(z)]);
+                b.switch_to_block(header);
+                let sum = b.block_params(header)[0];
+                let k = b.block_params(header)[1];
+                let c = b.ins().icmp(IntCC::UnsignedLessThan, k, n);
+                b.ins().brif(c, body, &[], exit, &[]);
+                b.switch_to_block(body);
+                let sum2 = b.ins().iadd(sum, k);
+                let one = b.ins().iconst(types::I32, 1);
+                let k2 = b.ins().iadd(k, one);
+                b.ins().jump(header, &[BlockArg::Value(sum2), BlockArg::Value(k2)]);
+                b.switch_to_block(exit);
+                b.ins().return_(&[sum]);
+                b.seal_all_blocks();
+            }
+            func
+        };
+
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        for (vbits, avx512bw) in [(256u32, false), (512u32, true)] {
+            let mut func = mk_loop();
+            let n = run(
+                &mut func,
+                &mut crate::pipeline::Analysis::default(),
+                "i32_sum",
+                &FxHashSet::default(),
+                tcfg64(),
+                true,
+                true,
+                true,
+                &FxHashMap::default(),
+                WideCaps {
+                    vbits,
+                    fma: true,
+                    avx512bw,
+                    sse2_only: false,
+                    ..WideCaps::BASE
+                },
+            );
+            assert_eq!(n, 1, "vbits={vbits} should vectorize");
+            cranelift_codegen::verify_function(&func, &flags)
+                .unwrap_or_else(|e| panic!("vbits={vbits} verifier failed: {e}\n{func}"));
+            assert!(
+                has_typed_inst(&func, types::I32X8),
+                "vbits={vbits} should keep 256-bit i32x8 vector loop:\n{func}"
+            );
+            let has_vextract = func.layout.blocks().any(|blk| {
+                func.layout
+                    .block_insts(blk)
+                    .any(|i| func.dfg.insts[i].opcode() == Opcode::X86Vextract128)
+            });
+            assert!(
+                has_vextract,
+                "vbits={vbits} 256-bit reduction must halve via x86_vextract128:\n{func}"
+            );
+        }
     }
 
     #[test]
