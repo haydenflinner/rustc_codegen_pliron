@@ -263,3 +263,221 @@ pub fn run(func: &mut Function, undef: &[Value]) -> usize {
     }
     rm.len()
 }
+
+/// Replace non-edge uses of `Opcode::Undef` and block parameters whose
+/// incoming `jump`/`brif` arguments are all `Opcode::Undef` (or cycles of
+/// such parameters) with zero constants, keeping `undef` strictly on
+/// `jump`/`brif` destination block-arg edges so x64 `uninit_elide` still
+/// drops edge moves while `egraph`/`dgvn` fold `band(undef, -256) | tag`
+/// and release dead `undef` parameters.
+///
+/// Only touches scalar `I8|I16|I32|I64|F32|F64` values; returns the number
+/// of operand uses replaced.
+pub fn materialize_non_edge_undefs(func: &mut Function) -> usize {
+    use cranelift_codegen::cursor::{Cursor as _, FuncCursor};
+    use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
+    use cranelift_codegen::ir::{types, InstBuilder as _, Type};
+
+    let undef_vals: FxHashSet<Value> = func
+        .layout
+        .blocks()
+        .flat_map(|b| func.layout.block_insts(b))
+        .filter(|&i| func.dfg.insts[i].opcode() == Opcode::Undef)
+        .map(|i| func.dfg.first_result(i))
+        .collect();
+    if undef_vals.is_empty() {
+        return 0;
+    }
+    let Some(entry) = func.layout.entry_block() else {
+        return 0;
+    };
+    let is_scalar = |ty: Type| {
+        matches!(
+            ty,
+            types::I8 | types::I16 | types::I32 | types::I64 | types::F32 | types::F64
+        )
+    };
+    let is_param = |func: &Function, v: Value| matches!(func.dfg.value_def(v), ValueDef::Param(..));
+
+    // Greatest fixed point: a block param stays in `undef_set` iff every
+    // incoming edge is from `jump`/`brif` and passes a value in `undef_set`
+    // (or the param itself).
+    let mut bad: FxHashSet<Block> = FxHashSet::default();
+    let mut inc: FxHashMap<Value, Vec<Option<Value>>> = FxHashMap::default();
+    for b in func.layout.blocks() {
+        let Some(t) = func.layout.last_inst(b) else {
+            continue;
+        };
+        let plain = matches!(func.dfg.insts[t].opcode(), Opcode::Jump | Opcode::Brif);
+        for bc in func.dfg.insts[t]
+            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+        {
+            let tgt = bc.block(&func.dfg.value_lists);
+            if !plain {
+                bad.insert(tgt);
+                continue;
+            }
+            let params = func.dfg.block_params(tgt);
+            for (k, a) in bc.args(&func.dfg.value_lists).enumerate() {
+                let Some(&p) = params.get(k) else {
+                    continue;
+                };
+                let v = match a {
+                    BlockArg::Value(v) => Some(func.dfg.resolve_aliases(v)),
+                    _ => None,
+                };
+                inc.entry(p).or_default().push(v);
+            }
+        }
+    }
+
+    let mut undef_set: FxHashSet<Value> = undef_vals;
+    let mut users: FxHashMap<Value, Vec<Value>> = FxHashMap::default();
+    let mut work: Vec<Value> = Vec::new();
+    for b in func.layout.blocks() {
+        if b == entry || bad.contains(&b) {
+            continue;
+        }
+        for &p in func.dfg.block_params(b) {
+            let Some(args) = inc.get(&p) else {
+                continue;
+            };
+            if args.is_empty() || !is_scalar(func.dfg.value_type(p)) {
+                continue;
+            }
+            if args.iter().any(|a| a.is_none()) {
+                continue;
+            }
+            undef_set.insert(p);
+            work.push(p);
+            for &a in args.iter().flatten() {
+                if a != p && is_param(func, a) {
+                    users.entry(a).or_default().push(p);
+                }
+            }
+        }
+    }
+    while let Some(p) = work.pop() {
+        if !undef_set.contains(&p) {
+            continue;
+        }
+        let all_u = inc[&p].iter().all(|a| match *a {
+            Some(v) => v == p || undef_set.contains(&v),
+            None => false,
+        });
+        if !all_u {
+            undef_set.remove(&p);
+            if let Some(us) = users.get(&p) {
+                work.extend(us.iter().copied());
+            }
+        }
+    }
+
+    let mut zero_of: FxHashMap<(Block, Type), Value> = FxHashMap::default();
+    let mut replaced = 0usize;
+    let blocks: Vec<Block> = func.layout.blocks().collect();
+    for b in blocks {
+        let insts: Vec<Inst> = func.layout.block_insts(b).collect();
+        for i in insts {
+            let op = func.dfg.insts[i].opcode();
+            if !matches!(op, Opcode::Jump | Opcode::Brif) {
+                let mut to_repl: Vec<Value> = Vec::new();
+                for bc in func.dfg.insts[i]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                {
+                    for a in bc.args(&func.dfg.value_lists) {
+                        if let BlockArg::Value(v) = a {
+                            let vr = func.dfg.resolve_aliases(v);
+                            if undef_set.contains(&vr) && is_scalar(func.dfg.value_type(vr)) {
+                                to_repl.push(vr);
+                            }
+                        }
+                    }
+                }
+                if !to_repl.is_empty() {
+                    let mut map: FxHashMap<Value, Value> = FxHashMap::default();
+                    for vr in to_repl {
+                        if map.contains_key(&vr) {
+                            continue;
+                        }
+                        let ty = func.dfg.value_type(vr);
+                        let z = *zero_of.entry((b, ty)).or_insert_with(|| {
+                            let mut pos = FuncCursor::new(func).at_inst(i);
+                            if ty == types::F32 {
+                                pos.ins().f32const(Ieee32::with_bits(0))
+                            } else if ty == types::F64 {
+                                pos.ins().f64const(Ieee64::with_bits(0))
+                            } else {
+                                pos.ins().iconst(ty, 0)
+                            }
+                        });
+                        map.insert(vr, z);
+                    }
+                    let mut full_map: FxHashMap<Value, Value> = FxHashMap::default();
+                    for bc in func.dfg.insts[i]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                    {
+                        for a in bc.args(&func.dfg.value_lists) {
+                            if let BlockArg::Value(v) = a {
+                                let vr = func.dfg.resolve_aliases(v);
+                                if let Some(&z) = map.get(&vr) {
+                                    full_map.insert(v, z);
+                                }
+                            }
+                        }
+                    }
+                    let dfg = &mut func.dfg;
+                    for bc in dfg.insts[i].branch_destination_mut(
+                        &mut dfg.jump_tables,
+                        &mut dfg.exception_tables,
+                    ) {
+                        let mut new_args: Vec<BlockArg> = Vec::new();
+                        let mut chg = false;
+                        for a in bc.args(&dfg.value_lists) {
+                            if let BlockArg::Value(v) = a
+                                && let Some(&z) = full_map.get(&v)
+                            {
+                                new_args.push(BlockArg::Value(z));
+                                chg = true;
+                                replaced += 1;
+                                continue;
+                            }
+                            new_args.push(a);
+                        }
+                        if chg {
+                            bc.clear(&mut dfg.value_lists);
+                            bc.extend(new_args, &mut dfg.value_lists);
+                        }
+                    }
+                }
+            }
+            // Plain value operands never include `BlockCall` args, so
+            // `brif`'s condition operand is covered while edge args stay.
+            let nargs = func.dfg.inst_args(i).len();
+            let hits: Vec<(usize, Type)> = func.dfg.inst_args(i)[..nargs]
+                .iter()
+                .enumerate()
+                .filter_map(|(ai, &v)| {
+                    let vr = func.dfg.resolve_aliases(v);
+                    let ty = func.dfg.value_type(vr);
+                    (undef_set.contains(&vr) && is_scalar(ty)).then_some((ai, ty))
+                })
+                .collect();
+            for (ai, ty) in hits {
+                let z = *zero_of.entry((b, ty)).or_insert_with(|| {
+                    let mut pos = FuncCursor::new(func).at_inst(i);
+                    if ty == types::F32 {
+                        pos.ins().f32const(Ieee32::with_bits(0))
+                    } else if ty == types::F64 {
+                        pos.ins().f64const(Ieee64::with_bits(0))
+                    } else {
+                        pos.ins().iconst(ty, 0)
+                    }
+                });
+                func.dfg.inst_args_mut(i)[ai] = z;
+                replaced += 1;
+            }
+        }
+    }
+    replaced
+}

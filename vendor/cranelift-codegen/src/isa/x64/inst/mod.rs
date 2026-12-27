@@ -1624,6 +1624,11 @@ fn lea_encodes_as_add(dst: Gpr, addr: &asm::Amode<Gpr>) -> bool {
 // while RIP-relative forms have no register input at all. Ordinary register
 // amodes are not rematerializable: they read a register and therefore fail the
 // single-def operand invariant in `vcode.rs`.
+fn undef_remat_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_CLIF_UNDEF").as_deref() == Ok("1"))
+}
+
 fn remat_pure_amode(amode: &asm::Amode<Gpr>) -> bool {
     match amode {
         asm::Amode::RipRelative { .. } => true,
@@ -3064,6 +3069,15 @@ impl MachInst for Inst {
                         let dst = WritableXmm::from_writable_reg(dst).unwrap_or(*orig);
                         Some(Inst::XmmZeros { dst })
                     }
+                    Inst::GprUninitializedValue { .. } if undef_remat_on() => {
+                        Some(Inst::GprUninitializedValue {
+                            dst: WritableGpr::from_writable_reg(dst)?,
+                        })
+                    }
+                    Inst::XmmUninitializedValue { dst: orig } if undef_remat_on() => {
+                        let dst = WritableXmm::from_writable_reg(dst).unwrap_or(*orig);
+                        Some(Inst::XmmUninitializedValue { dst })
+                    }
                     _ => None,
                 };
             }
@@ -3090,6 +3104,9 @@ impl MachInst for Inst {
                 inst: I::leal_rm(i),
             } => remat_pure_amode(&i.m32),
             Inst::GprZeros { .. } | Inst::XmmZeros { .. } => true,
+            Inst::GprUninitializedValue { .. } | Inst::XmmUninitializedValue { .. } => {
+                undef_remat_on()
+            }
             _ => false,
         }
     }

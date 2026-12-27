@@ -7486,6 +7486,16 @@ impl<I: VCodeInst> VCode<I> {
                                         }));
                                     if !skip_z {
                                         do_emit(&chosen, &mut disasm, &mut buffer, &mut state);
+                                        if uninit_elide
+                                            && chosen.is_uninit_def()
+                                            && let Some(b) = zbit(to)
+                                        {
+                                            match to.class() {
+                                                RegClass::Int => uninit_gprs |= b,
+                                                RegClass::Float => uninit_xmms |= b,
+                                                _ => {}
+                                            }
+                                        }
                                         if zero_reuse {
                                             zclear_reg(to, &mut zero_gprs, &mut zero_xmms);
                                             if let Some(p) = chosen.is_zero_def()

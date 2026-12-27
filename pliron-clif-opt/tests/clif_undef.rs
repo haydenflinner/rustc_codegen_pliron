@@ -164,6 +164,48 @@ block1(v4: i64, v5: i64):
     );
 }
 
+#[test]
+fn materialize_non_edge_undefs_folds_direct_and_all_undef_param() {
+    // Mirrors `httparse::Response`: `v1 = undef.i64` flows onto a `jump` edge
+    // into `block1(v2)`, where `v2` is passed to `band(v2, -256) | 6` and also
+    // forwarded along another edge `block2(v2)`. `materialize_non_edge_undefs`
+    // must rewrite the non-edge `band` operand (and direct `band(v1, -256)`)
+    // to `iconst 0`, while keeping `undef` on `jump`/`brif` destination edges.
+    let src = r#"function u0:0(i64) -> i64 fast {
+block0(v0: i64):
+    v1 = undef.i64
+    v10 = iconst.i64 -256
+    v11 = band v1, v10
+    v12 = iconst.i64 2
+    v13 = bor v11, v12
+    brif v0, block1(v1), block3(v13)
+
+block1(v2: i64):
+    v20 = iconst.i64 -256
+    v21 = band v2, v20
+    v22 = iconst.i64 6
+    v23 = bor v21, v22
+    brif v0, block2(v2), block3(v23)
+
+block2(v3: i64):
+    return v3
+
+block3(v4: i64):
+    return v4
+}"#;
+    let mut f = cranelift_reader::parse_functions(src).unwrap().remove(0);
+    let n = pliron_clif_opt::undefphi::materialize_non_edge_undefs(&mut f);
+    assert_eq!(n, 3, "expected 3 non-edge undef uses materialized:\n{}", f.display());
+    let printed = f.display().to_string();
+    // Both `band` ops and `return v3` must now reference zero constants, not v1/v2/v3.
+    assert!(!printed.contains("band v1,"), "direct band kept undef:\n{printed}");
+    assert!(!printed.contains("band v2,"), "param band kept undef:\n{printed}");
+    assert!(!printed.contains("return v3"), "param return kept undef:\n{printed}");
+    // Edge args to `block1` and `block2` must stay intact for `uninit_elide`.
+    assert!(printed.contains("block1(v1)"), "edge arg lost:\n{printed}");
+    assert!(printed.contains("block2(v2)"), "chained edge arg lost:\n{printed}");
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x64 {
     use std::process::Command;

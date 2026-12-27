@@ -3355,6 +3355,12 @@ fn s_egraph(p: &mut Pipe, _an: &mut Analysis) -> usize {
                     Opcode::TryCall | Opcode::TryCallIndirect
                 )
             });
+    if pliron_cfg::env_is("PLIRON_CLIF_UNDEF", "1") {
+        let k = crate::undefphi::materialize_non_edge_undefs(&mut p.clctx.func);
+        if k > 0 {
+            p.log("undef-mat", k);
+        }
+    }
     if unsupported || !p.clctx.egraph_safe() {
         return 0;
     }
