@@ -1634,8 +1634,11 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
 
     fn use_fmla16(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Default on since 2026-12-27 (`PLIRON_A64_FMLA16=0` off): guarded by
+        // `has_fp16` and `reg_limit_use(rm, 16)`; improved 6/8 f16 CpuGemm rows
+        // (`gemm_cpu` geomean 1.263x -> 1.259x) with zero non-f16 impact.
         self.backend.isa_flags.has_fp16()
-            && *ON.get_or_init(|| std::env::var("PLIRON_A64_FMLA16").as_deref() == Ok("1"))
+            && *ON.get_or_init(|| std::env::var("PLIRON_A64_FMLA16").as_deref() != Ok("0"))
     }
 
     /// PLIRON (`PLIRON_A64_MADD_1USE`, opt-in): avoid folding a multi-use

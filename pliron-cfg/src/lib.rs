@@ -407,6 +407,14 @@ pub const DEFAULT_ON: &[&str] = &[
     // smoke+std 8,581 fns 0 bad under `PLIRON_VERIFY=full`. Test
     // `a64_div_nonzero.rs`. Off switch: `PLIRON_A64_DIV_NONZERO=0`.
     "PLIRON_A64_DIV_NONZERO",
+    // 2026-12-27 (`docs/history/2026-12-27-cubecl-targets-4-to-6.md`):
+    // `PLIRON_A64_FMLA16`: ARMv8.2-A FP16 indexed `fmla.8h`/`fmls.8h`/`fmla.4h`
+    // (`has_fp16`-gated, `rm` constrained to `v0..v15` via `reg_limit_use`).
+    // Replaced `add + ld1r.8h` with `ldr h + fmla.8h` and improved 6/8 f16
+    // `CpuGemm` rows (`gemm_cpu` geomean `1.263x -> 1.259x`); zero impact on
+    // non-f16 code. Tests: `aarch64_fmla16_elem.rs`, `vecsel_native.rs`.
+    // Off switch: `PLIRON_A64_FMLA16=0`.
+    "PLIRON_A64_FMLA16",
     // 2026-12-26 (`docs/history/2026-12-26-zstd.md`): extend `PLIRON_UEXT32_CLEAN`
     // on AArch64 to the 12 audited 32-bit W-writing ALU ops (`Iadd`/`Isub`/
     // `Ineg`/`Imul`/`Ishl`/`Ushr`/`Sshr`/`Bnot`/`Udiv`/`Sdiv`/`Urem`/`Srem`),
