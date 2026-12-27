@@ -779,6 +779,8 @@ pub struct Analysis {
     pub eff_ver: u64,
     /// `change_ver` when `licm2` returned 0 with no size change.
     pub(crate) licm2_idle: Option<u64>,
+    /// `change_ver` when `loadfwd2` returned 0 with no size change.
+    pub(crate) lf2_idle: Option<u64>,
     pub(crate) change_ver: u64,
     /// Per step family (the step name without its round suffix: `dse2`
     /// -> `dse`), the `eff_ver` at which a member last ran without effect.
@@ -2307,7 +2309,17 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
         .alloc_site
         .get_or_init(|| pliron_cfg::alloc_site_register(s.name));
     let aprev = pliron_cfg::alloc_site_set(asite);
-    let sz0 = (s.mutates && (s.name == "licm2" || an.licm2_idle.is_some())).then(|| {
+    let lf3_gate = {
+        static G: pliron_cfg::EnvMemo<bool> =
+            pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOADFWD3_GATE", "1"));
+        *G
+    };
+    let sz0 = (s.mutates
+        && (s.name == "licm2"
+            || (lf3_gate && s.name == "loadfwd2")
+            || an.licm2_idle.is_some()
+            || an.lf2_idle.is_some()))
+    .then(|| {
         let f = &p.clctx.func;
         (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks())
     });
@@ -2334,9 +2346,15 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
             if s.name != "licm2" {
                 an.licm2_idle = None;
             }
+            if s.name != "loadfwd2" {
+                an.lf2_idle = None;
+            }
         }
         if s.name == "licm2" {
             an.licm2_idle = (!fired).then_some(an.change_ver);
+        }
+        if lf3_gate && s.name == "loadfwd2" {
+            an.lf2_idle = (!fired).then_some(an.change_ver);
         }
     }
     if s.name == "slotmerge" && k > 0 {
@@ -5034,6 +5052,12 @@ fn s_loadfwd2(p: &mut Pipe, an: &mut Analysis) -> usize {
 /// without hoisting loads across blocks/loops (which breaks x86-64 RMW
 /// `inc [mem]` in `csv::Writer::delimiter` and raises spills).
 fn s_loadfwd3(p: &mut Pipe, an: &mut Analysis) -> usize {
+    static GATE: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOADFWD3_GATE", "1"));
+    if *GATE && an.lf2_idle.take() == Some(an.change_ver) {
+        return 0;
+    }
+    an.lf2_idle = None;
     if pliron_cfg::env_is("PLIRON_LOADFWD3_NOPRE", "1") {
         loadfwd::without_pre(|| s_loadfwd2(p, an))
     } else {

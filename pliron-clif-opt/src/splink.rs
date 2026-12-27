@@ -172,8 +172,14 @@ pub fn run(func: &mut Function, la: &LoopAnalysis, x64: bool) -> usize {
     if func.layout.blocks().count() > MAX_BLOCKS {
         return 0;
     }
-    // splat/const inst -> set of blocks (other than its def block) using it.
-    let mut uses: FxHashMap<Inst, FxHashSet<Block>> = FxHashMap::default();
+    // Single O(N) scan:
+    // - `by_block`: block -> list of sunk defs `d` to clone into `b`
+    // - `unmoved`: defs `d` that keep at least one non-sunk use (cannot erase)
+    // - `sunk_defs`: unique set of defs `d` sunk into at least one block
+    let mut by_block: FxHashMap<Block, Vec<Inst>> = FxHashMap::default();
+    let mut seen_bd: FxHashSet<(Block, Inst)> = FxHashSet::default();
+    let mut sunk_defs: FxHashSet<Inst> = FxHashSet::default();
+    let mut unmoved: FxHashSet<Inst> = FxHashSet::default();
     for b in func.layout.blocks() {
         let lb = la.innermost_loop(b);
         for i in func.layout.block_insts(b) {
@@ -182,31 +188,50 @@ pub fn run(func: &mut Function, la: &LoopAnalysis, x64: bool) -> usize {
                 let Some(d) = func.dfg.value_def(v).inst() else {
                     continue;
                 };
-                if func.layout.inst_block(d) == Some(b) {
-                    continue;
-                }
-                if const_splat(func, d) {
-                    uses.entry(d).or_default().insert(b);
-                    continue;
-                }
-                // Scalar consts and rematerializable addresses only move
-                // when the use's innermost loop excludes the def — that's
-                // the shape that costs a spill or a loop-spanning live
-                // range (and its boundary moves).
-                if let (Some(lp), Some(db)) = (lb, func.layout.inst_block(d))
-                    && !la.is_in_loop(db, lp)
+                let is_splat = const_splat(func, d);
+                let is_scalar = !is_splat
                     && ((scalar_const(func, d) && cheap_scalar(func, d, x64))
-                        || (addr_remat && remat_addr(func, d)))
-                {
-                    uses.entry(d).or_default().insert(b);
+                        || (addr_remat && remat_addr(func, d)));
+                if !is_splat && !is_scalar {
+                    continue;
+                }
+                if func.layout.inst_block(d) == Some(b) {
+                    unmoved.insert(d);
+                    continue;
+                }
+                let sinkable = is_splat
+                    || matches!((lb, func.layout.inst_block(d)),
+                        (Some(lp), Some(db)) if !la.is_in_loop(db, lp));
+                if sinkable {
+                    sunk_defs.insert(d);
+                    if seen_bd.insert((b, d)) {
+                        by_block.entry(b).or_default().push(d);
+                        // A cloned `splat(iconst)` keeps referencing the
+                        // original scalar const def, so keep it alive.
+                        if is_splat
+                            && let InstructionData::Unary { arg, .. } = func.dfg.insts[d]
+                            && let Some(src) = func.dfg.value_def(func.dfg.resolve_aliases(arg)).inst()
+                        {
+                            unmoved.insert(src);
+                        }
+                    }
+                } else {
+                    unmoved.insert(d);
                 }
             }
         }
     }
+    if sunk_defs.is_empty() {
+        return 0;
+    }
     let mut n = 0;
-    for (d, bs) in uses {
-        let old = func.dfg.resolve_aliases(func.dfg.first_result(d));
-        for &b in &bs {
+    let mut remap: FxHashMap<Value, Value> = FxHashMap::default();
+    let mut raw: FxHashMap<Value, Value> = FxHashMap::default();
+    for (b, ds) in by_block {
+        let first_orig = func.layout.first_inst(b);
+        remap.clear();
+        for d in ds {
+            let old = func.dfg.resolve_aliases(func.dfg.first_result(d));
             let data = func.dfg.insts[d];
             let ni = func.dfg.make_inst(data);
             let ctv = func.dfg.ctrl_typevar(d);
@@ -217,40 +242,36 @@ pub fn run(func: &mut Function, la: &LoopAnalysis, x64: bool) -> usize {
                 None => func.layout.append_inst(ni, b),
             }
             let nv = func.dfg.first_result(ni);
-            // Redirect this block's uses of `old` to the clone. Raw values
-            // must be captured first: `map_inst_values`'s callback cannot
-            // re-enter `dfg.resolve_aliases`.
-            let mut raw: FxHashSet<Value> = FxHashSet::default();
-            for i in func.layout.block_insts(b) {
-                for v in func.dfg.inst_values(i) {
-                    if func.dfg.resolve_aliases(v) == old {
-                        raw.insert(v);
-                    }
-                }
-            }
-            for i in func.layout.block_insts(b).collect::<Vec<_>>() {
-                func.dfg
-                    .map_inst_values(i, |v| if raw.contains(&v) { nv } else { v });
-            }
+            remap.insert(old, nv);
             n += 1;
         }
-        // Uses in the def block itself were left on `old`; if none exist
-        // the splat is now dead — drop it so it doesn't emit a stray
-        // `movi`/`dup`.
-        let mut still_used = false;
-        'outer: for b in func.layout.blocks() {
-            for i in func.layout.block_insts(b) {
-                if func
-                    .dfg
-                    .inst_values(i)
-                    .any(|v| func.dfg.resolve_aliases(v) == old)
-                {
-                    still_used = true;
-                    break 'outer;
+        // Redirect every pre-existing instruction in `b` in one linear pass.
+        // Raw values must be captured first: `map_inst_values`'s callback
+        // cannot re-enter `dfg.resolve_aliases`.
+        raw.clear();
+        let mut cur = first_orig;
+        while let Some(i) = cur {
+            cur = func.layout.next_inst(i);
+            for v in func.dfg.inst_values(i) {
+                let rv = func.dfg.resolve_aliases(v);
+                if let Some(&nv) = remap.get(&rv) {
+                    raw.insert(v, nv);
                 }
             }
         }
-        if !still_used {
+        if !raw.is_empty() {
+            let mut cur = first_orig;
+            while let Some(i) = cur {
+                cur = func.layout.next_inst(i);
+                func.dfg
+                    .map_inst_values(i, |v| raw.get(&v).copied().unwrap_or(v));
+            }
+        }
+    }
+    // Any sunk def with no remaining non-sunk use is dead — drop it so it
+    // doesn't emit a stray `movi`/`dup`.
+    for d in sunk_defs {
+        if !unmoved.contains(&d) {
             func.layout.remove_inst(d);
             func.dfg.clear_results(d);
         }
@@ -286,6 +307,55 @@ mod tests {
         let mut la = LoopAnalysis::new();
         la.compute(func, &cfg, &dt);
         run(func, &la, x64)
+    }
+
+    /// Regression test: when `splat(iconst)` sits in `hdr` (inside a loop)
+    /// while its `iconst` operand sits in `entry` (outside), sinking both
+    /// into `body` must keep the original `iconst` in `entry` alive because
+    /// the cloned `splat` in `body` still references it.
+    #[test]
+    fn splat_clone_keeps_scalar_const_operand_alive() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I32X4));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let entry = func.dfg.make_block();
+        let hdr = func.dfg.make_block();
+        let body = func.dfg.make_block();
+        let exit = func.dfg.make_block();
+        for b in [entry, hdr, body, exit] {
+            func.layout.append_block(b);
+        }
+        let n = func.dfg.append_block_param(entry, types::I64);
+        let cnt = func.dfg.append_block_param(hdr, types::I64);
+        let acc = func.dfg.append_block_param(hdr, types::I32X4);
+        let (k, _z) = {
+            let mut cur = FuncCursor::new(&mut func).at_bottom(entry);
+            let k = cur.ins().iconst(types::I32, 7);
+            let z = cur.ins().splat(types::I32X4, k);
+            cur.ins().jump(hdr, &[BlockArg::Value(n), BlockArg::Value(z)]);
+            (k, z)
+        };
+        let sp = {
+            let mut cur = FuncCursor::new(&mut func).at_bottom(hdr);
+            let sp = cur.ins().splat(types::I32X4, k);
+            let cond = cur.ins().icmp_imm(IntCC::UnsignedGreaterThan, cnt, 0);
+            cur.ins().brif(cond, body, &[], exit, &[]);
+            sp
+        };
+        {
+            let mut cur = FuncCursor::new(&mut func).at_bottom(body);
+            let acc2 = cur.ins().iadd(acc, sp);
+            let cnt2 = cur.ins().iadd_imm(cnt, -1);
+            cur.ins().jump(hdr, &[BlockArg::Value(cnt2), BlockArg::Value(acc2)]);
+        }
+        {
+            let mut cur = FuncCursor::new(&mut func).at_bottom(exit);
+            cur.ins().return_(&[acc]);
+        }
+        let moved = sink_at(&mut func, true);
+        assert!(moved > 0, "expected splink to sink splat/const");
+        verify(&func);
     }
 
     fn little() -> MemFlagsData {

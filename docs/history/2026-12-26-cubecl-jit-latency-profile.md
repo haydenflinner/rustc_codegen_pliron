@@ -156,3 +156,77 @@ Top CLIF steps by shape (% of `*pipeline*`):
 4. **Investigate the 3.5× `OrcJit` load gap (`233 us` vs `67 us`)** — compare
    Mach-O sections/relocs/symbols emitted by `cranelift-object` vs LLVM (or load
    CLIF objects without `OrcJit` LLJIT overhead).
+
+---
+
+## 5. Root Cause of the 3.5× `OrcJit` Load Gap (`233 us` vs `67 us`)
+
+Emitting the exact same single-function `k_tiny` kernel (`pub extern "C" fn k_tiny(...)`,
+no unwind/panic) to Mach-O arm64 with stock LLVM vs pliron/CLIF:
+
+| property | `llvm.o` (536 B, ~67 us load) | `clif.o` (752 B, ~233 us load) |
+|---|---|---|
+| sections | 2 (`__text` 32 B, `__compact_unwind` 32 B) | 3 (`__text` 44 B, `__const` 12 B, `__eh_frame` 72 B) |
+| `__text` relocs | 0 | 0 |
+| unwind section | `__LD,__compact_unwind` (1 reloc: `ARM64_RELOC_UNSIGNED __text`) | `__TEXT,__eh_frame` (4–5 relocs incl. `ARM64_RELOC_SUBTRACTOR` pairs) |
+| externs / GOT | 0 | `_rust_eh_personality` via `ARM64_RELOC_POINTER_TO_GOT` when `unwind=true` |
+
+Even when CubeCL passes `unwind = false`, `pliron-clif-lower/src/eh/mod.rs:95-210`
+(`UnwindContext::new`) still creates a System V CIE (`cie_id = Some(...)`) and emits
+a full `__TEXT,__eh_frame` section with `ARM64_RELOC_SUBTRACTOR` relocations. Under
+macOS `OrcJit` (JITLink), `__eh_frame` triggers `EHFrameRegistrationPlugin` (DWARF CFI
+parsing, subtractor fixups, and libunwind `__register_frame` registration), whereas
+LLVM emits Apple's flat 32-byte `__compact_unwind` record (no DWARF parsing). Emitting
+`__const` as a separate section adds a third Mach-O section to map and protect.
+Omitting `__eh_frame` for `unwind = false` kernels (or emitting `__compact_unwind`
+on Mach-O) is the direct fix.
+
+---
+
+## 6. Drop-In Patch for `cubecl-llvm/src/cpu/jit/engine.rs`
+
+Both `~/code/cubecl` and `~/code/cubecl-latest` have uncommitted integration edits to
+`crates/cubecl-llvm/src/cpu/jit/engine.rs`, so they were left untouched. Apply in the
+integration lane:
+
+```rust
+// 1. In PlironEngine::compile: move `init_native()` AFTER the CUBECL_PLIRON_CLIF check
+//    (keep `init_native()` only inside the LLVM path and `from_object`).
+if std::env::var_os("CUBECL_PLIRON_CLIF").is_some() {
+    static NO_CACHE: Once = Once::new();
+    NO_CACHE.call_once(|| pliron_clif_opt::stepcache::disable());
+    return Self::compile_clif(ctx, module, kernel_name, requirements, io, keep_object);
+}
+init_native();
+
+// 2. Cache `clif_isa()` in a `OnceLock` instead of rebuilding per kernel:
+fn clif_isa() -> Arc<dyn cranelift_codegen::isa::TargetIsa> {
+    static ISA: std::sync::OnceLock<Arc<dyn cranelift_codegen::isa::TargetIsa>> =
+        std::sync::OnceLock::new();
+    ISA.get_or_init(|| {
+        // ... existing builder code ...
+    }).clone()
+}
+```
+
+---
+
+## 7. Repo Fixes Landed (Output-Neutral)
+
+1. **`pliron-clif-opt/src/splink.rs`**: replaced the O(D × N) per-def rescan + full-function
+   `still_used` scan with a single O(N) scan + per-block `remap`/`raw` rewrite (preserving
+   `splat(iconst)` scalar operand defs via `unmoved.insert(src)`, and filtering `unmoved`
+   strictly to candidate splats/constants/remat-addrs). Added regression test
+   `splat_clone_keeps_scalar_const_operand_alive` (5/5 `splink` unit tests pass).
+   Measured `sc0` across 5 crates (`syn -0.21G`, `regex-syntax -0.09G`, `serde-json -0.02G`,
+   `num-bigint -0.01G`, `regex-automata +0.05G`).
+2. **`pliron-clif-opt/src/pipeline.rs`**: added exact fixed-point `lf2_idle` gate
+   (`PLIRON_LOADFWD3_GATE=1`, default-off, mirroring `PLIRON_LICM3_GATE`): skips `loadfwd3`
+   only when `loadfwd2` returned `0` with unchanged `(num_insts, num_values, num_blocks)` and
+   no mutating step fired in between. Verified **5/5 byte-identical (`eq=Y`)** and **5/5
+   down-or-flat** with `PLIRON_LOADFWD3=1`: `regex-automata -0.12G`, `syn -0.12G`,
+   `serde-json -0.04G`, `num-bigint -0.01G`, `regex-syntax -0.00G`.
+3. **`pliron-clif-opt/src/stepcache.rs`**: added `pub fn disable()` in-process API for
+   in-memory runtime JIT embedders (zero-overhead `AtomicBool::load(Relaxed)` check in
+   `stepcache::enabled()`; affects caching only, never step selection).
+

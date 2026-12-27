@@ -194,7 +194,19 @@ pub fn bisecting() -> bool {
     *B
 }
 
+static DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Disable the step cache in-process (e.g., for an in-memory runtime JIT
+/// embedder that never wants on-disk step/pipe cache I/O or hashing).
+/// Only affects caching, never which optimization steps run.
+pub fn disable() {
+    DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn enabled() -> bool {
+    if DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     // `PLIRON_STEPCACHE` is process-fixed and excluded from read
     // recording (it configures the cache, not the computation), so a
     // one-time parse is safe — called per cached step per function.
