@@ -7798,7 +7798,8 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             s_coldedge,
         ),
         cstep("dse2", "dse2", Gate::Env("PLIRON_DSE2"), s_dse2).needs(shape::STORE),
-        step("vecslot", "vecslot", Gate::Env("PLIRON_VECSLOT"), s_vecslot).needs(shape::MEM),
+        step("vecslot", "vecslot", Gate::Env("PLIRON_VECSLOT"), s_vecslot)
+            .needs(shape::SLOT | shape::LOAD | shape::STORE),
         // Late value numbering: the edge transforms and vecslot leave
         // identical insts in one block; also drives the mem-offset and
         // neg folds on late-introduced addressing.

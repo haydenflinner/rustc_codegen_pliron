@@ -15089,6 +15089,27 @@ pub fn vecslot(func: &mut Function) -> usize {
     use cranelift_codegen::flowgraph::ControlFlowGraph;
     use cranelift_codegen::ir::StackSlot;
 
+    if func.sized_stack_slots.is_empty() {
+        return 0;
+    }
+    let (mut has_sa, mut has_st, mut has_ld) = (false, false, false);
+    'pre: for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            match func.dfg.insts[i] {
+                InstructionData::StackAddr { .. } => has_sa = true,
+                InstructionData::Store { .. } => has_st = true,
+                InstructionData::Load { .. } => has_ld = true,
+                _ => continue,
+            }
+            if has_sa && has_st && has_ld {
+                break 'pre;
+            }
+        }
+    }
+    if !(has_sa && has_st && has_ld) {
+        return 0;
+    }
+
     #[derive(Default)]
     struct Slot {
         // byte offset -> (byte value, covering store inst)

@@ -22,8 +22,13 @@ use cranelift_codegen::loop_analysis::{Loop, LoopAnalysis};
 const MAX_DELETIONS: usize = 16;
 
 pub fn run(func: &mut Function, an: &mut crate::pipeline::Analysis) -> usize {
-    fold_inc_overflow(func);
-    an.invalidate(func);
+    let folded = fold_inc_overflow(func);
+    if folded > 0 {
+        an.invalidate(func);
+    }
+    if an.shape_bits(func) & crate::pipeline::shape::LOOPS == 0 {
+        return folded;
+    }
     let mut n = 0;
     while n < MAX_DELETIONS {
         let crate::pipeline::CfgDtLa { cfg, dt, la } = an.cfg_dt_la(func);
@@ -57,7 +62,7 @@ pub fn run(func: &mut Function, an: &mut crate::pipeline::Analysis) -> usize {
         // fingerprint, so this stays explicit).
         an.invalidate(func);
     }
-    n
+    folded + n
 }
 
 fn iconst(func: &Function, v: Value) -> Option<i64> {

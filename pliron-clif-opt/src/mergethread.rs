@@ -493,17 +493,45 @@ pub fn run_with(func: &mut Function, eval: bool) -> usize {
     let allow_backedge = *BACKEDGE;
     let mut n = 0;
     for _ in 0..MAX_ROUNDS {
+        // Terminator-only pre-check: both `plan` and `plan_backedge`
+        // require a non-entry block ending in `Brif` to two distinct
+        // successors neither of which is `b` (and when `!eval && !allow_backedge`,
+        // the branch condition must be one of `b`'s block params).
+        let entry = func.layout.entry_block();
+        let has_cand = func.layout.blocks().any(|b| {
+            if Some(b) == entry {
+                return false;
+            }
+            let Some(t) = func.layout.last_inst(b) else {
+                return false;
+            };
+            let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[t] else {
+                return false;
+            };
+            let s0 = blocks[0].block(&func.dfg.value_lists);
+            let s1 = blocks[1].block(&func.dfg.value_lists);
+            if s0 == s1 || s0 == b || s1 == b {
+                return false;
+            }
+            if eval || allow_backedge {
+                return true;
+            }
+            let arg = func.dfg.resolve_aliases(arg);
+            func.dfg.block_params(b).contains(&arg)
+        });
+        if !has_cand {
+            break;
+        }
         let cfg = ControlFlowGraph::with_function(func);
         let dt = DominatorTree::with_function(func, &cfg);
-        // Uses by value: the blocks (for the plan) and insts (for apply).
+        // Uses by value (blocks only for planning; `uses_at` is built
+        // lazily only when a `Plan` succeeds — ~0.1% of calls).
         let mut uses: FxHashMap<Value, Vec<Block>> = FxHashMap::default();
-        let mut uses_at: FxHashMap<Value, Vec<Inst>> = FxHashMap::default();
         for b in func.layout.blocks() {
             for i in func.layout.block_insts(b) {
                 for v in func.dfg.inst_values(i) {
                     let v = func.dfg.resolve_aliases(v);
                     uses.entry(v).or_default().push(b);
-                    uses_at.entry(v).or_default().push(i);
                 }
             }
         }
@@ -515,6 +543,15 @@ pub fn run_with(func: &mut Function, eval: bool) -> usize {
         {
             if !pliron_cfg::bisect("mergethread") {
                 break;
+            }
+            let mut uses_at: FxHashMap<Value, Vec<Inst>> = FxHashMap::default();
+            for b in func.layout.blocks() {
+                for i in func.layout.block_insts(b) {
+                    for v in func.dfg.inst_values(i) {
+                        let v = func.dfg.resolve_aliases(v);
+                        uses_at.entry(v).or_default().push(i);
+                    }
+                }
             }
             apply(func, &dt, p, &uses_at);
             // A successor no edge picked is unreachable and may still use the

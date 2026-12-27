@@ -625,7 +625,34 @@ fn apply_store(func: &mut Function, g: &StoreGroup, srcs: &[Vec<Value>]) {
 
 /// Run the step; returns the number of structure accesses formed.
 pub fn run(func: &mut Function) -> usize {
-    let blocks: Vec<Block> = func.layout.blocks().collect();
+    // Only blocks with `>= 3` `vload`s (`plan_loads`) or `>= 3` `vstore`s
+    // (`plan_stores`) can possibly form a group. Scanning counts once
+    // skips both `Uses::new(func)` builds on functions without either.
+    let mut load_blocks: Vec<Block> = Vec::new();
+    let mut store_blocks: Vec<Block> = Vec::new();
+    for b in func.layout.blocks() {
+        let (mut nl, mut ns) = (0usize, 0usize);
+        for i in func.layout.block_insts(b) {
+            if nl < 3 && vload(func, i, 0).is_some() {
+                nl += 1;
+            }
+            if ns < 3 && vstore(func, i, 0).is_some() {
+                ns += 1;
+            }
+            if nl >= 3 && ns >= 3 {
+                break;
+            }
+        }
+        if nl >= 3 {
+            load_blocks.push(b);
+        }
+        if ns >= 3 {
+            store_blocks.push(b);
+        }
+    }
+    if load_blocks.is_empty() && store_blocks.is_empty() {
+        return 0;
+    }
     let mut n = 0;
     let mut dead_loads: FxHashSet<Inst> = FxHashSet::default();
     let dce = |func: &mut Function, dead: &FxHashSet<Inst>| {
@@ -634,9 +661,13 @@ pub fn run(func: &mut Function) -> usize {
                 || dead.contains(&i)
         });
     };
-    {
-        let uses = Uses::new(func);
-        let plans: Vec<LoadGroup> = blocks.iter().flat_map(|&b| plan_loads(func, &uses, b)).collect();
+    let mut uses_opt = Some(Uses::new(func));
+    if !load_blocks.is_empty() {
+        let uses = uses_opt.as_ref().unwrap();
+        let plans: Vec<LoadGroup> = load_blocks
+            .iter()
+            .flat_map(|&b| plan_loads(func, uses, b))
+            .collect();
         for g in &plans {
             apply_load(func, g);
             dead_loads.extend(g.loads.iter().map(|a| a.inst));
@@ -644,11 +675,17 @@ pub fn run(func: &mut Function) -> usize {
         }
     }
     if n > 0 {
+        uses_opt = None;
         dce(func, &dead_loads);
     }
-    let uses = Uses::new(func);
-    let plans: Vec<(Vec<StoreGroup>, Vec<LoadSrc>)> =
-        blocks.iter().map(|&b| plan_stores(func, &uses, b)).collect();
+    if store_blocks.is_empty() {
+        return n;
+    }
+    let uses = uses_opt.unwrap_or_else(|| Uses::new(func));
+    let plans: Vec<(Vec<StoreGroup>, Vec<LoadSrc>)> = store_blocks
+        .iter()
+        .map(|&b| plan_stores(func, &uses, b))
+        .collect();
     drop(uses);
     let mut m = 0;
     for (groups, srcs) in plans {
