@@ -625,6 +625,8 @@ fn callee_info(
     count_fp: bool,
     no_scaffold: u8,
     dvirt_always: bool,
+    switchshape: bool,
+    noopcall: bool,
 ) -> Option<CInfo> {
     let f = &st.funcs[sym];
     if f.no_inline || f.linkage == Linkage::Preemptible || !has_body(ctx, f.op) {
@@ -650,7 +652,12 @@ fn callee_info(
     let call_tid = <CallOp as Op>::get_concrete_op_info().1;
     let condbr_tid = <CondBrOp as Op>::get_concrete_op_info().1;
     let switch_tid = <SwitchOp as Op>::get_concrete_op_info().1;
+    let mut entry_blk: Option<Ptr<BasicBlock>> = None;
+    let mut has_switch = false;
     for b in blocks_iter(ctx, f.op) {
+        if entry_blk.is_none() {
+            entry_blk = Some(b);
+        }
         let binv = st.invokes.may_be_in(ctx, b);
         let mut bn = 0usize;
         let mut panic_block = false;
@@ -693,7 +700,7 @@ fn callee_info(
             eh |= (binv && st.invokes.contains(op)) || intr.is_some_and(|s| s.starts_with("pliron.eh"));
             if tid == call_tid {
                 let c = CallOp::from_operation(op);
-                if crate::env_is("PLIRON_INLINE_NOOPCALL", "1")
+                if noopcall
                     && dc.is_some_and(|s| crate::inline_cost::is_noop_callee(ctx, st, s))
                 {
                     n -= 1;
@@ -712,6 +719,9 @@ fn callee_info(
                 if c.get_attr_llvm_call_callee(ctx).is_none() {
                     dvirt_tgt.push(op.deref(ctx).get_operand(ctx, 0));
                 }
+            }
+            if tid == switch_tid {
+                has_switch = true;
             }
             if tid == condbr_tid || (model && tid == switch_tid) {
                 cond_roots.push(op.deref(ctx).get_operand(ctx, 0));
@@ -758,17 +768,17 @@ fn callee_info(
     if !want {
         if dvirt_always
             && !dvirt_tgt.is_empty()
-            && let Some(entry) = blocks_iter(ctx, f.op).next()
+            && let Some(entry) = entry_blk
         {
             let params: Vec<Value> = entry.deref(ctx).arguments(ctx).collect();
             ci.dvirt = devirt_params(ctx, &params, &dvirt_tgt);
         }
         return Some(ci);
     }
-    let params: Vec<Value> = match blocks_iter(ctx, f.op).next() {
-        Some(entry) => entry.deref(ctx).arguments(ctx).collect(),
-        None => return Some(ci),
+    let Some(entry) = entry_blk else {
+        return Some(ci);
     };
+    let params: Vec<Value> = entry.deref(ctx).arguments(ctx).collect();
     if model || bonus > 1 || dvirt_always {
         ci.dvirt = devirt_params(ctx, &params, &dvirt_tgt);
     }
@@ -776,8 +786,7 @@ fn callee_info(
         ci.conds = cond_params(ctx, &params, &cond_roots);
     }
     if model {
-        let switchshape = crate::env_is("PLIRON_INLINE_SWITCHSHAPE", "1");
-        (ci.mem, ci.fold) = param_uses(ctx, st, f.op, switchshape);
+        (ci.mem, ci.fold) = param_uses_in(ctx, st, f.op, entry, has_switch, switchshape);
     }
     Some(ci)
 }
@@ -961,8 +970,15 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
     let notes_ref = ctx.dbg_notes.borrow();
     let notes = (!notes_ref.is_empty()).then_some(&*notes_ref);
     let mut tags = CalleeTags::default();
+    let nblk = src.len();
+    tags.blocks.reserve(nblk.min(16));
+    tags.ops.reserve(nblk.saturating_mul(2).min(64));
+    tags.ops_pos.reserve(nblk.saturating_mul(2).min(64));
     let mut movable = st.dbg.is_none() && notes.is_none();
     let vt = ValTabs::of(st, notes.is_some());
+    if vt.any {
+        tags.vals.reserve(nblk.saturating_mul(2).min(64));
+    }
     let (has_calls, has_intr, has_rmw, has_expect, has_pedges, has_vol, has_nn, has_inb, has_frz) = (
         !st.calls.is_empty(),
         !st.intrinsics.is_empty(),
@@ -1213,22 +1229,37 @@ fn switch_arm_owners(
 /// neither — calls are priced by `ncalls`, block args don't fold in place.
 /// When `switch_max` is true (`PLIRON_INLINE_SWITCHSHAPE`), uses inside
 /// mutually-exclusive `SwitchOp` arms take `max` across arms instead of `sum`.
+#[cfg(test)]
 fn param_uses(
     ctx: &Context,
     st: &State,
     f: Ptr<Operation>,
     switch_max: bool,
 ) -> (Vec<u32>, Vec<u32>) {
-    let bs = blocks(ctx, f);
-    let Some(&entry) = bs.first() else {
+    let Some(entry) = blocks_iter(ctx, f).next() else {
         return (Vec::new(), Vec::new());
     };
-    let arm_owners = if switch_max {
+    param_uses_in(ctx, st, f, entry, switch_max, switch_max)
+}
+
+fn param_uses_in(
+    ctx: &Context,
+    st: &State,
+    f: Ptr<Operation>,
+    entry: Ptr<BasicBlock>,
+    has_switch: bool,
+    switch_max: bool,
+) -> (Vec<u32>, Vec<u32>) {
+    let nparams = entry.deref(ctx).arguments(ctx).count();
+    if nparams == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let arm_owners = if switch_max && has_switch {
+        let bs = blocks(ctx, f);
         switch_arm_owners(ctx, &bs)
     } else {
         None
     };
-    let nparams = entry.deref(ctx).arguments(ctx).count();
     let (mut mem, mut fold) = (vec![0u32; nparams], vec![0u32; nparams]);
     let gep_tid = <GetElementPtrOp as Op>::get_concrete_op_info().1;
     let bc_tid = <BitcastOp as Op>::get_concrete_op_info().1;
@@ -1275,14 +1306,14 @@ fn param_uses(
                         .intrinsics.get(o)
                         .is_some_and(|s| s.starts_with("llvm.mem") && ui <= 1)
                 {
-                    if let Some(tag) = arm_owners
-                        .as_ref()
-                        .and_then(|m| o.deref(ctx).get_parent_block().and_then(|b| m.get(&b)))
-                    {
-                        *arm_mem.entry(*tag).or_default() += 1;
-                    } else {
-                        mem[i] += 1;
-                    }
+                if let Some(tag) = arm_owners
+                    .as_ref()
+                    .and_then(|m| o.deref(ctx).get_parent_block().and_then(|b| m.get(&b)))
+                {
+                    *arm_mem.entry(*tag).or_default() += 1;
+                } else {
+                    mem[i] += 1;
+                }
                 } else if !(tid == call_tid
                     || tid == br_tid
                     || tid == condbr_tid
@@ -2661,6 +2692,7 @@ pub fn run(
     // before a caller absorbs callees), so dropping `nwarm` to 0 cannot lift
     // `shape_hint` / `shape_cap`.
     let switchshape = crate::env_is("PLIRON_INLINE_SWITCHSHAPE", "1");
+    let noopcall = crate::env_is("PLIRON_INLINE_NOOPCALL", "1");
     let trampoline = crate::env_is("PLIRON_INLINE_TRAMPOLINE", "1");
     if trampoline {
         adj.get_or_insert_with(|| Adj::build(ctx, st));
@@ -3316,6 +3348,8 @@ pub fn run(
                 leancost_fp > 0,
                 no_scaffold,
                 once_devirt,
+                switchshape,
+                noopcall,
             );
             if switchshape && let Some(ci) = info.as_ref() {
                 record_shape_bits(&mut comb_shape, ci.op, ci.nwarm, ci.nwarm_ops, ci.eh);
@@ -3598,6 +3632,8 @@ pub fn run(
                             leancost_fp > 0,
                             no_scaffold,
                             once_devirt,
+                            switchshape,
+                            noopcall,
                         );
                         if switchshape && let Some(ci) = info.as_ref() {
                             record_shape_bits(&mut comb_shape, ci.op, ci.nwarm, ci.nwarm_ops, ci.eh);
@@ -4403,7 +4439,11 @@ pub fn run(
                         } else if lean_over.get(cs).is_some_and(|&(n, c)| nmax <= n && cmax <= c) {
                             None
                         } else {
-                            let v = crate::inline_cost::lean_cost_le(ctx, st, ci.op, &lean_pure, nmax, cmax);
+                            let mut rs = refsetups.borrow_mut();
+                            let setup = rs
+                                .entry((ci.op, specmem_env))
+                                .or_insert_with(|| crate::inline_cost::ref_setup(&*ctx, st, ci.op, specmem_env));
+                            let v = crate::inline_cost::lean_cost_le_with(ctx, st, ci.op, &lean_pure, nmax, cmax, setup);
                             match v {
                                 Some(v) => {
                                     lean_memo.insert(cs.clone(), v);
@@ -4470,7 +4510,11 @@ pub fn run(
                         if smallslot_leaf {
                             crate::inline_cost::SMALLSLOT_GATE.with(|g| g.set(ci.nwarm == 0));
                         }
-                        let lc = if twopass_spec && args.iter().any(|a| const_arg(st, a) || st.allocas.contains(*a)) {
+                        let lc = if twopass_spec
+                            && args
+                                .iter()
+                                .any(|a| matches!(st.consts.get(*a), Some(ConstVal::Bits(_) | ConstVal::Zero)))
+                        {
                             let key: Vec<Option<u128>> = args
                                 .iter()
                                 .map(|a| match st.consts.get(*a) {
@@ -4668,7 +4712,11 @@ pub fn run(
                         } else if lean_over.get(cs).is_some_and(|&(n, c)| nmax <= n && cmax <= c) {
                             None
                         } else {
-                            let v = crate::inline_cost::lean_cost_le(ctx, st, ci.op, &lean_pure, nmax, cmax);
+                            let mut rs = refsetups.borrow_mut();
+                            let setup = rs
+                                .entry((ci.op, specmem_env))
+                                .or_insert_with(|| crate::inline_cost::ref_setup(&*ctx, st, ci.op, specmem_env));
+                            let v = crate::inline_cost::lean_cost_le_with(ctx, st, ci.op, &lean_pure, nmax, cmax, setup);
                             match v {
                                 Some(v) => {
                                     lean_memo.insert(cs.clone(), v);
@@ -5145,7 +5193,10 @@ pub fn run(
         // `PLIRON_INLINE_CARRY`: a caller that took nothing keeps the entry a
         // query (or the carry) made from this same body, shape bits included.
         let info_fresh = carry_on && !delta.callers.contains(&sym) && infos.contains_key(&sym);
-        if simp_late && bottom_up && !info_fresh && (!always_only || st.funcs[&sym].always_inline) {
+        let want_add_info = !always_only
+            || (st.funcs[&sym].always_inline
+                && (delta.callers.contains(&sym) || infos.contains_key(&sym)));
+        if simp_late && bottom_up && !info_fresh && want_add_info {
             add_info!(&sym);
         }
         if let Some((p, images)) = &mut simp
@@ -5164,7 +5215,7 @@ pub fn run(
             }
             simp_n += 1;
         }
-        if bottom_up && !simp_late && !info_fresh && (!always_only || st.funcs[&sym].always_inline) {
+        if bottom_up && !simp_late && !info_fresh && want_add_info {
             add_info!(&sym);
         }
         // Clean a caller that received code, before its own callers clone
@@ -5537,7 +5588,7 @@ fn left_stats(
                     "target_feature"
                 } else if let Some(ci) = infos
                     .entry(cs.clone())
-                    .or_insert_with(|| callee_info(ctx, st, cs, model, limit, bonus, fold, false, 0, false))
+                    .or_insert_with(|| callee_info(ctx, st, cs, model, limit, bonus, fold, false, 0, false, false, false))
                     .as_ref()
                 {
                     if ci.eh && st.invokes.contains(op) {
@@ -7991,7 +8042,7 @@ builtin.module @m {
         );
         // Ops: k1, alloca, lifetime.start, store, br, load, lifetime.end, return (8 total).
         let c = |mode| {
-            let ci = callee_info(&ctx, &st, "f", true, 320, 1, 1, false, mode, false).unwrap();
+            let ci = callee_info(&ctx, &st, "f", true, 320, 1, 1, false, mode, false, false, false).unwrap();
             (ci.n, ci.nwarm_ops)
         };
         assert_eq!(c(0), (8, 8));

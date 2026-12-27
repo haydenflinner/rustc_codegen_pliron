@@ -213,38 +213,72 @@ fn eval(ctx: &Context, k: &Known, op: Ptr<Operation>) -> Option<u128> {
 
 /// Successor edges of terminator `t` that stay live given `k`, with the
 /// operands each passes.
-fn live_edges(ctx: &Context, k: &Known, t: Ptr<Operation>) -> Vec<(Ptr<BasicBlock>, Vec<Value>)> {
+type EdgeList = smallvec::SmallVec<[(Ptr<BasicBlock>, smallvec::SmallVec<[Value; 2]>); 2]>;
+
+fn live_edges(ctx: &Context, k: &Known, t: Ptr<Operation>) -> EdgeList {
+    let mut out = EdgeList::new();
+    if Operation::is_op::<BrOp>(t, ctx) {
+        let o = t.deref(ctx);
+        out.push((
+            o.get_successor(ctx, 0),
+            o.operands(ctx).collect(),
+        ));
+        return out;
+    }
     if let Some(cb) = Operation::get_op::<CondBrOp>(t, ctx) {
-        let c = k.get(t.deref(ctx).get_operand(ctx, 0));
-        let td = (t.deref(ctx).get_successor(ctx, 0), cb.get_true_dest_operands(ctx));
-        let fd = (t.deref(ctx).get_successor(ctx, 1), cb.get_false_dest_operands(ctx));
-        return match c {
-            Some(c) if c & 1 != 0 => vec![td],
-            Some(_) => vec![fd],
-            None => vec![td, fd],
-        };
+        match k.get(t.deref(ctx).get_operand(ctx, 0)) {
+            Some(c) if c & 1 != 0 => out.push((
+                t.deref(ctx).get_successor(ctx, 0),
+                smallvec::SmallVec::from_vec(cb.get_true_dest_operands(ctx)),
+            )),
+            Some(_) => out.push((
+                t.deref(ctx).get_successor(ctx, 1),
+                smallvec::SmallVec::from_vec(cb.get_false_dest_operands(ctx)),
+            )),
+            None => {
+                out.push((
+                    t.deref(ctx).get_successor(ctx, 0),
+                    smallvec::SmallVec::from_vec(cb.get_true_dest_operands(ctx)),
+                ));
+                out.push((
+                    t.deref(ctx).get_successor(ctx, 1),
+                    smallvec::SmallVec::from_vec(cb.get_false_dest_operands(ctx)),
+                ));
+            }
+        }
+        return out;
     }
     if let Some(sw) = Operation::get_op::<SwitchOp>(t, ctx) {
         let c = t.deref(ctx).get_operand(ctx, 0);
         let cases = sw.cases(ctx);
         if let (Some(kv), Some(w)) = (k.get(c), width(ctx, c)) {
             let m = mask(w);
-            return match cases.iter().find(|x| x.value.value().to_u128() & m == kv & m) {
-                Some(x) => vec![(x.dest, x.dest_opds.clone())],
-                None => vec![(sw.default_dest(ctx), sw.default_dest_operands(ctx))],
-            };
+            match cases.iter().find(|x| x.value.value().to_u128() & m == kv & m) {
+                Some(x) => out.push((x.dest, smallvec::SmallVec::from_slice(&x.dest_opds))),
+                None => out.push((
+                    sw.default_dest(ctx),
+                    smallvec::SmallVec::from_vec(sw.default_dest_operands(ctx)),
+                )),
+            }
+            return out;
         }
-        let mut v = vec![(sw.default_dest(ctx), sw.default_dest_operands(ctx))];
-        v.extend(cases.into_iter().map(|x| (x.dest, x.dest_opds)));
-        return v;
+        out.push((
+            sw.default_dest(ctx),
+            smallvec::SmallVec::from_vec(sw.default_dest_operands(ctx)),
+        ));
+        out.extend(cases.into_iter().map(|x| (x.dest, smallvec::SmallVec::from_vec(x.dest_opds))));
+        return out;
     }
     let o = Operation::get_op_dyn(t, ctx);
     let br = op_cast::<dyn BranchOpInterface>(&*o);
-    t.deref(ctx)
-        .successors(ctx)
-        .enumerate()
-        .map(|(i, s)| (s, br.map(|b| b.successor_operands(ctx, i)).unwrap_or_default()))
-        .collect()
+    out.extend(t.deref(ctx).successors(ctx).enumerate().map(|(i, s)| {
+        (
+            s,
+            br.map(|b| smallvec::SmallVec::from_vec(b.successor_operands(ctx, i)))
+                .unwrap_or_default(),
+        )
+    }));
+    out
 }
 
 /// `callee`'s surviving ops and calls when called with `actuals`.
@@ -737,7 +771,20 @@ pub fn lean_cost_le(
 ) -> Option<SpecCost> {
     let specmem = crate::env_is("PLIRON_INLINE_SPECMEM", "1");
     let setup = ref_setup(ctx, st, callee, specmem);
-    cost_of_ref_cap(ctx, st, callee, &[], Some(pure), &[], &setup, true, Some((nmax, cmax)))
+    lean_cost_le_with(ctx, st, callee, pure, nmax, cmax, &setup)
+}
+
+/// [`lean_cost_le`] with the callee's [`RefSetup`] precomputed.
+pub fn lean_cost_le_with(
+    ctx: &Context,
+    st: &State,
+    callee: Ptr<Operation>,
+    pure: &crate::cleanup::Pure,
+    nmax: usize,
+    cmax: usize,
+    setup: &RefSetup,
+) -> Option<SpecCost> {
+    cost_of_ref_cap(ctx, st, callee, &[], Some(pure), &[], setup, true, Some((nmax, cmax)))
 }
 
 /// [`lean_cost`] with the callee's [`RefSetup`] precomputed.
@@ -1094,14 +1141,18 @@ fn cost_of_ref_cap(
     } else {
         0
     };
+    let noopcall = crate::env_is("PLIRON_INLINE_NOOPCALL", "1");
     let mut skipped: Vec<Ptr<Operation>> = Vec::new();
-    let mut live: FxHashSet<Ptr<BasicBlock>> = [entry].into_iter().collect();
+    let mut live: FxHashSet<Ptr<BasicBlock>> =
+        FxHashSet::with_capacity_and_hasher(bs.len(), Default::default());
+    live.insert(entry);
     let mut cost = SpecCost::default();
     // `lean`: the counted pure ops, in visit order, for the dead-op pass.
     let mut counted: Vec<Ptr<Operation>> = Vec::new();
     // Layout order approximates RPO; a block first reached by a later
     // block's edge (a back edge) is visited in a second sweep.
-    let mut done: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+    let mut done: FxHashSet<Ptr<BasicBlock>> =
+        FxHashSet::with_capacity_and_hasher(bs.len(), Default::default());
     loop {
         let mut progressed = false;
         for &b in bs.iter() {
@@ -1151,10 +1202,10 @@ fn cost_of_ref_cap(
                         cost.n += 1;
                     }
                     if slotflow {
-                        let taken: FxHashSet<Ptr<BasicBlock>> = edges.iter().map(|(s, _)| *s).collect();
-                        let succs: Vec<Ptr<BasicBlock>> = op.deref(ctx).successors(ctx).collect();
-                        for s in succs {
-                            let c = taken.contains(&s).then(|| mem.clone());
+                        let nsucc = op.deref(ctx).get_num_successors();
+                        for i in 0..nsucc {
+                            let s = op.deref(ctx).get_successor(ctx, i);
+                            let c = edges.iter().any(|(e, _)| *e == s).then(|| mem.clone());
                             edge_mem.entry(s).or_default().push(c);
                         }
                     }
@@ -1388,7 +1439,7 @@ fn cost_of_ref_cap(
                     tracing::debug!(target: "pliron::inline_cost", "costtrace-op {}", Operation::get_opid(op, ctx));
                 }
                 if Operation::is_op::<CallOp>(op, ctx) {
-                    let is_noop = crate::env_is("PLIRON_INLINE_NOOPCALL", "1")
+                    let is_noop = noopcall
                         && st
                             .calls
                             .get(op)
