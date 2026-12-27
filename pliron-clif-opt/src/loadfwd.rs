@@ -6086,15 +6086,16 @@ fn pre(
             func.dfg.change_to_alias(p, v);
         }
     }
-    // `PLIRON_LF_DEDUPPHI=1` (opt-in): drop any newly inserted PRE param that
-    // is coinductively identical to an existing block param of the same block
-    // on every incoming edge (resolving `trivial` and `fwd` aliases). On
-    // `ripgrep::PikeVM::search_imp`, `loadfwd2` runs after `webmerge2`/`dupweb`
-    // and previously appended 12 duplicate `SparseSet::len` params across 8
-    // join blocks (`~100` edges, causing `dup-src`/`vfail-direct` copies on
-    // wasm and extra register pressure on native).
+    // `PLIRON_LF_DEDUPPHI` (default on since 2026-12-27, `=0` off): drop any
+    // newly inserted PRE param that is coinductively identical to an existing
+    // block param of the same block on every incoming edge (resolving
+    // `trivial` and `fwd` aliases). On `ripgrep::PikeVM::search_imp`,
+    // `loadfwd2` runs after `webmerge2`/`dupweb` and previously appended 12
+    // duplicate `SparseSet::len` params across 8 join and 4 split blocks
+    // (`dup-src 88 -> 1`, warm TurboFan ARM64 `mov 939 -> 726`, native x86-64
+    // `ripgrep -225,720`, `image -115,704`, `zstd -73,284`).
     let mut dedup: FxHashMap<(Block, Loc), Value> = FxHashMap::default();
-    if crate::env_is("PLIRON_LF_DEDUPPHI", "1") && !resolved.is_empty() {
+    if crate::pass_enabled("PLIRON_LF_DEDUPPHI") && !resolved.is_empty() {
         let mut live_keys: Vec<(Block, Loc)> = Vec::new();
         let mut key_of_param: FxHashMap<Value, (Block, Loc)> = FxHashMap::default();
         let mut live_by_blk: FxHashMap<Block, Vec<(Block, Loc)>> = FxHashMap::default();

@@ -894,6 +894,19 @@ pub const DEFAULT_ON: &[&str] = &[
     // `httparse simd` SHA256 bit-identical. Test `vec_triplin_cfg.rs`. Off
     // switch: `PLIRON_VEC_TRIPLIN_CFG=0`.
     "PLIRON_VEC_TRIPLIN_CFG",
+    // 2026-12-27 (`docs/history/2026-12-27-lf-dedupphi-x64-and-mov-taxonomy.md`):
+    // drop newly inserted `loadfwd::pre()` block params that are coinductively
+    // identical to an existing same-type param of the same block on every
+    // incoming edge (resolving `PLIRON_LF_TRIVPHI` and pending `fwd` aliases).
+    // Native x86-64 Popular-9 (`big-vps`, callgrind `2x - 1x`, 0 regressions):
+    // `ripgrep -225,720` (-0.0093%, -196 B, -0.5s CPU), `image -115,704`
+    // (-0.0037%, -128 B, +1.0s CPU), `zstd -73,284` (-0.0056%, +144 B,
+    // +0.6s CPU), remaining 6 crates 0 ΔIr (+1 on tokio). Wasm32 `ripgrep`:
+    // `PikeVM::search_imp` `dup-src 88 -> 1`, body -799 B (-1,727 B module),
+    // warm TurboFan ARM64 `total 6,316 -> 6,074` (-242), `mov 939 -> 726`
+    // (-213, 40.1% of mov gap). Test `lf_dedupphi.rs`. Off switch:
+    // `PLIRON_LF_DEDUPPHI=0`.
+    "PLIRON_LF_DEDUPPHI",
     // 2026-12-23 (same note): `PLIRON_UNROLL_SYM`'s symbolic cursors on
     // native too, which slice-iterator trips need; with
     // `PLIRON_UNROLL_EXITS` (`DEFAULT_VALUES`) httparse's `offsetnz` is
