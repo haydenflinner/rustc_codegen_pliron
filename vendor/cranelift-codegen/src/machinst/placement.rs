@@ -1136,8 +1136,12 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
             }
             best.map(|(_, t)| t)
         };
-        static OPT_JMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let opt_jmp = *OPT_JMP.get_or_init(|| std::env::var("PLIRON_PLACE_OPT_JMP").as_deref() == Ok("1"));
+        static OPT_JMP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let opt_jmp = *OPT_JMP.get_or_init(|| match std::env::var("PLIRON_PLACE_OPT_JMP").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        });
         let cost = |order: &[usize]| -> f64 {
             let mut next = vec![usize::MAX; n];
             let mut prev: Option<usize> = None;
@@ -1160,8 +1164,33 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
                         c += edge_w(b, k);
                     }
                 }
-                if opt_jmp && succs[b].len() == 1 && res[succs[b][0]] != next[b] {
-                    c += freq[b] * COND_INST_COST;
+                if opt_jmp == 1 {
+                    if succs[b].len() == 1 && res[succs[b][0]] != next[b] {
+                        c += freq[b] * COND_INST_COST;
+                    }
+                } else if opt_jmp == 2 {
+                    let mut s0 = usize::MAX;
+                    let mut s1 = usize::MAX;
+                    let mut ndist = 0u8;
+                    let mut any_ft = false;
+                    for &t in &succs[b] {
+                        let rt = res[t];
+                        if rt == next[b] {
+                            any_ft = true;
+                        }
+                        if ndist == 0 {
+                            s0 = rt;
+                            ndist = 1;
+                        } else if ndist == 1 && rt != s0 {
+                            s1 = rt;
+                            ndist = 2;
+                        } else if ndist == 2 && rt != s0 && rt != s1 {
+                            ndist = 3;
+                        }
+                    }
+                    if matches!(ndist, 1 | 2) && !any_ft {
+                        c += freq[b] * COND_INST_COST;
+                    }
                 }
             }
             c

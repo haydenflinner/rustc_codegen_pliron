@@ -6636,14 +6636,13 @@ quicksort` (`v_mid = cur + 16` alongside `v_next = cur + 32`). Test
 
 ### `PLIRON_PLACE_OPT_JMP`: charge missed fallthrough `jmp` in `PLIRON_PLACE_OPT`
 
-`src/machinst/placement.rs` (opt-in `=1`, default off).
+`src/machinst/placement.rs` (opt-in `=1` / `=2`, default off).
 `PLIRON_PLACE_OPT`'s local-search `cost` closure previously summed only taken
-transfer weights (`edge_w`), omitting `freq[b] * COND_INST_COST` for
-single-successor blocks that fail to fall through to their target (emitting an
-unconditional `jmp`), even though `layout_cost` charges it. Under
-`PLIRON_PLACE_OPT_JMP=1`, `cost` adds `freq[b] * COND_INST_COST` when
-`succs[b].len() == 1 && res[succs[b][0]] != next[b]`. Test
-`pliron-clif-opt/tests/place_opt_jmp.rs`. Measurements and why it stays
-opt-in pending `hashbrown_100k`/`toml_roundtrip`/`arrow` attribution (and
-`ndist == 2 && !any_ft` parity with `layout_cost`):
+transfer weights (`edge_w`), omitting `freq[b] * COND_INST_COST` for blocks
+that fail to fall through and emit an unconditional `jmp`, even though
+`layout_cost` charges it. Under `PLIRON_PLACE_OPT_JMP=1`, `cost` charges
+`freq[b] * COND_INST_COST` for 1-successor blocks missing fallthrough; under
+`=2`, it charges both 1- and 2-distinct-successor blocks missing all
+successors (full parity with `layout_cost`, zero-alloc inline distinct count).
+Test `pliron-clif-opt/tests/place_opt_jmp.rs`. Measurements:
 `docs/history/2026-12-26-x64-place-opt-jmp.md`.

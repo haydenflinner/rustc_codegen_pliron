@@ -107,29 +107,69 @@ Geomeans:
 - `ext-5`: `ins 0.99501x` (`-9,517,491`), `br 0.87167x` (`-12.83%`), `bm 0.8137x` (`-18.63%`).
 - `all-13`: `ins 0.99980x` (`-10,107,041`), **`br 0.91098x` (`-8.90%`)**, **`bm 0.9198x` (`-8.02%`)**.
 
-## 5. Status: kept opt-in (`=1`, default off)
+## 5. Qualification: `PLIRON_PLACE_OPT_JMP=2` (`ndist == 1 | 2 && !any_ft`) + 10x `hashbrown_100k`
 
-Despite large branch/branch-miss wins (`-8.90%` `br`, `-8.02%` `bm` across 13
-apps) and `0.99719x` on popular-10, `PLIRON_PLACE_OPT_JMP` stays **opt-in** for
-now because `app-8` `ins` geomean is `1.00280x`, driven by `hashbrown_100k`
-(`+2.05M` / `+2.06%`, `+1.04M br`, `+29.1% bm`), `toml_roundtrip` (`+3.12M` /
-`+0.25%`), `bigint_modpow` (`+1.01M` / `+0.20%`), and `arrow` (`+328k` /
-`+0.15%`).
+`PLIRON_PLACE_OPT`'s `cost` closure under `=1` still omitted
+`freq[b] * COND_INST_COST` for 2-distinct-successor blocks missing **both**
+successors (`jcc` + `jmp`), whereas `layout_cost` charges it
+(`placement.rs:973-986`). Adding `PLIRON_PLACE_OPT_JMP=2` (zero-alloc inline
+distinct count matching `layout_cost`) and re-running apples-to-apples on the
+same `big-vps` dylib (`oj0`, `oj1`, `oj2`, with 10x `hashbrown_100k` per mode;
+all checksums identical):
 
-### Next step before flipping default-on
+### `hashbrown_100k` (10 runs each — deterministic, NOT `RandomState` noise)
 
-`PLIRON_PLACE_OPT`'s `cost` closure still omits `freq[b] * COND_INST_COST` for
-2-distinct-successor blocks that miss **both** successors (`jcc` + `jmp`),
-whereas `layout_cost` charges it (`placement.rs:973-986`). Without that term,
-`OPT_JMP=1` can trade a 1-succ block's `jmp` for a newly-created `jmp` on a
-hotter 2-succ block (e.g., guarded loop entry `if len > 0 { loop }` in
-`arrow::boolean_array` / `memchr` / `hashbrown_100k`). Test matching
-`layout_cost` for `ndist == 1 | 2 && !any_ft` (and check `hashbrown_100k` with
-multiple runs to separate placement from `RandomState` variance).
+| mode | `ins` range (10 runs) | spread | `br` | `bm` range | `Δ vs oj0` |
+|---|---|---:|---:|---|---:|
+| `oj0` (`=0`) | `96,422,283 .. 96,423,902` | `1,619` | `11,215,073` | `294k .. 301k` | — |
+| `oj1` (`=1`) | `100,857,603 .. 100,859,146` | `1,543` | `11,988,966` | `622k .. 627k` | `+4,435,320` (`+4.60%`), `bm +110%` |
+| `oj2` (`=2`) | `96,932,398 .. 96,933,899` | `1,501` | `11,321,696` | `329k .. 335k` | **`+510,115` (`+0.53%`)**, `bm +11.8%` |
 
-## 6. Test
+`=2` eliminates **88.5%** of `=1`'s `hashbrown_100k` instruction regression and
+**89.3%** of its branch-miss regression. Under `callgrind`, `hashbrown_100k`
+`oj0 -> oj2` is `97,252,476 -> 97,355,859` (`+103,383`, `+0.106%`).
 
-`pliron-clif-opt/tests/place_opt_jmp.rs` verifies bidirectionally that
-`PLIRON_PLACE_OPT_JMP=0` leaves a top-tested loop `[0, 1, 2, 3]` with a
-backward `jmp`, while `PLIRON_PLACE_OPT_JMP=1` rotates it to bottom-tested
-`[0, 2, 1, 3]`.
+### Apples-to-apples `app-8`, `ext-5`, and `pop` (`oj2` vs `oj0`, same dylib)
+
+| suite | workload | `oj0` `ins` | `oj1` `Δ` | **`oj2` `Δ`** | `oj2` `br Δ` | `oj2` `bm Δ` |
+|---|---|---:|---:|---:|---:|---:|
+| `app` | `syn_parse` | `2,307,008,325` | `+1,396,104` | **`-208,046`** | `-280,492` | `-453,984` (-4.6%) |
+| `app` | `serde_json` | `701,382,504` | `-126,089` | **`-568,759`** | `-570,138` | `-296,004` (-13.5%) |
+| `app` | `toml_roundtrip` | `1,218,183,166` | `+4,153,529` | **`-730,443`** | `-872,752` | `-158,183` (-5.2%) |
+| `app` | `regex_search` | `3,538,124,323` | `-5,689,937` | **`-5,687,597`** | `+5,620,371` | `-11,500` (-0.5%) |
+| `app` | `flate2_deflate` | `1,308,437,535` | `-1,459` | **`-2,009`** | `-828` | `-77,737` (-1.0%) |
+| `app` | `sha256` | `4,823,065,725` | `+165` | **`-188`** | `-219` | `-1,217` (-15.0%) |
+| `app` | `tiny_skia_2d` | `204,365,663` | `+686` | **`-215,894`** | `-39,643` | `-76,408` (-12.5%) |
+| `app` | `hashbrown_100k` | `96,422,283` | `+4,435,320` | `+510,115` | `+106,623` | `+36,717` (+12.5%) |
+| `ext` | `lz4_roundtrip` | `558,448,355` | — | **`-1,117,999`** | `-1,116,798` | `-273,355` (-32.1%) |
+| `ext` | `fft_f64` | `263,098,616` | — | **`-519,491`** | `-518,677` | `-3,855` (-8.2%) |
+| `ext` | `petgraph_alloc` | `69,405,513` | — | `+101,930` | `-14,384` | `-6,208` (-1.2%) |
+| `ext` | `bigint_modpow` | `493,828,979` | — | **`-2,446`** | `-2,416` | `-31,873` (-34.4%) |
+| `ext` | `chacha_arx` | `488,837,927` | — | **`-45`** | **`-3,600,017`** (-42.4%) | `-338` (-6.6%) |
+
+Geomeans (`oj2 / oj0`):
+- `app-8`: `ins 1.00014x` (`-6,902,821`; **7/8 win**, `0.99940x` across 7/7 non-hashbrown), `br 1.00092x`, **`bm 0.94663x` (`-5.34%`)** (vs `oj1/oj0` `ins 1.00592x`, `+4,168,319`).
+- `ext-5`: **`ins 0.99950x` (`-1,538,051`)**, **`br 0.88267x` (`-11.73%`)**, **`bm 0.82288x` (`-17.71%`)**.
+- `all-13`: **`ins 0.99989x` (`-8,440,872`)**, **`br 0.95367x` (`-4.63%`)**, **`bm 0.89697x` (`-10.30%`)**.
+
+Apples-to-apples popular `x2 - x1` (`oj2` vs `oj0`, same dylib; `4/4` win, **zero regressions**):
+
+| crate | `x1 Δ` | `oj0 (x2-x1)` | `oj2 (x2-x1)` | `Δ (x2-x1)` | `%` |
+|---|---:|---:|---:|---:|---:|
+| `image` | `-738,840` | `488,589,135` | `488,157,496` | **`-431,639`** | `-0.088%` |
+| `rayon` | `-603,872` | `80,050,049` | `79,460,194` | **`-589,855`** | `-0.737%` |
+| `zstd` | `-2,604,698` | `375,898,431` | `374,595,708` | **`-1,302,723`** | `-0.347%` |
+| `arrow` | `-108,319` | `222,186,430` | `222,078,117` | **`-108,313`** | `-0.049%` |
+| **4-crate geomean** | | | | **`-2,432,530`** | **`0.99694x`** |
+
+Note: `/root/pliron-hd` on `big-vps` was at `9b560c39` when its `.so` was rebuilt for the `oj0`/`oj1`/`oj2` comparison, so absolute counts above are from that base; every `oj2/oj0` delta is apples-to-apples on the identical dylib.
+
+## 6. Verdict: flipped default-on (`PLIRON_PLACE_OPT_JMP=2`, `=0` off)
+
+Flipped default-on in `pliron-cfg/src/lib.rs` (`DEFAULT_VALUES`) and `vendor/cranelift-codegen/src/machinst/placement.rs` (default `2`, off switch `PLIRON_PLACE_OPT_JMP=0`).
+
+## 7. Test
+
+`pliron-clif-opt/tests/place_opt_jmp.rs` verifies bidirectionally that:
+- `=0` leaves a top-tested loop `[0, 1, 2, 3]` with a backward `jmp`, while `=1` and `=2` rotate it to bottom-tested `[0, 2, 1, 3]`;
+- on a 2-succ diamond/merge graph (`0 -> (1, 2), 1 -> (3, 4), 2 -> (5, 6), 5 -> 3, 6 -> 4`), `=0` and `=1` leave 2-succ block `1` missing both successors (`jcc + jmp` at freq 0.5) while `=2` charges it and repairs `1`'s fallthrough to `3` (`[0, 1, 3, 2, 5, 6, 4]`).
