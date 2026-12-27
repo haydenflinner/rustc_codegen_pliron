@@ -96,6 +96,16 @@ fn native_leafwise(ctx: &Context, op: Ptr<Operation>) -> bool {
         true
     } else if bfv + hfv == 0 {
         leafwise_kind(ctx, op)
+    } else if cast && hfv == 1 {
+        let sl = crate::types::leaves(ctx, tys[0]);
+        let dl = crate::types::leaves(ctx, tys[1]);
+        sl.len() == dl.len()
+            || (Operation::get_op::<FPExtOp>(op, ctx).is_some()
+                && sl.len() * 2 == dl.len()
+                && matches!(sl[0].1, clt::F16X8 | clt::F16X32))
+            || (Operation::get_op::<FPTruncOp>(op, ctx).is_some()
+                && sl.len() == dl.len() * 2
+                && matches!(dl[0].1, clt::F16X8 | clt::F16X32))
     } else {
         (cast && bfv + hfv == 1) || (bfv == 0 && native_f16() && f16_native_arith(ctx, op))
     };
@@ -1193,11 +1203,21 @@ pub fn plan_wide(ctx: &mut Context, funcs: &[Ptr<Operation>]) {
             }
         }
     }
-    // A packed f16 vector needs its f32 twin wide too (casts map leaf to leaf).
+    // Packed f16/bf16 vectors and their f32 twin must agree on wide vs narrow
+    // leaves: if either side is rejected (e.g. a non-`half_wide_op` on f16),
+    // dropping both keeps casts 1-to-1 (`F32X4 <-> F16X4`) instead of
+    // mismatching `F32X8` against `2 × F16X4`.
     let wide: std::collections::HashSet<_> = ok
         .iter()
         .filter(|&(&(e, n), &g)| {
-            g && ((e != f16h && e != bf16h) || ok.get(&(f32h, n)) != Some(&false))
+            g && if e == f16h || e == bf16h {
+                ok.get(&(f32h, n)) != Some(&false)
+            } else if e == f32h {
+                ok.get(&(f16h, n)) != Some(&false)
+                    && (!nbf || ok.get(&(bf16h, n)) != Some(&false))
+            } else {
+                true
+            }
         })
         .map(|x| *x.0)
         .collect();

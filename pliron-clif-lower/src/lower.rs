@@ -9260,6 +9260,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             self.set(op, r);
         } else if (is!(FPTruncOp) || is!(FPExtOp))
             && self.ty_leaves(opnds[0].get_type(self.ctx))[0].1.is_vector()
+            && self.ty_leaves(self.res_ty(op))[0].1.is_vector()
         {
             // Only bf16/packed-f16 <-> f32 vectors reach here unsplit (scalarize).
             let xs = self.get(opnds[0]);
@@ -9310,12 +9311,14 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         });
                     }
                 } else if is!(FPExtOp) {
-                    // f16x32 leaves (native FP16) <-> pairs of f32x16.
+                    // f16x8 (aarch64) / f16x32 (AVX512-FP16) <-> pairs of f32x4 / f32x16.
+                    debug_assert_eq!(xs.len() * 2, rts.len());
                     for &x in xs.iter() {
                         r.push(self.b.ins().fvpromote_f16_lo(rts[0], x));
                         r.push(self.b.ins().fvpromote_f16_hi(rts[0], x));
                     }
                 } else {
+                    debug_assert_eq!(xs.len(), rts.len() * 2);
                     for p in xs.chunks(2) {
                         r.push(self.b.ins().fvdemote_f16_pair(p[0], p[1]));
                     }
