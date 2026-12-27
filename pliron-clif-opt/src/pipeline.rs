@@ -817,6 +817,12 @@ pub struct Analysis {
     /// Names of steps OR'd into `dirty_lf2` (populated only under
     /// `PLIRON_EFFECT_CHECK=1` for diagnostics).
     pub(crate) dirty_lf2_steps: Vec<&'static str>,
+    /// Optional explicit mutation signal overriding `k > 0` for steps
+    /// whose return value `k` carries "ran" semantics rather than
+    /// "changed" semantics (currently `s_egraph`, which keeps returning
+    /// `1` for `PLIRON_STATS` coverage denominators). Cleared before
+    /// every step in `run_step`.
+    pub(crate) last_changed: Option<bool>,
     /// `change_ver` when `licm`, `webmerge`, or `memcmpk` returned 0 with
     /// no size change (`PLIRON_REPEAT_GATE=1` skips their exact second
     /// round while `change_ver` is unchanged).
@@ -2410,6 +2416,7 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
         let f = &p.clctx.func;
         (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks())
     });
+    an.last_changed = None;
     let k = if s.cached && p.clctx.func.dfg.values_labels.is_none() {
         match crate::stepcache::lookup(p, s, an) {
             Some(k) => k,
@@ -2423,11 +2430,12 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
         }
         k
     };
+    let changed_override = an.last_changed.take();
     pliron_cfg::alloc_site_set(aprev);
     if let Some(s0) = sz0 {
         let f = &p.clctx.func;
         let s1 = (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks());
-        let fired = k > 0 || s1 != s0;
+        let fired = changed_override.unwrap_or(k > 0) || s1 != s0;
         if fired {
             an.change_ver += 1;
             if s.name != "licm2" {
@@ -2496,7 +2504,7 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
         // Some steps report 0 after removing blocks: count a size change
         // as an effect too.
         let f = &p.clctx.func;
-        let fired = k > 0
+        let fired = changed_override.unwrap_or(k > 0)
             || size0 != Some((f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks(), f.layout.blocks().count()));
         let e = p.stats.effect.entry(s.name).or_default();
         e.0 += 1;
@@ -3467,7 +3475,7 @@ fn s_dse(p: &mut Pipe, an: &mut Analysis) -> usize {
 // (docs/codegen-plan.md "Direction").
 // Upstream's egraph doesn't know `try_call` (it predates EH), so
 // functions with invokes are skipped entirely.
-fn s_egraph(p: &mut Pipe, _an: &mut Analysis) -> usize {
+fn s_egraph(p: &mut Pipe, an: &mut Analysis) -> usize {
     use cranelift_codegen::ir::Opcode;
     // Diagnosed on the way to making this step a default (docs/
     // codegen-plan.md "Direction", step 0): on the wasm path the pass's
@@ -3498,13 +3506,16 @@ fn s_egraph(p: &mut Pipe, _an: &mut Analysis) -> usize {
                     Opcode::TryCall | Opcode::TryCallIndirect
                 )
             });
+    let mut changed = false;
     if pliron_cfg::env_is("PLIRON_CLIF_UNDEF", "1") {
         let k = crate::undefphi::materialize_non_edge_undefs(&mut p.clctx.func);
         if k > 0 {
+            changed = true;
             p.log("undef-mat", k);
         }
     }
     if unsupported || !p.clctx.egraph_safe() {
+        an.last_changed = Some(changed);
         return 0;
     }
     // The egraph's `urem`/`udiv` rules emit a full-width magic multiply.
@@ -3513,8 +3524,8 @@ fn s_egraph(p: &mut Pipe, _an: &mut Analysis) -> usize {
     // to `umulhi.i32`. That narrowing never sees the `urem` if the
     // egraph runs first (parse_only's loop header). Expand while the
     // `urem` and the loop-exit bound are both still there.
-    if !p.target.mulhi64() {
-        divconst::run(&mut p.clctx.func, true);
+    if !p.target.mulhi64() && divconst::run(&mut p.clctx.func, true) > 0 {
+        changed = true;
     }
     // PLIRON_EGRAPH_IMULCAP=1 (opt-in, wasm): egraph2 sinks a peeled
     // digit Horner into every `len==k` early-exit (parse_only 15→45
@@ -3545,6 +3556,12 @@ fn s_egraph(p: &mut Pipe, _an: &mut Analysis) -> usize {
     p.clctx.compute_cfg();
     p.clctx.compute_domtree();
     let flags = p.isa.flags().clone();
+    let eu_s0 = (
+        p.clctx.func.dfg.num_insts(),
+        p.clctx.func.dfg.num_values(),
+        p.clctx.func.dfg.num_blocks(),
+        p.clctx.func.layout.blocks().count(),
+    );
     let eu = if !p.target.own_isa() {
         p.clctx.eliminate_unreachable_code(&flags)
     } else {
@@ -3560,6 +3577,15 @@ fn s_egraph(p: &mut Pipe, _an: &mut Analysis) -> usize {
         };
         panic!("pre-egraph cleanup broke `{}`: {detail}", p.fname)
     });
+    let eu_s1 = (
+        p.clctx.func.dfg.num_insts(),
+        p.clctx.func.dfg.num_values(),
+        p.clctx.func.dfg.num_blocks(),
+        p.clctx.func.layout.blocks().count(),
+    );
+    if eu_s1 != eu_s0 {
+        changed = true;
+    }
     p.clctx.compute_cfg();
     p.clctx.compute_domtree();
     let r = if !p.target.own_isa() {
@@ -3576,6 +3602,9 @@ fn s_egraph(p: &mut Pipe, _an: &mut Analysis) -> usize {
         };
         panic!("egraph broke `{}`: {detail}", p.fname)
     });
+    if p.clctx.egraph_changed {
+        changed = true;
+    }
     if let Some(before) = snap {
         let imul_after = p
             .clctx
@@ -3601,6 +3630,7 @@ fn s_egraph(p: &mut Pipe, _an: &mut Analysis) -> usize {
     if !pliron_cfg::env_is("PLIRON_EGRAPH_RECANON", "0") {
         let k = egraph_recanon(&mut p.clctx.func);
         if k > 0 {
+            changed = true;
             p.log("egraph-recanon", k);
         }
     }
@@ -3637,6 +3667,12 @@ fn s_egraph(p: &mut Pipe, _an: &mut Analysis) -> usize {
     p.clctx.cfg.clear();
     p.clctx.domtree.clear();
     p.dump("egraph");
+    an.last_changed = Some(changed);
+    if changed {
+        p.log("egraph-changed", 1);
+    } else {
+        p.log("egraph-noop", 1);
+    }
     // 1 = the egraph ran on this function (`egraph 1 <fn>` under
     // PLIRON_STATS: the migration's coverage denominator).
     1
@@ -5198,9 +5234,17 @@ fn s_loadfwd3(p: &mut Pipe, an: &mut Analysis) -> usize {
     };
     let idle_ver = an.lf2_idle.take() == Some(an.change_ver);
     let can_skip_eff = dirty.is_some_and(|d| d & effect::LF_RELEVANT == 0);
-    if !*EFF_CHECK && ((*GATE && idle_ver) || (*EFF_GATE && can_skip_eff)) {
-        return 0;
+    if !*EFF_CHECK {
+        if *GATE && idle_ver {
+            p.log("loadfwd3-skip-idle", 1);
+            return 0;
+        }
+        if *EFF_GATE && can_skip_eff {
+            p.log("loadfwd3-skip-eff", 1);
+            return 0;
+        }
     }
+    p.log("loadfwd3-ran", 1);
     let s0 = (*EFF_CHECK && can_skip_eff).then(|| {
         let f = &p.clctx.func;
         (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks())
@@ -5218,6 +5262,7 @@ fn s_loadfwd3(p: &mut Pipe, an: &mut Analysis) -> usize {
             "PLIRON_EFFECT_CHECK violation on {}: loadfwd3 fired (k={k}, s0={s0:?}, s1={s1:?}) after dirty={dirty:#x?} steps={dirty_steps:?}",
             p.fname,
         );
+        p.log("loadfwd3-checked-ok", 1);
     }
     k
 }

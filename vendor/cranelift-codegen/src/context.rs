@@ -71,6 +71,13 @@ pub struct Context {
     /// keyed on values.
     pub egraph_renames: Vec<(crate::ir::Value, crate::ir::Value, bool)>,
 
+    /// PLIRON: true if the last `egraph_pass` reported any mutation
+    /// (CFG change, value rename/clone, GVN/rewrite/alias/hoist/remat
+    /// stat, or instruction-count delta). Separate from pass execution
+    /// so clients can preserve fixed-point/effect tracking without
+    /// altering "ran" denominators.
+    pub egraph_changed: bool,
+
     /// Result of MachBackend compilation, if computed.
     pub(crate) compiled_code: Option<CompiledCode>,
 
@@ -101,6 +108,7 @@ impl Context {
             domtree: DominatorTree::new(),
             loop_analysis: LoopAnalysis::new(),
             egraph_renames: Vec::new(),
+            egraph_changed: false,
             compiled_code: None,
             want_disasm: false,
             regalloc_ctx: regalloc2::Ctx::default(),
@@ -11899,6 +11907,21 @@ impl Context {
         );
         let cfg_maybe_changed = pass.run();
         let renames = core::mem::take(&mut pass.stats.renames);
+        let egraph_changed = cfg_maybe_changed
+            || !renames.is_empty()
+            || pass.stats.pure_inst_deduped > 0
+            || pass.stats.pure_inst_subsume > 0
+            || pass.stats.pure_inst_insert_new > 0
+            || pass.stats.skeleton_inst_simplified > 0
+            || pass.stats.skeleton_inst_gvn > 0
+            || pass.stats.alias_analysis_removed_load > 0
+            || pass.stats.alias_analysis_removed_idempotent_store > 0
+            || pass.stats.alias_analysis_removed_dead_store > 0
+            || pass.stats.union > 0
+            || pass.stats.subsume > 0
+            || pass.stats.elaborate_remat > 0
+            || pass.stats.elaborate_licm_hoist > 0
+            || pass.stats.elaborate_func_pre_insts != pass.stats.elaborate_func_post_insts;
         log::debug!("egraph stats: {:?}", pass.stats);
         if *STATS.get_or_init(|| std::env::var_os("PLIRON_STATS").is_some()) {
             let stats = pass.stats.clone();
@@ -11906,6 +11929,7 @@ impl Context {
             eprintln!("egraph stats {:?}: {:?}", self.func.name, stats);
         }
         self.egraph_renames = renames;
+        self.egraph_changed = egraph_changed;
         trace!("After egraph optimization:\n{}", self.func.display());
 
         // PLIRON: `run` recomputes `cfg` when it rewrites a terminator
