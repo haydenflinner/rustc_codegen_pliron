@@ -1284,6 +1284,7 @@ dependencies = [
  "cranelift-native",
  "cranelift-object",
  "gimli 0.33.0",
+ "libc",
  "object",
  "pliron",
  "pliron-cfg",

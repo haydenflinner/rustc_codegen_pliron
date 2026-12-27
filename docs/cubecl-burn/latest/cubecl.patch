@@ -299,17 +299,51 @@ index 82bfa9404..c5844ab1c 100644
          let res = unroll_op.get_result(ctx);
  
          let vec_ty = {
+diff --git a/crates/cubecl-cpu/Cargo.toml b/crates/cubecl-cpu/Cargo.toml
+index a90d79017..1f1e1289b 100644
+--- a/crates/cubecl-cpu/Cargo.toml
++++ b/crates/cubecl-cpu/Cargo.toml
+@@ -20,12 +20,16 @@ workspace = true
+ default = [
+     "std",
+     "persistence",
++    "llvm",
+     "cubecl-server/default",
+     "cubecl-common/default",
+     "cubecl-core/default",
+     "cubecl-llvm/default",
+ ]
+ 
++# Enable LLVM IR + ORC JIT backend in cubecl-llvm. Disable (`--no-default-features
++# --features std,persistence`) for a zero-LLVM CPU runtime via pliron-clif-lower.
++llvm = ["cubecl-llvm/llvm"]
+ jitdump = ["cubecl-llvm/jitdump"]
+ pliron-dump = ["cubecl-llvm/pliron-dump"]
+ persistence = ["cubecl-server/persistence"]
+@@ -45,7 +49,7 @@ cubecl-common = { workspace = true, features = [
+ cubecl-core = { workspace = true, features = [
+     "std",
+ ] }
+-cubecl-llvm = { workspace = true, features = ["cpu"] }
++cubecl-llvm = { workspace = true, default-features = false, features = ["cpu"] }
+ cubecl-server = { workspace = true, features = [
+     "std",
+     "storage-bytes",
 diff --git a/crates/cubecl-cpu/src/runtime.rs b/crates/cubecl-cpu/src/runtime.rs
-index 940a8e947..768a677f7 100644
+index 940a8e947..e048f513b 100644
 --- a/crates/cubecl-cpu/src/runtime.rs
 +++ b/crates/cubecl-cpu/src/runtime.rs
-@@ -122,8 +122,11 @@ fn host_cpu_name(system: &System) -> String {
+@@ -122,8 +122,15 @@ fn host_cpu_name(system: &System) -> String {
  pub fn host_device_fingerprint(f16_evaluation: F16Evaluation) -> String {
      let (cpu_name, cpu_features) = cubecl_llvm::host_cpu_target();
      let features_hash = cubecl_common::hash::StableHasher::hash_one(&cpu_features);
 +    // The pliron -> Cranelift path (`CUBECL_PLIRON_CLIF`) emits different objects than LLVM:
 +    // never share a persistent cache between the two.
-+    let path = if std::env::var_os("CUBECL_PLIRON_CLIF").is_some() { "-clif" } else { "" };
++    let path = if cfg!(not(feature = "llvm")) || std::env::var_os("CUBECL_PLIRON_CLIF").is_some() {
++        "-clif"
++    } else {
++        ""
++    };
      format!(
 -        "{}-{}-{features_hash:032x}-f16_{f16_evaluation}",
 +        "{}-{}-{features_hash:032x}-f16_{f16_evaluation}{path}",
@@ -1786,13 +1820,50 @@ index 36087f538..519841107 100644
  
      pub fn extract_field(&self, aggregate: Value, field: usize) -> Value {
 diff --git a/crates/cubecl-llvm/Cargo.toml b/crates/cubecl-llvm/Cargo.toml
-index 1299c8001..c70897f89 100644
+index 1299c8001..d23e1b958 100644
 --- a/crates/cubecl-llvm/Cargo.toml
 +++ b/crates/cubecl-llvm/Cargo.toml
-@@ -55,6 +55,17 @@ thiserror = { workspace = true }
- # Not used directly, depended on to select its features.
- llvm-sys = { workspace = true }
+@@ -17,21 +17,25 @@ workspace = true
  
+ 
+ [features]
+-default = ["std", "cpu", "cubecl-core/default", "cubecl-runtime/default"]
++default = ["std", "cpu", "llvm", "cubecl-core/default", "cubecl-runtime/default"]
+ 
+ # Host CPU JIT compilation target.
+ cpu = []
+ 
++# LLVM IR / ORC JIT backend. Disable (`--no-default-features --features std,cpu`)
++# to build a zero-LLVM CPU runtime using pliron-clif-lower + its native object loader.
++llvm = ["dep:llvm-sys", "dep:tracel-llvm-bundler", "pliron-llvm/llvm-sys"]
++
+ # The perf support plugin of ORC, for `CUBECL_JIT_SYMBOLS=perf` or `jitdump`. It compiles a C++
+ # shim, and it links JITLink's DWARF reader: the `gelu` example in release is 1.07 MB larger. LLVM
+ # writes the jitdump on Linux only.
+-jitdump = ["cpu"]
++jitdump = ["cpu", "llvm"]
+ 
+ pliron-dump = []
+ std = ["cubecl-core/std", "cubecl-runtime/std"]
+ 
+-amdgpu = ["cubecl-core/amd"]
+-nvptx = ["cubecl-core/nvidia"]
++amdgpu = ["cubecl-core/amd", "llvm"]
++nvptx = ["cubecl-core/nvidia", "llvm"]
+ 
+ 
+ [dependencies]
+@@ -50,14 +54,25 @@ derive-new = { workspace = true }
+ half = { workspace = true }
+ log = { workspace = true }
+ pliron = { workspace = true, features = ["std"] }
+-pliron-llvm = { workspace = true, features = ["llvm-sys"] }
++pliron-llvm = { workspace = true, default-features = false }
+ thiserror = { workspace = true }
+ # Not used directly, depended on to select its features.
+-llvm-sys = { workspace = true }
++llvm-sys = { workspace = true, optional = true }
++
 +# Cranelift codegen path (CUBECL_PLIRON_CLIF=1): pliron LLVM dialect straight
 +# to a native object, bypassing LLVM IR entirely.
 +# LOCAL (pliron/kernel-jit-latest): absolute paths to rustc_codegen_pliron checkout
@@ -1803,10 +1874,78 @@ index 1299c8001..c70897f89 100644
 +    "host-arch",
 +] }
 +cranelift-native = "=0.138.0"
-+
+ 
  [build-dependencies]
  cc = { workspace = true }
- tracel-llvm-bundler = { workspace = true }
+-tracel-llvm-bundler = { workspace = true }
++tracel-llvm-bundler = { workspace = true, optional = true }
+ 
+ [dev-dependencies]
+ cubecl-core = { workspace = true, default-features = true, features = [
+diff --git a/crates/cubecl-llvm/build.rs b/crates/cubecl-llvm/build.rs
+index 124d72f7e..7258d7fe4 100644
+--- a/crates/cubecl-llvm/build.rs
++++ b/crates/cubecl-llvm/build.rs
+@@ -32,32 +32,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+     .flat_map(|(_, files)| files.iter().copied())
+     .collect();
+ 
+-    if !shims.is_empty() {
+-        let prefix = tracel_llvm_bundler::config::llvm_path()?.into_os_string();
+-        let mut shim = cc::Build::new();
+-        shim.cpp(true);
+-        for file in &shims {
+-            println!("cargo::rerun-if-changed={file}");
+-            shim.file(file);
+-        }
++    #[cfg(feature = "llvm")]
++    {
++        if !shims.is_empty() {
++            let prefix = tracel_llvm_bundler::config::llvm_path()?.into_os_string();
++            let mut shim = cc::Build::new();
++            shim.cpp(true);
++            for file in &shims {
++                println!("cargo::rerun-if-changed={file}");
++                shim.file(file);
++            }
+ 
+-        shim.flags(tracel_llvm_bundler::config::get_cxxflags_args(Some(
+-            &prefix,
+-        ))?);
++            shim.flags(tracel_llvm_bundler::config::get_cxxflags_args(Some(
++                &prefix,
++            ))?);
+ 
+-        // The LLVM headers have multiple warning under `cc`'s default `-Wall -Wextra`
+-        shim.warnings(false);
+-        shim.opt_level(3);
+-        shim.compile("cubecl_llvm_shim");
+-    }
++            // The LLVM headers have multiple warning under `cc`'s default `-Wall -Wextra`
++            shim.warnings(false);
++            shim.opt_level(3);
++            shim.compile("cubecl_llvm_shim");
++        }
+ 
+-    #[cfg(feature = "amdgpu")]
+-    {
+-        println!("cargo:rustc-link-lib=static=lldELF");
+-        println!("cargo:rustc-link-lib=static=lldCommon");
+-    }
++        #[cfg(feature = "amdgpu")]
++        {
++            println!("cargo:rustc-link-lib=static=lldELF");
++            println!("cargo:rustc-link-lib=static=lldCommon");
++        }
+ 
+-    tracel_llvm_bundler::llvm_sys::link()?;
++        tracel_llvm_bundler::llvm_sys::link()?;
++    }
++    #[cfg(not(feature = "llvm"))]
++    let _ = shims;
+ 
+     // JIT code keeps frame pointers when the host code does, so `perf --call-graph fp` can walk
+     // through kernel frames.
 diff --git a/crates/cubecl-llvm/src/cpu/abi.rs b/crates/cubecl-llvm/src/cpu/abi.rs
 index 6d3c348da..1412e439e 100644
 --- a/crates/cubecl-llvm/src/cpu/abi.rs
@@ -1908,10 +2047,98 @@ index 33e643cff..87688af65 100644
  
  fn widen_ty(ctx: &mut Context, ty: TypeHandle) -> TypeHandle {
 diff --git a/crates/cubecl-llvm/src/cpu/jit/engine.rs b/crates/cubecl-llvm/src/cpu/jit/engine.rs
-index fc34cd349..a528042c6 100644
+index fc34cd349..b0b2bcc49 100644
 --- a/crates/cubecl-llvm/src/cpu/jit/engine.rs
 +++ b/crates/cubecl-llvm/src/cpu/jit/engine.rs
-@@ -105,7 +105,7 @@ impl PlironEngine {
+@@ -1,29 +1,36 @@
++#[cfg(feature = "llvm")]
++use super::lljit::Jit;
+ use super::{
+     data::PlironData,
+-    lljit::Jit,
+     symbols::{JitSymbols, write_perf_map},
+ };
++#[cfg(feature = "llvm")]
++use crate::shared::{
++    debug_info::{check_debug_info, convert_module},
++    llvm_module::LlvmModule,
++    target_machine::TargetMachine,
++};
+ use crate::{
+     cpu::shared_memory::SharedMemories,
+     prelude::{Context, ModuleOp},
+-    shared::{
+-        debug_info::{check_debug_info, convert_module},
+-        llvm_module::LlvmModule,
+-        target_machine::TargetMachine,
+-    },
+ };
+ use cubecl_common::{backtrace::BackTrace, bytes::Bytes};
+ use cubecl_core::{codegen::KernelDump, ir::settings::DebugInfo};
+ use cubecl_runtime::{
+     compiler::CompilationError, config::compilation::OptimizationLevel, kernel::BufferIOAttr,
+ };
++#[cfg(feature = "llvm")]
+ use llvm_sys::target_machine::LLVMCodeGenFileType;
++use pliron_clif_lower::jitload::LoadedObject;
++#[cfg(feature = "llvm")]
+ use pliron_llvm::llvm_sys::core::LLVMContext;
+ use std::{
+     ffi::c_void,
+     fmt::Display,
+-    sync::{Arc, Mutex, Once},
++    sync::{Arc, Mutex},
+ };
++#[cfg(feature = "llvm")]
++use std::sync::Once;
+ 
+ /// Kernel ABI: buffer pointers, cube count x/y/z, unit position x/y/z,
+ /// barrier state, metadata.
+@@ -49,6 +56,15 @@ pub struct KernelRequirements {
+     pub shared_memories: SharedMemories,
+ }
+ 
++/// Backing JIT owner: either our pure-Rust ELF/Mach-O in-memory loader
++/// (`LoadedObject`, zero LLVM) or LLVM's ORC LLJIT.
++#[allow(dead_code)]
++enum JitBackend {
++    Native(LoadedObject),
++    #[cfg(feature = "llvm")]
++    Orc(Jit),
++}
++
+ /// A compiled kernel and its owning JIT.
+ #[repr(C)]
+ struct JitKernel {
+@@ -57,14 +73,14 @@ struct JitKernel {
+     /// Buffer access modes in binding order.
+     io: Vec<BufferIOAttr>,
+     object_bytes: Mutex<Option<Bytes>>,
+-    _jit: Jit,
++    _jit: JitBackend,
+ }
+ 
+ /// SAFETY: Compiled code is immutable and its JIT owns the context.
+ unsafe impl Send for JitKernel {}
+ unsafe impl Sync for JitKernel {}
+ 
+-/// A compiled CPU kernel held alive alongside its owning LLVM JIT.
++/// A compiled CPU kernel held alive alongside its owning JIT.
+ ///
+ /// # Guarantees
+ ///
+@@ -73,8 +89,10 @@ unsafe impl Sync for JitKernel {}
+ #[derive(Clone)]
+ pub struct PlironEngine(Arc<JitKernel>);
+ 
++#[cfg(feature = "llvm")]
+ static INIT_NATIVE: Once = Once::new();
+ 
++#[cfg(feature = "llvm")]
+ pub(crate) fn init_native() {
+     INIT_NATIVE.call_once(|| {
+         pliron_llvm::llvm_sys::target::initialize_native()
+@@ -105,7 +123,7 @@ impl PlironEngine {
      /// Panics if the native LLVM target fails to initialize, violating the native target
      /// assumption.
      pub fn compile(
@@ -1920,7 +2147,7 @@ index fc34cd349..a528042c6 100644
          module: ModuleOp,
          kernel_name: &str,
          requirements: KernelRequirements,
-@@ -148,7 +148,7 @@ impl PlironEngine {
+@@ -148,7 +166,7 @@ impl PlironEngine {
      /// assumption.
      #[allow(clippy::too_many_arguments)]
      pub fn compile_with_debug_info(
@@ -1929,52 +2156,107 @@ index fc34cd349..a528042c6 100644
          module: ModuleOp,
          kernel_name: &str,
          requirements: KernelRequirements,
-@@ -159,6 +159,13 @@ impl PlironEngine {
+@@ -157,80 +175,206 @@ impl PlironEngine {
+         keep_object: bool,
+         opt_level: OptimizationLevel,
      ) -> Result<Self, CompilationError> {
-         init_native();
- 
-+        // CUBECL_PLIRON_CLIF=1: pliron LLVM dialect -> Cranelift -> object,
-+        // skipping LLVM codegen entirely. Same OrcJit object loader either way.
-+        if std::env::var_os("CUBECL_PLIRON_CLIF").is_some() {
-+            return Self::compile_clif(ctx, module, kernel_name, requirements, io, keep_object);
+-        init_native();
++        // CUBECL_PLIRON_CLIF=1 (or when built without the `llvm` feature):
++        // pliron LLVM dialect -> Cranelift -> native object -> pure-Rust
++        // in-memory ELF/Mach-O loader, zero LLVM codegen or ORC linkage.
++        if cfg!(not(feature = "llvm")) || std::env::var_os("CUBECL_PLIRON_CLIF").is_some() {
++            let _ = opt_level;
++            return Self::compile_clif(
++                ctx,
++                module,
++                kernel_name,
++                requirements,
++                io,
++                debug_info,
++                keep_object,
++            );
 +        }
 +
-+        let t_start = std::time::Instant::now();
-         let llvm_module = Self::to_llvm_module(ctx, module, kernel_name, debug_info)?;
-         let dump = KernelDump::new(kernel_name);
-         dump.write("llvm.ll", || llvm_module.print());
-@@ -197,11 +204,13 @@ impl PlironEngine {
-             })?;
-         dump.write("kernel.o", || &object);
- 
-+        let t_codegen = t_start.elapsed();
-         let (func, jit) = Self::load(jit, &object, kernel_name).map_err(|err| {
-             generic_error(format!(
-                 "failed to load compiled object for '{kernel_name}': {err}"
-             ))
-         })?;
-+        jit_log("llvm", kernel_name, &object, t_codegen, t_start.elapsed());
-         Ok(Self::from_loaded(
-             func,
-             jit,
-@@ -211,6 +220,120 @@ impl PlironEngine {
-         ))
-     }
- 
-+    /// pliron LLVM dialect -> Cranelift -> native object -> OrcJit loader, bypassing LLVM IR/codegen.
++        #[cfg(not(feature = "llvm"))]
++        unreachable!();
++
++        #[cfg(feature = "llvm")]
++        {
++            init_native();
++
++            let t_start = std::time::Instant::now();
++            let llvm_module = Self::to_llvm_module(ctx, module, kernel_name, debug_info)?;
++            let dump = KernelDump::new(kernel_name);
++            dump.write("llvm.ll", || llvm_module.print());
++
++            let symbols = match debug_info {
++                DebugInfo::None => JitSymbols::default(),
++                _ => JitSymbols::from_env(),
++            };
++            #[cfg(cubecl_frame_pointers)]
++            llvm_module.add_function_attribute(FRAME_POINTER_ATTR, FRAME_POINTER_ALL);
++            // The perf support plugin copies the `.eh_frame` of each kernel into the jitdump. Then
++            // `perf --call-graph dwarf` can unwind through the kernel.
++            #[cfg(feature = "jitdump")]
++            if symbols.jitdump {
++                llvm_module.add_function_enum_attribute(UWTABLE_ATTR, UWTABLE_ASYNC);
++            }
++            let jit = Jit::new(symbols, debug_info != DebugInfo::None)
++                .map_err(|err| generic_error(format!("failed to create LLJIT: {err}")))?;
++            let machine =
++                TargetMachine::native(&llvm_module, jit.code_model(), opt_level).map_err(|err| {
++                    generic_error(format!("failed to create native target machine: {err}"))
++                })?;
++            llvm_module.optimize(opt_level, &machine).map_err(|err| {
++                generic_error(format!(
++                    "LLVM optimization failed for '{kernel_name}': {err}"
++                ))
++            })?;
++            dump.write("llvm.opt.ll", || llvm_module.print());
++
++            let object = machine
++                .emit(llvm_module, LLVMCodeGenFileType::LLVMObjectFile)
++                .map_err(|err| {
++                    generic_error(format!(
++                        "LLVM code generation failed for '{kernel_name}': {err}"
++                    ))
++                })?;
++            dump.write("kernel.o", || &object);
++
++            let t_codegen = t_start.elapsed();
++            let (func, jit) = Self::load_orc(jit, &object, kernel_name).map_err(|err| {
++                generic_error(format!(
++                    "failed to load compiled object for '{kernel_name}': {err}"
++                ))
++            })?;
++            jit_log("llvm", kernel_name, &object, t_codegen, t_start.elapsed());
++            Ok(Self::from_loaded(
++                func,
++                JitBackend::Orc(jit),
++                requirements,
++                io,
++                keep_object.then(|| Bytes::from_bytes_vec(object)),
++            ))
++        }
++    }
++
++    /// pliron LLVM dialect -> Cranelift -> native object -> pure-Rust ELF/Mach-O loader (zero LLVM).
 +    fn compile_clif(
 +        ctx: &mut Context,
 +        module: ModuleOp,
 +        kernel_name: &str,
 +        requirements: KernelRequirements,
 +        io: Vec<BufferIOAttr>,
++        debug_info: DebugInfo,
 +        keep_object: bool,
 +    ) -> Result<Self, CompilationError> {
 +        use pliron::{op::Op as _, printable::Printable as _};
 +        use pliron_clif_lower::{iropt, lower, scan};
 +        let t_start = std::time::Instant::now();
-+
-+        let dump = KernelDump::new(kernel_name);
+ 
+-        let llvm_module = Self::to_llvm_module(ctx, module, kernel_name, debug_info)?;
+         let dump = KernelDump::new(kernel_name);
+-        dump.write("llvm.ll", || llvm_module.print());
 +        dump.write("kernel.pliron", || {
 +            module
 +                .get_operation()
@@ -2031,7 +2313,7 @@ index fc34cd349..a528042c6 100644
 +        }
 +
 +        let mut st = scan::scan(ctx, module.get_operation());
-+
+ 
 +        // rustc backend's pass order, minus passes that need rustc metadata
 +        // (spec/devirt use callgraph tables rustc populates itself).
 +        let mut adj = None;
@@ -2058,27 +2340,174 @@ index fc34cd349..a528042c6 100644
 +        dump.write("kernel.o", || &object_bytes);
 +
 +        let t_codegen = t_start.elapsed();
-+        // SAFETY: `lower_to_jit_object` emitted `kernel_name` with the CPU kernel ABI.
-+        let engine = unsafe { Self::from_object(&object_bytes, kernel_name, requirements, io) }
-+            .map_err(|err| {
-+                generic_error(format!(
+         let symbols = match debug_info {
+             DebugInfo::None => JitSymbols::default(),
+             _ => JitSymbols::from_env(),
+         };
+-        #[cfg(cubecl_frame_pointers)]
+-        llvm_module.add_function_attribute(FRAME_POINTER_ATTR, FRAME_POINTER_ALL);
+-        // The perf support plugin copies the `.eh_frame` of each kernel into the jitdump. Then
+-        // `perf --call-graph dwarf` can unwind through the kernel.
+-        #[cfg(feature = "jitdump")]
+-        if symbols.jitdump {
+-            llvm_module.add_function_enum_attribute(UWTABLE_ATTR, UWTABLE_ASYNC);
+-        }
+-        let jit = Jit::new(symbols, debug_info != DebugInfo::None)
+-            .map_err(|err| generic_error(format!("failed to create LLJIT: {err}")))?;
+-        let machine =
+-            TargetMachine::native(&llvm_module, jit.code_model(), opt_level).map_err(|err| {
+-                generic_error(format!("failed to create native target machine: {err}"))
+-            })?;
+-        llvm_module.optimize(opt_level, &machine).map_err(|err| {
+-            generic_error(format!(
+-                "LLVM optimization failed for '{kernel_name}': {err}"
+-            ))
+-        })?;
+-        dump.write("llvm.opt.ll", || llvm_module.print());
+-
+-        let object = machine
+-            .emit(llvm_module, LLVMCodeGenFileType::LLVMObjectFile)
++        let (func, loaded) = Self::load_native(&object_bytes, kernel_name, symbols.perf_map)
+             .map_err(|err| {
+                 generic_error(format!(
+-                    "LLVM code generation failed for '{kernel_name}': {err}"
 +                    "failed to load pliron-clif object for '{kernel_name}': {err}"
-+                ))
-+            })?;
-+
+                 ))
+             })?;
+-        dump.write("kernel.o", || &object);
+ 
+-        let (func, jit) = Self::load(jit, &object, kernel_name).map_err(|err| {
+-            generic_error(format!(
+-                "failed to load compiled object for '{kernel_name}': {err}"
+-            ))
+-        })?;
 +        jit_log("clif", kernel_name, &object_bytes, t_codegen, t_start.elapsed());
-+        if keep_object {
-+            *engine.0.object_bytes.lock().expect("object bytes lock should not be poisoned") =
-+                Some(Bytes::from_bytes_vec(object_bytes));
-+        }
-+
-+        Ok(engine)
-+    }
-+
+         Ok(Self::from_loaded(
+             func,
+-            jit,
++            JitBackend::Native(loaded),
+             requirements,
+             io,
+-            keep_object.then(|| Bytes::from_bytes_vec(object)),
++            keep_object.then(|| Bytes::from_bytes_vec(object_bytes)),
+         ))
+     }
+ 
      /// Loads precompiled object `bytes` directly into a fresh JIT linking layer.
      ///
-     /// # Assumptions
-@@ -351,3 +474,57 @@ fn generic_error(reason: String) -> CompilationError {
+-    /// # Assumptions
+-    ///
+-    /// - The linked LLVM build supports the host's native target.
+-    ///
+-    /// # Guarantees
+-    ///
+-    /// - Returns an engine ready to invoke `entrypoint` without retaining a copy of `bytes`.
+-    ///
+-    /// # Errors
+-    ///
+-    /// Returns [`CompilationError`] when the JIT cannot be created, cannot link `bytes`, or
+-    /// `bytes` does not define `entrypoint`.
+-    ///
+-    /// # Panics
+-    ///
+-    /// Panics if the native LLVM target fails to initialize, violating the native target
+-    /// assumption.
+-    ///
+     /// # Safety
+     ///
+     /// `entrypoint` in `bytes` is a function with the CPU kernel ABI, as
+@@ -242,12 +386,36 @@ impl PlironEngine {
+         requirements: KernelRequirements,
+         io: Vec<BufferIOAttr>,
+     ) -> Result<Self, CompilationError> {
+-        init_native();
++        if cfg!(not(feature = "llvm")) || std::env::var_os("CUBECL_PLIRON_CLIF").is_some() {
++            let (func, loaded) =
++                Self::load_native(bytes, entrypoint, false).map_err(generic_error)?;
++            return Ok(Self::from_loaded(
++                func,
++                JitBackend::Native(loaded),
++                requirements,
++                io,
++                None,
++            ));
++        }
++
++        #[cfg(not(feature = "llvm"))]
++        unreachable!();
+ 
+-        let jit = Jit::new(JitSymbols::default(), false)
+-            .map_err(|err| generic_error(format!("failed to create the JIT: {err}")))?;
+-        let (func, jit) = Self::load(jit, bytes, entrypoint).map_err(generic_error)?;
+-        Ok(Self::from_loaded(func, jit, requirements, io, None))
++        #[cfg(feature = "llvm")]
++        {
++            init_native();
++
++            let jit = Jit::new(JitSymbols::default(), false)
++                .map_err(|err| generic_error(format!("failed to create the JIT: {err}")))?;
++            let (func, jit) = Self::load_orc(jit, bytes, entrypoint).map_err(generic_error)?;
++            Ok(Self::from_loaded(
++                func,
++                JitBackend::Orc(jit),
++                requirements,
++                io,
++                None,
++            ))
++        }
+     }
+ 
+     /// Takes the precompiled object bytes by value, leaving `None` in the engine.
+@@ -289,6 +457,7 @@ impl PlironEngine {
+ 
+ impl PlironEngine {
+     /// Converts `module` to an LLVM module, with the DWARF of `debug_info`.
++    #[cfg(feature = "llvm")]
+     pub(crate) fn to_llvm_module(
+         ctx: &Context,
+         module: ModuleOp,
+@@ -308,7 +477,8 @@ impl PlironEngine {
+     }
+ 
+     /// Links the object code `bytes` into `jit`, and takes the kernel `entrypoint` from it.
+-    fn load(jit: Jit, bytes: &[u8], entrypoint: &str) -> Result<(KernelFn, Jit), String> {
++    #[cfg(feature = "llvm")]
++    fn load_orc(jit: Jit, bytes: &[u8], entrypoint: &str) -> Result<(KernelFn, Jit), String> {
+         jit.add_object_file(bytes, entrypoint)
+             .map_err(|err| format!("failed to add object file to JIT: {err}"))?;
+         let addr = jit
+@@ -322,9 +492,29 @@ impl PlironEngine {
+         Ok((func, jit))
+     }
+ 
++    /// Maps and relocates `bytes` via the pure-Rust ELF/Mach-O loader (zero LLVM).
++    fn load_native(
++        bytes: &[u8],
++        entrypoint: &str,
++        perf_map: bool,
++    ) -> Result<(KernelFn, LoadedObject), String> {
++        let loaded = LoadedObject::load(bytes)?;
++        let addr = loaded
++            .lookup(entrypoint)
++            .ok_or_else(|| format!("kernel symbol '{entrypoint}' not found"))?;
++        if perf_map {
++            if let Some(size) = loaded.symbol_size(entrypoint) {
++                write_perf_map(addr as u64, size, entrypoint);
++            }
++        }
++        // SAFETY: The generated entry point matches `KernelFn`.
++        let func: KernelFn = unsafe { std::mem::transmute::<usize, KernelFn>(addr) };
++        Ok((func, loaded))
++    }
++
+     fn from_loaded(
+         func: KernelFn,
+-        jit: Jit,
++        jit: JitBackend,
+         requirements: KernelRequirements,
+         io: Vec<BufferIOAttr>,
+         kept_object: Option<Bytes>,
+@@ -351,3 +541,57 @@ fn generic_error(reason: String) -> CompilationError {
          backtrace: BackTrace::capture(),
      }
  }
@@ -2135,6 +2564,71 @@ index fc34cd349..a528042c6 100644
 +        .expect("native ISA builder")
 +        .finish(flags)
 +        .expect("native ISA finish")
++}
+diff --git a/crates/cubecl-llvm/src/cpu/jit/mod.rs b/crates/cubecl-llvm/src/cpu/jit/mod.rs
+index b252c4681..1a432e812 100644
+--- a/crates/cubecl-llvm/src/cpu/jit/mod.rs
++++ b/crates/cubecl-llvm/src/cpu/jit/mod.rs
+@@ -1,5 +1,6 @@
+ pub mod data;
+ pub mod engine;
++#[cfg(feature = "llvm")]
+ mod lljit;
+ #[cfg(feature = "jitdump")]
+ mod perf_support;
+diff --git a/crates/cubecl-llvm/src/cpu/jit/symbols.rs b/crates/cubecl-llvm/src/cpu/jit/symbols.rs
+index 712b6e2d2..d4111baeb 100644
+--- a/crates/cubecl-llvm/src/cpu/jit/symbols.rs
++++ b/crates/cubecl-llvm/src/cpu/jit/symbols.rs
+@@ -49,9 +49,11 @@ impl JitSymbols {
+ }
+ 
+ /// The symbol sizes in the object code of one JIT.
++#[cfg(feature = "llvm")]
+ #[derive(Default)]
+ pub(crate) struct SymbolSizes(Mutex<Vec<(String, u64)>>);
+ 
++#[cfg(feature = "llvm")]
+ impl SymbolSizes {
+     pub(crate) fn insert(&self, name: String, size: u64) {
+         if let Ok(mut sizes) = self.0.lock() {
+diff --git a/crates/cubecl-llvm/src/cpu/mod.rs b/crates/cubecl-llvm/src/cpu/mod.rs
+index 85928221b..397c10ab1 100644
+--- a/crates/cubecl-llvm/src/cpu/mod.rs
++++ b/crates/cubecl-llvm/src/cpu/mod.rs
+@@ -9,7 +9,8 @@ pub mod shared_memory;
+ pub mod synchronization;
+ pub mod to_llvm;
+ 
+-/// Host CPU name and feature string from LLVM.
++/// Host CPU name and feature string.
++#[cfg(feature = "llvm")]
+ pub fn host_cpu_target() -> (String, String) {
+     crate::cpu::jit::engine::init_native();
+     unsafe {
+@@ -26,3 +27,23 @@ pub fn host_cpu_target() -> (String, String) {
+         (cpu, features)
+     }
+ }
++
++/// Host CPU name and feature string without LLVM (from Cranelift native ISA flags).
++#[cfg(not(feature = "llvm"))]
++pub fn host_cpu_target() -> (String, String) {
++    let cpu = std::env::consts::ARCH.to_string();
++    let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
++    let feats = cranelift_native::builder()
++        .ok()
++        .and_then(|b| b.finish(flags).ok())
++        .map(|isa| {
++            isa.isa_flags()
++                .iter()
++                .filter(|v| v.as_bool() == Some(true))
++                .map(|v| format!("+{}", v.name))
++                .collect::<Vec<_>>()
++                .join(",")
++        })
++        .unwrap_or_default();
++    (cpu, feats)
 +}
 diff --git a/crates/cubecl-llvm/src/shared/base.rs b/crates/cubecl-llvm/src/shared/base.rs
 index c273086c8..5fbaad085 100644
@@ -2291,6 +2785,40 @@ index 338cd1d47..ac6caeeb3 100644
      let arg_types: Vec<TypeHandle> = arg_values
          .iter()
          .map(|arg| cube_type_to_llvm(ctx, arg.get_type(ctx)))
+diff --git a/crates/cubecl-llvm/src/shared/mod.rs b/crates/cubecl-llvm/src/shared/mod.rs
+index 8e3ff96ad..7cb3a7544 100644
+--- a/crates/cubecl-llvm/src/shared/mod.rs
++++ b/crates/cubecl-llvm/src/shared/mod.rs
+@@ -10,24 +10,28 @@ pub(crate) mod buffer_params;
+ pub(crate) mod builtin_values;
+ #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
+ pub mod builtins;
++#[cfg(feature = "llvm")]
+ pub(crate) mod debug_info;
+ pub mod intrinsic;
++#[cfg(feature = "llvm")]
+ pub(crate) mod llvm_module;
+ #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
+ pub(crate) mod llvm_options;
+ #[cfg(feature = "nvptx")]
+ pub(crate) mod loop_hints;
+ pub mod lowering;
++#[cfg(feature = "llvm")]
+ pub mod math_library;
+ pub mod matrix;
+ pub mod metadata;
+ pub mod native_decode;
+-#[cfg(test)]
++#[cfg(all(test, feature = "llvm"))]
+ pub(crate) mod offline_kernels;
+ pub mod plane;
+ pub mod plane_reduce;
+ pub mod polyfill;
+ pub mod shared_memory;
++#[cfg(feature = "llvm")]
+ pub(crate) mod target_machine;
+ pub mod tma;
+ pub mod to_llvm;
 diff --git a/crates/cubecl-llvm/src/shared/to_llvm/general.rs b/crates/cubecl-llvm/src/shared/to_llvm/general.rs
 index 45780022f..11330e8f3 100644
 --- a/crates/cubecl-llvm/src/shared/to_llvm/general.rs

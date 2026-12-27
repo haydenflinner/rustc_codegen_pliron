@@ -5,6 +5,7 @@
 pub mod dwarf;
 pub mod eh;
 pub mod hot;
+pub mod jitload;
 pub mod lower;
 pub mod objmerge;
 pub mod scalarize;
