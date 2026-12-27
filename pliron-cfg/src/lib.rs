@@ -882,6 +882,18 @@ pub const DEFAULT_ON: &[&str] = &[
     "PLIRON_IFCONV_TRI",
     "PLIRON_VEC_IABS",
     "PLIRON_VEC_TRIPLIN",
+    // 2026-12-26 (`docs/history/2026-12-26-wasm-triplin-flip-and-turbofan.md`):
+    // forward single-predecessor block params via `fwd_param` when evaluating
+    // constant trip counts in `SHORTUNROLL` (recovers `png::filter::filter_internal`'s
+    // `Paeth` loop behind `bcheck`'s guard preheader). On wasm32 `+simd128`,
+    // `image` `filter_internal`: `simd 36 -> 91`, `v128.load 16 -> 24`,
+    // `v128.store 8 -> 10`, `bitselect 0 -> 10`, V8 ticks `87 -> 18` (-79%),
+    // total ticks `716 -> 598` (-16.5%), `--perturb=4` `1.610x -> 1.431x`
+    // (`tc1/tc0 = 0.889x`, +429 B, checksum OK); `zstd simd` `0.964x -> 0.957x`
+    // (+8 SIMD ops, +168 B); `sha2 scalar`, `blake3 simd`, `csv simd`,
+    // `httparse simd` SHA256 bit-identical. Test `vec_triplin_cfg.rs`. Off
+    // switch: `PLIRON_VEC_TRIPLIN_CFG=0`.
+    "PLIRON_VEC_TRIPLIN_CFG",
     // 2026-12-23 (same note): `PLIRON_UNROLL_SYM`'s symbolic cursors on
     // native too, which slice-iterator trips need; with
     // `PLIRON_UNROLL_EXITS` (`DEFAULT_VALUES`) httparse's `offsetnz` is
