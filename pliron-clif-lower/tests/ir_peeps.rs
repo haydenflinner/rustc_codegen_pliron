@@ -443,3 +443,73 @@ fn vsplat_f16_to_bf16_does_not_fold_identity() {
         text.len()
     );
 }
+
+/// Regression for cubecl-cpu `test_ldexp` (upstream CubeCL `feat(ir): add ldexp`):
+/// `llvm.ldexp.{f32,f64,f16}.i32` must lower to libm `ldexpf`/`ldexp` calls
+/// instead of panicking with "unsupported intrinsic llvm.ldexp".
+#[test]
+fn ldexp_lowers_f32_f64_f16() {
+    init();
+    use object::{Object, ObjectSymbol};
+    use pliron::builtin::op_interfaces::SingleBlockRegionInterface;
+    use pliron::builtin::ops::ModuleOp;
+    use pliron_llvm::ops::CallIntrinsicOp;
+
+    for (fname, intr, expect_sym, mk_ft) in [
+        (
+            "ldexp_f32",
+            "llvm.ldexp.f32.i32",
+            "ldexpf",
+            (|c: &mut Context| TypeHandle::from(FP32Type::get(c))) as fn(&mut Context) -> TypeHandle,
+        ),
+        (
+            "ldexp_f64",
+            "llvm.ldexp.f64.i32",
+            "ldexp",
+            (|c: &mut Context| TypeHandle::from(FP64Type::get(c))) as fn(&mut Context) -> TypeHandle,
+        ),
+        (
+            "ldexp_f16",
+            "llvm.ldexp.f16.i32",
+            "ldexpf",
+            (|c: &mut Context| TypeHandle::from(FP16Type::get(c))) as fn(&mut Context) -> TypeHandle,
+        ),
+    ] {
+        let mut ctx = Context::new();
+        let ft = mk_ft(&mut ctx);
+        let i32t: TypeHandle = IntegerType::get(&mut ctx, 32, Signedness::Signless).into();
+        let fty = FuncType::get(&mut ctx, ft, vec![ft, i32t], false);
+        let func = FuncOp::new(&mut ctx, Identifier::try_from(fname).unwrap(), fty);
+        let entry = func.get_or_create_entry_block(&mut ctx);
+        let x = entry.deref(&ctx).get_argument(&ctx, 0);
+        let e = entry.deref(&ctx).get_argument(&ctx, 1);
+        let call = CallIntrinsicOp::new(&mut ctx, intr.into(), fty, vec![x, e]).get_operation();
+        call.insert_at_back(entry, &mut ctx);
+        let res = call.deref(&ctx).get_result(&ctx, 0);
+        let r = ReturnOp::new(&mut ctx, Some(res)).get_operation();
+        r.insert_at_back(entry, &mut ctx);
+        let m = ModuleOp::new(&mut ctx, Identifier::try_from("m").unwrap());
+        func.get_operation().insert_at_back(m.get_body(&ctx, 0), &mut ctx);
+        let mut st = pliron_clif_lower::scan::scan(&mut ctx, m.get_operation());
+        let mut fb = cranelift_codegen::settings::builder();
+        cranelift_codegen::settings::Configurable::set(&mut fb, "opt_level", "speed").unwrap();
+        let isa = cranelift_native::builder()
+            .unwrap()
+            .finish(cranelift_codegen::settings::Flags::new(fb))
+            .unwrap();
+        let obj = pliron_clif_lower::lower::lower_to_object(
+            false,
+            false,
+            pliron_clif_lower::lower::CtxSlot::Ref(&ctx),
+            &mut st,
+            isa,
+            fname,
+            &pliron_clif_lower::lower::NoHost,
+        );
+        let parsed = object::File::parse(&*obj).expect("parse object");
+        assert!(
+            parsed.symbols().any(|s| s.name().is_ok_and(|n| n.ends_with(expect_sym))),
+            "{intr} should emit reference to {expect_sym}"
+        );
+    }
+}

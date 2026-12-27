@@ -13524,6 +13524,33 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 let ps = vec![t; a.len()];
                 self.libcall(&f, &ps, &[t], &a)[0]
             }
+            "llvm.ldexp" => {
+                let t = self.b.func.dfg.value_type(a[0]);
+                let et = self.b.func.dfg.value_type(a[1]);
+                let exp = if et == clt::I32 {
+                    a[1]
+                } else if et.bits() < 32 {
+                    self.b.ins().sextend(clt::I32, a[1])
+                } else {
+                    let lo = self.b.ins().iconst(et, i32::MIN as i64);
+                    let hi = self.b.ins().iconst(et, i32::MAX as i64);
+                    let c = self.b.ins().smax(a[1], lo);
+                    let c = self.b.ins().smin(c, hi);
+                    self.b.ins().ireduce(clt::I32, c)
+                };
+                if t == clt::F16 {
+                    let x = self.h2f(a[0]);
+                    let m = self.libcall("ldexpf", &[clt::F32, clt::I32], &[clt::F32], &[x, exp])[0];
+                    let r = self.f2h(m);
+                    return self.set1(op, r);
+                }
+                let f = match t {
+                    clt::F32 => "ldexpf",
+                    clt::F64 => "ldexp",
+                    _ => panic!("pliron->cranelift: unsupported intrinsic llvm.ldexp on {t}"),
+                };
+                self.libcall(f, &[t, clt::I32], &[t], &[a[0], exp])[0]
+            }
             "llvm.abs" => {
                 let x = self.get1(opnds[0]);
                 self.b.ins().iabs(x)

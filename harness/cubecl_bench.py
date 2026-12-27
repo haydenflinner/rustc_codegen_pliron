@@ -33,7 +33,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "target/parity")
 EXAMPLES = ["compute_direct", "memory", "memory_read", "memory_write"]
 LOG = re.compile(r"\[cubecl-pliron\] path=(\w+) kernel=(\S+) obj_bytes=(\d+) codegen_us=(\d+) total_us=(\d+)")
-ROW = re.compile(r"^\s+(\S+)\s+(.+?)\s+([\d.]+)\s*(MOPS/s|GOPS/s|TOPS/s|Mbytes/s|Gbytes/s|Tbytes/s|MB/s|GB/s|TB/s)\s*$")
+ROW = re.compile(r"^\s+(\S+)\s+(.+?)\s+([\d.]+)\s*(MOPS/s|GOPS/s|TOPS/s|Mbytes/s|Gbytes/s|Tbytes/s|MB/s|GB/s|TB/s)\b")
 UNIT_SCALE = {
     "MOPS/s": (1e-3, "GOPS/s"),
     "GOPS/s": (1.0, "GOPS/s"),
