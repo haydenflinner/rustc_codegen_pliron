@@ -19,7 +19,7 @@ use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
 use cranelift_codegen::ir::{Block, Function, Inst, InstBuilder, InstructionData, Opcode, Value, ValueDef};
 
-use crate::pipeline::{Analysis, CfgDtLa};
+use crate::pipeline::Analysis;
 use crate::ranges::{Range, Ranges, bits_of, decide};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

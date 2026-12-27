@@ -4088,8 +4088,10 @@ fn run_inner(
             0
         };
     // `try_block` only packs `>= 2` scalar `notrap` `Opcode::Store`s in a
-    // single block (1/2/4/8-byte). Functions without one skip `cfg_dt`,
-    // `PosMap`, `TakenMap`, and the per-block loop completely.
+    // single block (1/2/4/8-byte). When absent, skip `try_block` (and
+    // skip `cfg_dt`/`PosMap`/`TakenMap` too when `xpack` won't run),
+    // while still running `vectorize_i32x4_blockparam_gathers` and
+    // `pair_inv_stores` below.
     let has_store_pair = func.layout.blocks().any(|b| {
         let mut sc = 0u32;
         for i in func.layout.block_insts(b) {
@@ -4112,74 +4114,76 @@ fn run_inner(
         }
         false
     });
-    if !has_store_pair {
-        return changed;
-    }
-    // The use index comes from `Analysis::uses` — one function walk per
-    // IR version shared by every pass that wants one, fetched lazily on
-    // the first candidate run (most functions have no adjacent-store
-    // group, so even the shared build is skipped there). `dead`
-    // tombstones insts removed since the snapshot — it persists across
-    // `uses` resets because a fresh `an.uses` may hand back the same
-    // stale snapshot (removals don't change `num_insts`).
-    let dead_set = std::cell::RefCell::new(FxHashSet::default());
-    let mut uses: Option<Uses> = None;
-    an.cfg_dt(func);
-    // Re-borrow shared so `an.uses()` can run while `domtree` is held.
-    let an = &*an;
-    let domtree = an.domtree();
-    // Per-inst dense marks shared across blocks — see `PosMap`.
-    let mut pos = PosMap::new(func);
-    let mut taken = TakenMap::new(func);
-    // Per-block scan buffers reused across blocks — clears keep
-    // capacity, so a corpus of store-free blocks costs no allocs.
-    let mut insts_buf: Vec<Inst> = Vec::new();
-    let mut stores_buf: Vec<StoreInfo> = Vec::new();
-    let mut ps: Option<(VMap<Value>, FxHashSet<crate::loadfwd::Root>)> = None;
-    for block in func.layout.blocks().collect::<Vec<_>>() {
-        changed += try_block(
-            func,
-            domtree,
-            an,
-            &mut uses,
-            &dead_set,
-            na,
-            &mut ps,
-            block,
-            x64,
-            &mut pos,
-            &mut taken,
-            &mut insts_buf,
-            &mut stores_buf,
-        );
-    }
-    // try_block's emits aren't recorded in the index (its own checks
-    // never consult them — lane values are scalars it could re-pack,
-    // bases are checked by domination, not use lists). Dropping the
-    // snapshot just re-fetches the shared one; `dead` persists.
-    if changed > 0 {
-        uses = None;
-        ps = None;
-    }
-    if do_xpack && crate::pass_enabled("PLIRON_XPACK") {
-        // `param_src` walks the whole function (CFG + param alias
-        // facts); xpack's applies never touch block params, so one
-        // map serves every block — built on the first block that
-        // reaches the plan stage, not for every `slp` call.
-        for block in func.layout.blocks().collect::<Vec<_>>() {
-            changed += xpack_block(
-                func,
-                &domtree,
-                an,
-                na,
-                block,
-                &mut uses,
-                &dead_set,
-                &mut ps,
-                x64,
-                &mut pos,
-                &mut taken,
-            );
+    let run_xpack = do_xpack && crate::pass_enabled("PLIRON_XPACK");
+    if has_store_pair || run_xpack {
+        // The use index comes from `Analysis::uses` — one function walk per
+        // IR version shared by every pass that wants one, fetched lazily on
+        // the first candidate run (most functions have no adjacent-store
+        // group, so even the shared build is skipped there). `dead`
+        // tombstones insts removed since the snapshot — it persists across
+        // `uses` resets because a fresh `an.uses` may hand back the same
+        // stale snapshot (removals don't change `num_insts`).
+        let dead_set = std::cell::RefCell::new(FxHashSet::default());
+        let mut uses: Option<Uses> = None;
+        an.cfg_dt(func);
+        // Re-borrow shared so `an.uses()` can run while `domtree` is held.
+        let an = &*an;
+        let domtree = an.domtree();
+        // Per-inst dense marks shared across blocks — see `PosMap`.
+        let mut pos = PosMap::new(func);
+        let mut taken = TakenMap::new(func);
+        // Per-block scan buffers reused across blocks — clears keep
+        // capacity, so a corpus of store-free blocks costs no allocs.
+        let mut insts_buf: Vec<Inst> = Vec::new();
+        let mut stores_buf: Vec<StoreInfo> = Vec::new();
+        let mut ps: Option<(VMap<Value>, FxHashSet<crate::loadfwd::Root>)> = None;
+        if has_store_pair {
+            for block in func.layout.blocks().collect::<Vec<_>>() {
+                changed += try_block(
+                    func,
+                    domtree,
+                    an,
+                    &mut uses,
+                    &dead_set,
+                    na,
+                    &mut ps,
+                    block,
+                    x64,
+                    &mut pos,
+                    &mut taken,
+                    &mut insts_buf,
+                    &mut stores_buf,
+                );
+            }
+            // try_block's emits aren't recorded in the index (its own checks
+            // never consult them — lane values are scalars it could re-pack,
+            // bases are checked by domination, not use lists). Dropping the
+            // snapshot just re-fetches the shared one; `dead` persists.
+            if changed > 0 {
+                uses = None;
+                ps = None;
+            }
+        }
+        if run_xpack {
+            // `param_src` walks the whole function (CFG + param alias
+            // facts); xpack's applies never touch block params, so one
+            // map serves every block — built on the first block that
+            // reaches the plan stage, not for every `slp` call.
+            for block in func.layout.blocks().collect::<Vec<_>>() {
+                changed += xpack_block(
+                    func,
+                    &domtree,
+                    an,
+                    na,
+                    block,
+                    &mut uses,
+                    &dead_set,
+                    &mut ps,
+                    x64,
+                    &mut pos,
+                    &mut taken,
+                );
+            }
         }
     }
     if !pliron_cfg::env_is("PLIRON_SLP_BPVEC", "0") {
