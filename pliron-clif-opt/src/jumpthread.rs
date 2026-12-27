@@ -668,10 +668,17 @@ pub struct NonNull<'a> {
     /// guard is one `round` would have threaded (toml_write's
     /// `write_toml_value`, +11.7% instructions).
     nn_koff: u8,
-    /// `new_ext` only: per block, the `(address, offset)` pairs a load or
-    /// store dereferenced in it or its unique-predecessor chain. See
-    /// `deref_step`.
-    deref: Option<FxHashMap<Block, Vec<(Value, i64)>>>,
+    /// `new_ext` only: whether `ext` proofs are enabled.
+    ext: bool,
+    /// `new_ext` only: per-block dereferenced `(address, offset)` pairs and
+    /// unique-predecessor map (`deref_step` walks up to 8 hops on demand
+    /// instead of copying 8 blocks' worth of pairs into every block).
+    deref: Option<DerefChains>,
+}
+
+struct DerefChains {
+    own: FxHashMap<Block, Vec<(Value, i64)>>,
+    up: FxHashMap<Block, Block>,
 }
 
 impl<'a> NonNull<'a> {
@@ -705,7 +712,8 @@ impl<'a> NonNull<'a> {
             nn_bb: crate::env_is("PLIRON_NNBB", "1"),
             nn_anyint: crate::pass_enabled("PLIRON_NN_ANYINT"),
             nn_koff: nn_koff_mode(),
-            deref: ext.then(|| deref_chains(func, cfg)),
+            ext,
+            deref: None,
         };
         if loads.is_empty() {
             return nn;
@@ -729,6 +737,7 @@ impl<'a> NonNull<'a> {
         if nn.params.is_empty() {
             return nn;
         }
+        nn.deref = ext.then(|| deref_chains(func, cfg));
         // Each seeded param survives iff every edge arg feeding it
         // proves non-null on that edge. Evaluate each (param, edge)
         // check once and record which params the proof relied on;
@@ -753,44 +762,49 @@ impl<'a> NonNull<'a> {
         // eviction pass, which re-proves against the shrinking set.
         let mut memo = Some(FxHashMap::default());
         // Only in-edges of blocks with candidate params can evict — walk
-        // those preds via the CFG instead of every edge in the function.
-        let mut args: Vec<BlockArg> = Vec::new();
-        for d in func.layout.blocks() {
-            let bparams = func.dfg.block_params(d);
-            if !bparams.iter().any(|p| nn.params.contains(p)) {
-                continue;
+        // each terminator once (O(E) even on large `br_table`s) instead of
+        // scanning `branch_destination` once per `(pred, target)` pair.
+        let mut has_cand = cranelift_codegen::entity::SecondaryMap::<Block, bool>::new();
+        for &p in &nn.params {
+            if let ValueDef::Param(b, _) = func.dfg.value_def(p) {
+                has_cand[b] = true;
             }
-            for pred in cfg.pred_iter(d) {
-                let t = pred.inst;
-                for (ei, bc) in func.dfg.insts[t]
-                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-                    .into_iter()
-                    .enumerate()
-                {
-                    if bc.block(&func.dfg.value_lists) != d {
+        }
+        let mut args: Vec<BlockArg> = Vec::new();
+        for b in func.layout.blocks() {
+            let Some(t) = func.layout.last_inst(b) else {
+                continue;
+            };
+            for (ei, bc) in func.dfg.insts[t]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                .into_iter()
+                .enumerate()
+            {
+                let d = bc.block(&func.dfg.value_lists);
+                if !has_cand[d] {
+                    continue;
+                }
+                let bparams = func.dfg.block_params(d);
+                args.clear();
+                args.extend(bc.args(&func.dfg.value_lists));
+                for (i, &p) in bparams.iter().enumerate() {
+                    if !nn.params.contains(&p) {
                         continue;
                     }
-                    args.clear();
-                    args.extend(bc.args(&func.dfg.value_lists));
-                    for (i, &p) in bparams.iter().enumerate() {
-                        if !nn.params.contains(&p) {
-                            continue;
-                        }
-                        let Some(&BlockArg::Value(v)) = args.get(i) else {
-                            evict.push(p);
-                            continue;
+                    let Some(&BlockArg::Value(v)) = args.get(i) else {
+                        evict.push(p);
+                        continue;
+                    };
+                    let v = func.dfg.resolve_aliases(v);
+                    deps.clear();
+                    if nn.edge_aux_deps(func, t, ei, v, 0, &mut deps, &mut memo) {
+                        dependents_entry(&mut dependents, &deps, checks.len());
+                        checks.push(Chk { p, t, ei, v });
+                    } else {
+                        if pliron_cfg::tracing_on() {
+                            tracing::trace!(target: "pliron::jumpthread", "nn evict0 {p}: edge {t}:{ei} arg {v} derived={:?}", nn.derived.get(&v))
                         };
-                        let v = func.dfg.resolve_aliases(v);
-                        deps.clear();
-                        if nn.edge_aux_deps(func, t, ei, v, 0, &mut deps, &mut memo) {
-                            dependents_entry(&mut dependents, &deps, checks.len());
-                            checks.push(Chk { p, t, ei, v });
-                        } else {
-                            if pliron_cfg::tracing_on() {
-                                tracing::trace!(target: "pliron::jumpthread", "nn evict0 {p}: edge {t}:{ei} arg {v} derived={:?}", nn.derived.get(&v))
-                            };
-                            evict.push(p);
-                        }
+                        evict.push(p);
                     }
                 }
             }
@@ -845,6 +859,7 @@ impl<'a> NonNull<'a> {
             nn_bb: crate::env_is("PLIRON_NNBB", "1"),
             nn_anyint: crate::pass_enabled("PLIRON_NN_ANYINT"),
             nn_koff: nn_koff_mode(),
+            ext: false,
             deref: None,
         }
     }
@@ -1430,7 +1445,9 @@ impl NonNull<'_> {
     /// `ext` only: the two value operands of an inbounds `iadd` whose
     /// recorded base is a tombstone.
     fn tomb_pair(&self, func: &Function, v: Value) -> Option<(Value, Value)> {
-        self.deref.as_ref()?;
+        if !self.ext {
+            return None;
+        }
         let mut b = *self.derived.get(&v)?;
         for _ in 0..16 {
             match func.dfg.value_alias_dest_for_serialization(b) {
@@ -1477,10 +1494,21 @@ impl NonNull<'_> {
             return false;
         }
         let x = func.dfg.resolve_aliases(x);
-        let Some(b) = func.layout.inst_block(t) else { return false };
-        deref
-            .get(&b)
-            .is_some_and(|l| l.iter().any(|&(a, off)| a == x && off >= 0 && off <= k as i64))
+        let Some(mut cur) = func.layout.inst_block(t) else { return false };
+        let start = cur;
+        for _ in 0..8 {
+            if let Some(l) = deref.own.get(&cur)
+                && l.iter().any(|&(a, off)| a == x && off >= 0 && off <= k as i64)
+            {
+                return true;
+            }
+            let Some(&p) = deref.up.get(&cur) else { break };
+            if p == start {
+                break;
+            }
+            cur = p;
+        }
+        false
     }
 
     /// `derived[v]` with a live base: entries go stale as passes alias
@@ -1521,8 +1549,9 @@ impl NonNull<'_> {
 
 /// Per block, the `(address, offset)` pairs loads and stores dereference in
 /// it and in its unique-predecessor chain (up to 8 blocks up).
-fn deref_chains(func: &Function, cfg: &ControlFlowGraph) -> FxHashMap<Block, Vec<(Value, i64)>> {
+fn deref_chains(func: &Function, cfg: &ControlFlowGraph) -> DerefChains {
     let mut own: FxHashMap<Block, Vec<(Value, i64)>> = FxHashMap::default();
+    let mut up: FxHashMap<Block, Block> = FxHashMap::default();
     for b in func.layout.blocks() {
         for i in func.layout.block_insts(b) {
             let (a, off) = match func.dfg.insts[i] {
@@ -1532,26 +1561,12 @@ fn deref_chains(func: &Function, cfg: &ControlFlowGraph) -> FxHashMap<Block, Vec
             };
             own.entry(b).or_default().push((func.dfg.resolve_aliases(a), off));
         }
-    }
-    let mut out = FxHashMap::default();
-    for b in func.layout.blocks() {
-        let mut l: Vec<(Value, i64)> = Vec::new();
-        let mut cur = b;
-        for _ in 0..8 {
-            if let Some(o) = own.get(&cur) {
-                l.extend_from_slice(o);
-            }
-            let mut ps = cfg.pred_iter(cur);
-            match (ps.next(), ps.next()) {
-                (Some(p), None) if p.block != b => cur = p.block,
-                _ => break,
-            }
-        }
-        if !l.is_empty() {
-            out.insert(b, l);
+        let mut ps = cfg.pred_iter(b);
+        if let (Some(p), None) = (ps.next(), ps.next()) {
+            up.insert(b, p.block);
         }
     }
-    out
+    DerefChains { own, up }
 }
 
 /// Addresses of symbols, thread-locals and stack slots are never null.

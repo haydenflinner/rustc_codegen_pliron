@@ -1806,7 +1806,14 @@ fn finish_module_chunk(cx: CodegenCx<'_>, name: &str, ord: u32) -> PlironModule 
         cgupool::CcStart::Run(cc) => cc,
     };
     let mut adopted: Option<Vec<u8>> = None;
-    let (ir, lto_ir) = cgupool::finish_pre(&mut ctx, &mut st, cx.module, name, &cfg);
+    let (ir, lto_ir) = cgupool::finish_pre_with(
+        &mut ctx,
+        &mut st,
+        cx.module,
+        name,
+        &cfg,
+        cc.as_mut().and_then(|c| c.take_lto_ir()),
+    );
     let iropt = if cfg.optimize {
         let _siro = tracing::info_span!(target: "pliron::phase", "iropt").entered();
         let _pgiro = cx.tcx.sess.prof.generic_activity("pliron_iropt");

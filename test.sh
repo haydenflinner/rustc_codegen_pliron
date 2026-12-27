@@ -1755,6 +1755,43 @@ t_cgucache() {
       echo "cgucache-$leg: the oracle did not panic on a stale key B" >&2; return 1
     fi
   done
+  # Leg `rlib`: default-on PLIRON_CGUCACHE_RLIB on a `--crate-type rlib`
+  # build (bitcode_needed sets st.lto_payload). Warm build hits every CGU,
+  # edited build misses at least one, CHECK=1 compares every hit, every
+  # libm.rlib matches the tier-off build byte-for-byte, and NOIR=1 catches
+  # a stale rlib.
+  d=$out/cgucache-rlib
+  rm -rf $d && mkdir -p $d
+  cp tests/cgucache/main.rs $d/m.rs
+  ccr_build() {
+    local n=$1 c=$2; shift 2
+    env PLIRON_CACHE_DIR=$d/$c PLIRON_TRACE=pliron::cgucache "$@" \
+      rustc $BE --edition 2024 -O --crate-type rlib -C codegen-units=16 --out-dir $d/$n $d/m.rs 2> $d/$n.log
+  }
+  ccr_stat() { grep -o "cgucache hitsA=.*" $d/$1.log | tail -1; }
+  for n in off0 cold0 warm0 off1 warm1 check1 nr0 nr1 nrchk; do mkdir -p $d/$n; done
+  ccr_build off0 offcache PLIRON_CGUCACHE=0 || return 1
+  ccr_build cold0 cache PLIRON_CGUCACHE=1 || return 1
+  ccr_build warm0 cache PLIRON_CGUCACHE=1 || return 1
+  ccr_stat warm0 | grep -q "misses=0 bypassed=0" && ! ccr_stat warm0 | grep -q "hitsB=0 " \
+    || { echo "cgucache-rlib: the warm build did not replay every CGU: $(ccr_stat warm0)" >&2; return 1; }
+  sed -i.bak 's|// EDIT_WRITE|unsafe { S += 1 }|' $d/m.rs
+  ccr_build off1 offcache PLIRON_CGUCACHE=0 || return 1
+  ccr_build warm1 cache PLIRON_CGUCACHE=1 || return 1
+  ccr_build check1 cache PLIRON_CGUCACHE=1 PLIRON_CGUCACHE_CHECK=1 || { grep -E "panicked|CGUCACHE" $d/check1.log | head -3 >&2; return 1; }
+  ! cmp -s $d/off0/libm.rlib $d/off1/libm.rlib || { echo "cgucache-rlib: the edit changed nothing in libm.rlib" >&2; return 1; }
+  ccr_stat warm1 | grep -q "misses=0 " && { echo "cgucache-rlib: the edited build missed nothing: $(ccr_stat warm1)" >&2; return 1; }
+  ccr_stat check1 | grep -q "checked=0" && { echo "cgucache-rlib: the oracle compared nothing" >&2; return 1; }
+  for n in cold0 warm0; do cmp -s $d/off0/libm.rlib $d/$n/libm.rlib || { echo "cgucache-rlib: $n libm.rlib differs from tier-off" >&2; return 1; }; done
+  for n in warm1 check1; do cmp -s $d/off1/libm.rlib $d/$n/libm.rlib || { echo "cgucache-rlib: $n libm.rlib differs from tier-off" >&2; return 1; }; done
+  cp tests/cgucache/main.rs $d/m.rs
+  ccr_build nr0 ucache-nr PLIRON_CGUCACHE=1 PLIRON_UNSAFE_CGUCACHE_NOIR=1 || return 1
+  sed -i.bak 's|// EDIT_WRITE|unsafe { S += 1 }|' $d/m.rs
+  ccr_build nr1 ucache-nr PLIRON_CGUCACHE=1 PLIRON_UNSAFE_CGUCACHE_NOIR=1 || return 1
+  ! cmp -s $d/off1/libm.rlib $d/nr1/libm.rlib || { echo "cgucache-rlib: without the IR in key A the edited rlib still matched" >&2; return 1; }
+  if ccr_build nrchk ucache-nr PLIRON_CGUCACHE=1 PLIRON_UNSAFE_CGUCACHE_NOIR=1 PLIRON_CGUCACHE_CHECK=1; then
+    echo "cgucache-rlib: the oracle did not panic on a stale rlib entry" >&2; return 1
+  fi
   # Leg `shimlate`: the chunked path under PLIRON_TEST_SHIM_LATE=1 (the
   # allocator shim's pool job publishes its facts only after a chunk has).
   # Chunks numbered from 0 shared ordinal 0 with the shim, so a late shim

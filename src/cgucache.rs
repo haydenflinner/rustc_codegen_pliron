@@ -175,6 +175,13 @@ pub(crate) enum Mode {
     Whole,
 }
 
+/// Key A and, when already encoded in the LTO payload format for a non-fat-LTO
+/// rlib, the encoded IR bytes so `finish_pre_with` avoids encoding twice.
+pub(crate) struct KeyA {
+    pub hash: [u8; 32],
+    pub lto_ir: Option<Vec<u8>>,
+}
+
 /// Key A of a CGU, or why it is not cached. Call after
 /// `replicate_share`, before `finish_pre`.
 pub(crate) fn key_a(
@@ -184,7 +191,7 @@ pub(crate) fn key_a(
     name: &str,
     cfg: &CrateCfg,
     mode: Mode,
-) -> Result<[u8; 32], &'static str> {
+) -> Result<KeyA, &'static str> {
     if !on() {
         return Err("off");
     }
@@ -224,7 +231,20 @@ pub(crate) fn key_a(
     // (It keeps the name, or every CGU would share one key.)
     let mut sink = Sha::new();
     residue(st, if noir { &mut sink } else { &mut h }, name_keyed)?;
-    let bytes = crate::lto_ir::encode_module_key(ctx, st, module).ok_or("encode")?;
+    let reuse_lto = rlib_on()
+        && !cfg.fat_lto
+        && st.lto_payload.is_some()
+        && !noir
+        && st.dbg.is_none()
+        && st.asm.is_empty()
+        && st.aliases.is_empty()
+        && st.wasm_imports.is_empty()
+        && pliron_cfg::pass_enabled("PLIRON_LTO_IR");
+    let bytes = if reuse_lto {
+        crate::lto_ir::encode_module(ctx, st, module).ok_or("encode")?
+    } else {
+        crate::lto_ir::encode_module_key(ctx, st, module).ok_or("encode")?
+    };
     if !noir {
         bytes.hash(&mut h);
     }
@@ -245,7 +265,10 @@ pub(crate) fn key_a(
         let i = part(&|p| bytes.hash(p));
         tracing::info!(target: "pliron::cgucache", "cgucache-parts {name} residue={r} cfg={c} ir={i} irlen={}", bytes.len());
     }
-    Ok(h.finish32())
+    Ok(KeyA {
+        hash: h.finish32(),
+        lto_ir: reuse_lto.then_some(bytes),
+    })
 }
 
 /// `PLIRON_CGUCACHE_PARTS=1`: key B's inputs for attribution: the CGU's

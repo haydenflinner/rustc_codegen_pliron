@@ -5324,29 +5324,51 @@ pub fn cparm(func: &mut Function) -> (usize, FxHashMap<Value, Value>) {
         let (k, pm, merged) = webmerge_ctx(func, &mut wctx, dirty.as_ref());
         dirty = Some(merge_dirty(&wctx, &merged));
         n += k;
-        // Chase replacements to a fixed point, stopping on a revisit:
-        // `pm`/`pmap` can hold a cycle (`a -> b` in one block, `b -> a` in
-        // another — `apply_param_drops` keeps such params), and an
-        // unbounded chase spun forever (rustlantis seed 2187).
-        for v in pmap.values_mut() {
-            let mut seen = FxHashSet::default();
-            while let Some(&w) = pm.get(v) {
-                if !seen.insert(w) {
-                    break;
+        // Memoized cycle-safe chase (same as `sameargs` above): avoids
+        // O(|pm|·|pmap|) per round while stopping on cycles (`a -> b`,
+        // `b -> a`, rustlantis seed 2187).
+        if !pm.is_empty() {
+            let mut memo: FxHashMap<Value, Value> = FxHashMap::default();
+            let mut onpath: FxHashSet<Value> = FxHashSet::default();
+            let mut path: Vec<Value> = Vec::new();
+            let mut resolve = |v0: Value, pmap: &FxHashMap<Value, Value>| -> Value {
+                if let Some(&r) = memo.get(&v0) {
+                    return r;
                 }
-                *v = w;
-            }
-        }
-        for (&x, &v) in &pm {
-            let mut v = v;
-            let mut seen = FxHashSet::default();
-            while let Some(&w) = pm.get(&v).or_else(|| pmap.get(&v)) {
-                if !seen.insert(w) {
-                    break;
+                let mut v = v0;
+                let r = loop {
+                    if let Some(&r) = memo.get(&v) {
+                        break r;
+                    }
+                    if onpath.contains(&v) {
+                        break v;
+                    }
+                    match pm.get(&v).or_else(|| pmap.get(&v)) {
+                        Some(&w) => {
+                            onpath.insert(v);
+                            path.push(v);
+                            v = w;
+                        }
+                        None => break v,
+                    }
+                };
+                for &x in &path {
+                    onpath.remove(&x);
+                    memo.insert(x, r);
                 }
-                v = w;
+                path.clear();
+                memo.insert(v0, r);
+                r
+            };
+            let pairs: Vec<(Value, Value)> = pmap.iter().map(|(&x, &v)| (x, v)).collect();
+            for (x, v0) in pairs {
+                let w = resolve(v0, &pmap);
+                pmap.insert(x, w);
             }
-            pmap.insert(x, v);
+            for (&x, &v) in &pm {
+                let w = resolve(v, &pmap);
+                pmap.insert(x, w);
+            }
         }
         if k == 0 {
             break;

@@ -511,9 +511,11 @@ def time_one(args, backend, tmp, xenv=None):
     if backend:
         cmd.append(f"-Zcodegen-backend={backend}")
     env = dict(os.environ, RUSTUP_TOOLCHAIN=TOOLCHAIN, RUSTC_ICE=os.path.join(ROOT, "target/ices"), **(xenv or {}))
-    # Repeated compiles of one input would replay whole CGUs from the
-    # second on (`PLIRON_CGUCACHE`): measure the compiler unless asked.
+    # Repeated compiles of one input would replay whole CGUs or whole
+    # pipelines from the second on (`PLIRON_CGUCACHE`, `PLIRON_STEPCACHE`):
+    # measure the compiler unless asked.
     env.setdefault("PLIRON_CGUCACHE", "0")
+    env.setdefault("PLIRON_STEPCACHE", "0")
     t = time.time()
     p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     err = p.stderr.read()

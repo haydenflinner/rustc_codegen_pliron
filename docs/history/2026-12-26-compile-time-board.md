@@ -140,8 +140,33 @@ Added opt-in `PLIRON_CGUCACHE_RLIB=1` (default-off per Rule 2) allowing `cgucach
 
 *`serde-derive` is a Mach-O proc-macro `.dylib` (linker UUID/timestamp differs across links); `CHECK=1` verified every CGU object byte-for-byte. Dedicated `CHECK=1` check confirmed active verification: `regex-automata` `checked=32`, `syn` `checked=32`, `serde-json` `checked=14`, all `races=0`. An end-to-end `rlib` edit test (`tests/cgucache/main.rs` with `--crate-type rlib -Ccodegen-units=16`) also matched tier-off byte-for-byte before (`ca5d6f0786d9`, `warm0`: `hitsA=4 hitsB=4 misses=0`) and after editing `// EDIT_WRITE` (`1eece785980c`, `warm1`: `hitsA=3 hitsB=3 misses=1`, `chk1`: `checked=8 races=0`).
 
-### Open Follow-Ups
-1. **Flip `PLIRON_CGUCACHE_RLIB` default-on** after `editsweep` on an rlib crate and gate pass (plus an `rlib` leg in `test.sh` `t_cgucache`).
-2. **Eliminate cold double-encode** (`+1.8%` cold overhead: `cold_cgu 1.390x → rlib_cold 1.415x`, e.g. `regex-automata` `+3.06G`, `syn` `+3.63G`): `key_a` runs `lto_ir::encode_module_key` and `finish_pre` runs `lto_ir::encode_module_stream` a second time. Reusing the encoded payload removes most of the cold penalty.
-3. **Fix `harness/ctime.py`** to add `env.setdefault("PLIRON_STEPCACHE", "0")` (matching `ab7a9392`) so `CMP` measures cold compiler speed rather than warm `pipe/` replay on rounds 2–3.
-4. **Cold compiler frontier** (`sc0 1.303x` insns): `loadfwd::run_deref` (`817 ms`), `jumpthread::run_rnn_cd` (`772 ms`), `inline::run` (`1,331 ms`), `memcpyopt::try_forward_sret` (`539 ms`, check post-`11969548`/`9fa5572e` cost), `clifpeep::cparm`/`webmerge_ctx` (`400 ms`).
+### Open Follow-Ups (Resolved & Remaining)
+1. **DONE — `PLIRON_CGUCACHE_RLIB` flipped default-on** (`pliron-cfg/src/lib.rs`, `=0` off switch), qualified by:
+   - `test.sh` `t_cgucache` leg `rlib` (cold/warm/edit/`CHECK=1`/byte-identity/`NOIR=1`);
+   - multi-kind `rlib` editsweep on `regex-automata` (private copy, `CHECK=1` `checked=32 races=0` on every edit, every `libregex_automata.rlib` byte-identical to tier-off):
+
+     | edit | file | `off` | `warm` | % of cold | `eq` | stats |
+     |---|---|---:|---:|---:|---|---|
+     | unedited | — | 132.49G | **17.90G** | **13.5%** | Y | `hitsA=16 hitsB=16` |
+     | `body` | `src/util/search.rs` | 132.60G | **27.01G** | **20.4%** | Y | `hitsA=15 hitsB=15 misses=1` |
+     | `inline` | `src/util/primitives.rs` | 132.53G | **35.93G** | **27.1%** | Y | `hitsA=12 hitsB=12 misses=4` |
+     | `noinline` | `src/util/alphabet.rs` | 133.35G | 112.51G | 84.4% | Y | `hitsA=0 hitsB=0 misses=16` |
+     | `newfn` | `src/util/start.rs` | 132.53G | **21.94G** | **16.6%** | Y | `hitsA=14 hitsB=12 misses=4` |
+     | revert | — | 132.49G | **17.95G** | **13.5%** | Y | `hitsA=16 hitsB=16` |
+
+2. **DONE — Eliminated cold `lto_ir` double-encode** (`src/cgucache.rs`, `src/cgupool.rs`, `src/lib.rs`): `KeyA` returns the encoded IR bytes so `finish_pre_with` reuses them on misses. Cut cold overhead over `RLIB=0` by ~85%:
+   - `regex-automata`: `+3.06G → +0.48G` (`+0.34%`, `140.78G` vs `140.30G`, `eq=Y`, `checked=32 races=0`)
+   - `syn`: `+3.63G → +0.61G` (`+0.43%`, `142.56G` vs `141.96G`, `eq=Y`, `checked=32 races=0`)
+   - `regex-syntax`: `+1.19G → +0.34G` (`+0.61%`, `55.86G` vs `55.52G`, `eq=Y`, `checked=32 races=0`)
+
+3. **DONE — Fixed `harness/ctime.py`** to set `env.setdefault("PLIRON_STEPCACHE", "0")` next to `PLIRON_CGUCACHE=0`. Spot-check (`--runs 2`): `kernels 0.99x`, `regex-syntax 1.14x`, `serde-json 1.33x` (honest cold vs cold LLVM; prior `0.80x`–`1.06x` included warm `pipe/` replay on rounds 2–3).
+
+4. **Cold-compile algorithmic findings & output-neutral cuts**:
+   - `PLIRON_INLINE_QSTATS=1` on `regex-automata` (54 runs across 16 CGUs): **`info` 0.0% repeat** (`13,279` calls / `1,755,919` ops), **`tags` 1.8%** (`5,912` calls, `54` repeats), **`setup` 0.1%** (`2,813` calls, `1` repeat), **`cost` 5.2%** (`3,513` calls, `298` repeats / `46,213` ops). Confirms `inline::run` (`1,331 ms`) is inherent work (first-time callee analysis + cloning), not quadratic re-analysis.
+   - `PLIRON_INLINE_SLOTFLOW=0` ablation on `regex-automata`: `132.12G → 141.55G` (`+9.43G` *slower* — `SLOTFLOW` saves cold compile time by preventing spurious over-inlining).
+   - `PLIRON_WM_NODIFFB=1` ablation on `regex-automata`: `132.12G → 130.62G` (`-1.50G`, `-1.14%` — `diff_b` inside `webmerge_ctx` is a measurable cold cost, kept for `tokenize` codegen).
+   - Output-neutral cuts landed:
+     - `jumpthread::NonNull::new_ext`: single-pass O(E) terminator scan (replacing O(Σ out_deg²) `pred_iter × branch_destination`), and lazy `DerefChains` (`own` + unique-pred `up` map walked on demand, built only after `loads.is_empty()` / `nn.params.is_empty()` early returns — replacing eager 8× vector copying across every block). Measured 5/5 `sc0` improved: `regex-automata -0.24G (-0.18%)`, `syn -0.15G (-0.11%)`, `regex-syntax -0.02G (-0.04%)`, `serde-json -0.11G (-0.71%)`, `num-bigint -0.04G (-0.12%)`.
+     - `clifpeep::cparm`: memoized cycle-safe `pmap` chase (matching `sameargs`).
+     - `loadfwd::meet_iso`: filter `iso` roots during unwind-edge meet without cloning the full `Avail` map.
+   - Remaining cold frontier (`sc0 ~1.30x` insns): `loadfwd::run_deref` (`817 ms`), `jumpthread::run_rnn_cd` (`772 ms`), `inline::run` (`1,331 ms`, inherent cloning + unique callee scoring), `memcpyopt::try_forward_sret` (`539 ms`, post-`11969548`/`9fa5572e` byte-piece must-write scan), `clifpeep::cparm`/`webmerge_ctx` (`470 ms`, `proots` + `diff_b` `1.50G`).

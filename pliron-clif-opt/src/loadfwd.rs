@@ -3780,6 +3780,21 @@ fn meet(acc: &mut Option<Avail>, x: &Avail) {
     }
 }
 
+fn meet_iso(acc: &mut Option<Avail>, x: &Avail, iso: &RootSet) {
+    match acc {
+        None => {
+            let mut m = Avail::default();
+            for (&k, &v) in x {
+                if iso.contains(&k.0) {
+                    m.insert(k, v);
+                }
+            }
+            *acc = Some(m);
+        }
+        Some(a) => a.retain(|k, v| iso.contains(&k.0) && x.get(k) == Some(v)),
+    }
+}
+
 /// Forward loads in `func`; returns the number removed.
 /// `inv_insts`: loads rustc marked `!invariant.load` — their locations
 /// forward across any store (the pointee can't legally change).
@@ -4043,9 +4058,7 @@ pub fn run_deref(
         for p in cfg.pred_iter(b) {
             if let Some(o) = out.get(&p.block) {
                 if eh && unwind_edge(func, p.inst, b, nw) {
-                    let mut o = o.clone();
-                    o.retain(|&(r, _, _), _| iso.contains(&r));
-                    meet(&mut acc, &o);
+                    meet_iso(&mut acc, o, &iso);
                 } else {
                     meet(&mut acc, o);
                 }

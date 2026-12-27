@@ -286,6 +286,8 @@ struct Job {
 struct CcJob {
     /// Key A.
     a: [u8; 32],
+    /// Encoded LTO IR computed while hashing key A (reused on a miss).
+    lto_ir: Option<Vec<u8>>,
     /// Entry A, when one was found.
     hit: Option<crate::cgucache::EntryA>,
     /// Stage A ran nothing: its facts were published from `hit`, and
@@ -307,12 +309,18 @@ fn cc_begin(job: &Job, mode: crate::cgucache::Mode) -> Option<CcJob> {
         return None;
     }
     match cgucache::key_a(&job.parts.ctx, &job.parts.st, job.parts.module, &job.name, &job.cfg, mode) {
-        Ok(a) => {
+        Ok(ka) => {
             let hit = match mode {
-                cgucache::Mode::Staged => cgucache::get_a(&a),
+                cgucache::Mode::Staged => cgucache::get_a(&ka.hash),
                 cgucache::Mode::Whole => None,
             };
-            Some(CcJob { a, hit, skipped: false, queries: Vec::new() })
+            Some(CcJob {
+                a: ka.hash,
+                lto_ir: ka.lto_ir,
+                hit,
+                skipped: false,
+                queries: Vec::new(),
+            })
         }
         Err(why) => {
             cgucache::BYPASSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1478,12 +1486,14 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                 job.step = Step::B;
                 return RunOut::Published { job };
             }
-            let (ir, lto_ir) = finish_pre(
+            let pre_lto_ir = cc.as_mut().and_then(|c| c.lto_ir.take());
+            let (ir, lto_ir) = finish_pre_with(
                 &mut job.parts.ctx,
                 &mut job.parts.st,
                 job.parts.module,
                 &job.name,
                 &job.cfg,
+                pre_lto_ir,
             );
             job.ir = ir;
             job.lto_ir = lto_ir;
@@ -1614,7 +1624,7 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
             pliron_cfg::mark(&format!("stageB+ {} ord={}", job.name, job.ord));
             // CGU tier: key B, then the stored output or the rest of the work.
             let mut cc_b = None;
-            if let Some(c) = job.cc.take() {
+            if let Some(mut c) = job.cc.take() {
                 let digest = State::adopt_digest(&c.queries, job.ord);
                 let kb = crate::cgucache::key_b(&c.a, &digest);
                 crate::cgucache::attr_b(&job.name, job.ord, &c.a, &kb, &c.queries, 0);
@@ -1636,12 +1646,13 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                 if c.skipped {
                     // Entry A without entry B: stage A's work after all, its
                     // facts already published (from the entry) and checked.
-                    let (ir, lto_ir) = finish_pre(
+                    let (ir, lto_ir) = finish_pre_with(
                         &mut job.parts.ctx,
                         &mut job.parts.st,
                         job.parts.module,
                         &job.name,
                         &job.cfg,
+                        c.lto_ir.take(),
                     );
                     job.ir = ir;
                     job.lto_ir = lto_ir;
@@ -1698,7 +1709,8 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
         Step::Whole => {
             replicate_share(&mut job);
             let mut cc_b = None;
-            if let Some(c) = cc_begin(&job, crate::cgucache::Mode::Whole) {
+            let mut pre_lto_ir = None;
+            if let Some(mut c) = cc_begin(&job, crate::cgucache::Mode::Whole) {
                 let kb = crate::cgucache::key_b(&c.a, b"");
                 match crate::cgucache::get_b(&kb) {
                     Some(f) if !crate::cgucache::check() => {
@@ -1711,16 +1723,18 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                             crate::cgucache::MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             crate::cgucache::note("cgucache-miss", &job.name);
                         }
+                        pre_lto_ir = c.lto_ir.take();
                         cc_b = Some(CcB { kb, digest: None, stored });
                     }
                 }
             }
-            let (ir, lto_ir) = finish_pre(
+            let (ir, lto_ir) = finish_pre_with(
                 &mut job.parts.ctx,
                 &mut job.parts.st,
                 job.parts.module,
                 &job.name,
                 &job.cfg,
+                pre_lto_ir,
             );
             job.ir = ir;
             job.lto_ir = lto_ir;
@@ -1789,6 +1803,7 @@ pub(crate) const CHUNK_ORD0: u32 = 1;
 /// [`cc_serial_begin`] decided, carried through the CGU's passes.
 pub(crate) struct SerialCc {
     a: [u8; 32],
+    lto_ir: Option<Vec<u8>>,
     hit: Option<crate::cgucache::EntryA>,
     /// Facts published from entry A: stage A's head runs with
     /// `FactsMode::Skip`.
@@ -1798,6 +1813,12 @@ pub(crate) struct SerialCc {
     /// The adopted facts' digest in `kb` (staged CGUs).
     digest: Option<Vec<u8>>,
     stored: Option<Finished>,
+}
+
+impl SerialCc {
+    pub(crate) fn take_lto_ir(&mut self) -> Option<Vec<u8>> {
+        self.lto_ir.take()
+    }
 }
 
 pub(crate) enum CcStart {
@@ -1833,15 +1854,16 @@ pub(crate) fn cc_serial_begin(
     let t = std::time::Instant::now();
     let ka = cgucache::key_a(ctx, st, module, name, cfg, mode);
     pliron_cfg::trace("cgucache-keyA", t.elapsed().as_secs_f64() * 1e3, name);
-    let a = match ka {
-        Ok(a) => a,
+    let ka = match ka {
+        Ok(ka) => ka,
         Err(why) => {
             cgucache::BYPASSED.fetch_add(1, Relaxed);
             cgucache::note(&format!("cgucache-bypass {why}"), name);
             return CcStart::Run(None);
         }
     };
-    let mut cc = SerialCc { a, hit: None, published: false, kb: None, digest: None, stored: None };
+    let a = ka.hash;
+    let mut cc = SerialCc { a, lto_ir: ka.lto_ir, hit: None, published: false, kb: None, digest: None, stored: None };
     if !staged {
         let kb = cgucache::key_b(&a, b"");
         match cgucache::get_b(&kb) {
@@ -2091,8 +2113,19 @@ pub(crate) fn finish_pre(
     name: &str,
     cfg: &CrateCfg,
 ) -> (String, Option<Vec<u8>>) {
+    finish_pre_with(ctx, st, module, name, cfg, None)
+}
+
+pub(crate) fn finish_pre_with(
+    ctx: &mut Context,
+    st: &mut State,
+    module: Ptr<Operation>,
+    name: &str,
+    cfg: &CrateCfg,
+    pre_lto_ir: Option<Vec<u8>>,
+) -> (String, Option<Vec<u8>>) {
     let lto_ir = if (st.lto_payload.is_some() || cfg.fat_lto) && pass_enabled("PLIRON_LTO_IR") {
-        let encoded = crate::lto_ir::encode_module(ctx, st, module);
+        let encoded = pre_lto_ir.or_else(|| crate::lto_ir::encode_module(ctx, st, module));
         if let Some(bytes) = encoded {
             if let Some(slot) = st.lto_payload.as_mut() {
                 if cfg.fat_lto {

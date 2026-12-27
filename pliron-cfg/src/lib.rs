@@ -2768,6 +2768,14 @@ pub const DEFAULT_ON: &[&str] = &[
     // since the same day). `=0` off; harnesses that time repeated builds
     // set `=0`.
     "PLIRON_CGUCACHE",
+    // 2026-12-26: allow the CGU tier on non-fat-LTO units carrying an
+    // embedded LTO IR payload (default `rlib` builds with
+    // `-Cembed-bitcode=yes`). Without it, `cgucache` bypassed 100% of
+    // rlib crates (13/14 `ctime-v3` inputs). Warm `ctime-v3` geomean
+    // 0.730x -> 0.379x insns (0.395x cycles, 0.639x wall), `CHECK=1`
+    // 14/14 OK, 13/13 rlibs byte-identical, fat LTO stays bypassed
+    // (`docs/history/2026-12-26-compile-time-board.md`). `=0` off.
+    "PLIRON_CGUCACHE_RLIB",
     // 2026-12-25: the whole-pipeline cache keys a `-g` function's source
     // locations by rank in its own sorted list, not by CGU location id
     // (an edit early in a CGU renumbered every later function's). Cache
