@@ -114,7 +114,6 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         op.insert_at_back(self.block, &ctx);
         let l = self.cx.dbg_cur.get();
         if l != 0 {
-            use pliron::location::Located;
             op.deref_mut(&ctx).set_loc(pliron::location::Location::Dbg(l));
         }
         let o = op.deref(&ctx);

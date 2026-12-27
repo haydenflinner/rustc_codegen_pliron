@@ -2414,7 +2414,7 @@ mod tests {
     #[test]
     fn compact_loc_operation_and_block_roundtrip() {
         use pliron::basic_block::BasicBlock;
-        use pliron::location::{Located, Location};
+        use pliron::location::Location;
         use pliron::op::Op;
         use pliron::operation::Operation;
 
@@ -2442,14 +2442,14 @@ mod tests {
         ];
         for loc in &locs {
             blk.deref_mut(&ctx).set_loc(loc.clone());
-            assert_eq!(&blk.deref(&ctx).loc(), loc);
+            assert_eq!(blk.deref(&ctx).loc(), loc);
             let expected_dbg = match loc {
                 Location::Dbg(i) => *i,
                 _ => 0,
             };
 
             op.deref_mut(&ctx).set_loc(loc.clone());
-            assert_eq!(&op.deref(&ctx).loc(), loc);
+            assert_eq!(op.deref(&ctx).loc(), loc);
             assert_eq!(op.deref(&ctx).dbg_loc(), expected_dbg);
         }
     }

@@ -27,7 +27,6 @@ use pliron::builtin::types::{BF16Type, FP16Type, FP32Type, FP64Type, FunctionTyp
 use pliron::context::{Context, Ptr};
 use pliron::identifier::Identifier;
 use pliron::linked_list::ContainsLinkedList;
-use pliron::location::Located;
 use pliron::operation::Operation;
 use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
@@ -409,7 +408,7 @@ pub fn clone_func_body_into(
                     Some(d) => xc.remap_dict(src, dst, d, &callee_key, remap_ident)?,
                     None => pliron::attribute::AttributeDict::default(),
                 },
-                br.loc(),
+                br.loc_owned(),
             )
         };
         if matches!(loc, pliron::location::Location::Dbg(_)) {
@@ -449,7 +448,7 @@ pub fn clone_func_body_into(
                 let num_operands = or.get_num_operands();
                 let num_regions = or.num_regions();
                 let attrs = xc.remap_dict(src, dst, &or.attr_dict(src), &callee_key, remap_ident)?;
-                let loc = or.loc();
+                let loc = or.loc_owned();
                 if matches!(loc, pliron::location::Location::Dbg(_)) {
                     return Err(Unsupported("dbg-loc"));
                 }
@@ -528,7 +527,7 @@ pub fn prescan_func_body(
             if let Some(d) = br.attributes_opt() {
                 xc.remap_dict(src, dst, d, &callee_key, remap_ident)?;
             }
-            if matches!(br.loc(), pliron::location::Location::Dbg(_)) {
+            if br.dbg_loc() != 0 || matches!(br.loc(), pliron::location::Location::Dbg(_)) {
                 return Err(Unsupported("dbg-loc"));
             }
         }
@@ -538,7 +537,7 @@ pub fn prescan_func_body(
                 xc.remap_type(src, dst, t)?;
             }
             xc.remap_dict(src, dst, &or.attr_dict(src), &callee_key, remap_ident)?;
-            if matches!(or.loc(), pliron::location::Location::Dbg(_)) {
+            if or.dbg_loc() != 0 || matches!(or.loc(), pliron::location::Location::Dbg(_)) {
                 return Err(Unsupported("dbg-loc"));
             }
             for r in 0..or.num_regions() {

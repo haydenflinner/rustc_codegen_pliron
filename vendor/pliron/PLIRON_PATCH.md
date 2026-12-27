@@ -31,10 +31,20 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
 - **Compact locations** (`src/location.rs`): `Location::Dbg(u32)` indexes
   the embedder's debug-location table (`State::dbg` here), so every op is
   stamped without allocating; ops and blocks store a pointer-width tagged
-  `CompactLoc` (`*mut Location`, strict provenance: null = `Unknown`, odd =
-  inline `Dbg` when `i <= usize::MAX >> 1`, nonzero even = boxed `Location`,
-  falling back to boxed `Dbg` above `usize::MAX >> 1` on 32-bit/wasm32 hosts).
+  `CompactLoc` (`AtomicPtr<Location>`, strict provenance: null = `Unknown`,
+  odd = inline `Dbg` when `i <= usize::MAX >> 1`, nonzero even = boxed
+  `Location`, falling back to boxed `Dbg` above `usize::MAX >> 1` on
+  32-bit/wasm32 hosts and lazily promoting inline `Dbg` on `&Location`
+  borrow via `loc(&self) -> &Location` for upstream 0.20 compatibility while
+  `dbg_loc()` / `loc_owned()` avoid boxing).
   8 bytes on 64-bit (`Operation` 72 → 64 B, `BasicBlock` 104 → 96 B).
+- **0.20.0 rebase sync point (2026-12-27)**: rebased onto upstream `v0.20.0`
+  (`435536c8611af34c48c8f73d78e77894a05d103d`): kept all flat-pool /
+  intrusive use-list / dense-link / interned-attr / fast same-context
+  cloning patches while adopting upstream `RegionBranchOpInterface`,
+  `ToLLVMOptions` DWARF debug info (`pliron-llvm/src/llvm_sys/debuginfo.rs`),
+  reference-based `loc(&self) -> &Location`, `Value::get_parent_block`, and
+  cross-context cloning (`clone_*_into_context`).
 - **Dense side tables** (`src/cols.rs`, new module): `Vec`-indexed maps and
   sets keyed by arena ordinals, with `retain`. `rustc_codegen_pliron`'s
   `State` tables (`ColMap`) are built on them. Opt-in

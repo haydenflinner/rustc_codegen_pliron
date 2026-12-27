@@ -11,7 +11,6 @@
 use pliron::basic_block::BasicBlock;
 use pliron::context::{Context, Ptr};
 use pliron::linked_list::ContainsLinkedList;
-use pliron::location::Located;
 use pliron::operation::Operation;
 use pliron::r#type::Typed;
 use pliron::value::Value;
@@ -488,10 +487,7 @@ pub fn compact(ctx: &Context, st: &mut State, module: Ptr<Operation>) -> (usize,
 }
 
 fn block_dbg(ctx: &Context, b: Ptr<BasicBlock>) -> u32 {
-    match b.deref(ctx).loc() {
-        pliron::location::Location::Dbg(l) => l,
-        _ => 0,
-    }
+    b.deref(ctx).dbg_loc()
 }
 
 /// Before optimizing: erase each declared alloca nothing reads — only

@@ -750,7 +750,6 @@ pub fn fold_niche_discr(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) ->
     use core::num::NonZero;
     use pliron::builtin::attributes::IntegerAttr;
     use pliron::builtin::types::IntegerType;
-    use pliron::location::Located;
     use pliron::r#type::TypedHandle;
     use pliron::utils::apint::APInt;
 
@@ -919,7 +918,7 @@ pub fn fold_niche_discr(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) ->
                     .collect();
                 let def_dest = sw.default_dest(ctx);
                 let def_opds = sw.default_dest_operands(ctx);
-                let loc = op.deref(ctx).loc();
+                let loc = op.deref(ctx).loc_owned();
                 let cold_attr = op
                     .deref(ctx)
                     .attr_get_id(ctx, &pliron::ident!("pliron_cold_cases"));

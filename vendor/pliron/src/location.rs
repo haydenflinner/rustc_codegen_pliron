@@ -38,6 +38,7 @@ use crate::{
     operation::Operation,
     parsable::Parsable,
     printable::{self, Printable},
+    result::Result,
     std_deps::path::PathBuf,
     uniqued_any::{self, UniquedKey},
     utils::table::ISet,
@@ -120,14 +121,14 @@ impl StableHashTrait for Source {
 }
 
 impl CloneIntoContextTrait for Source {
-    fn clone_into_context(&self, src_ctx: &Context, dst_ctx: &mut Context) -> Source {
-        match self {
+    fn clone_into_context(&self, src_ctx: &Context, dst_ctx: &mut Context) -> Result<Source> {
+        Ok(match self {
             Source::File(key) => {
                 let path = uniqued_any::get(src_ctx, *key).clone();
                 Source::File(uniqued_any::save(dst_ctx, path))
             }
             Source::InMemory => Source::InMemory,
-        }
+        })
     }
 }
 
@@ -179,24 +180,27 @@ pub enum Location {
 /// [Operation](crate::operation::Operation) and a
 /// [BasicBlock](crate::basic_block::BasicBlock).
 ///
-/// Representation (strict-provenance `*mut Location`, `size_of::<usize>()` —
+/// Representation (`AtomicPtr<Location>`, `size_of::<usize>()` —
 /// 8 bytes on 64-bit hosts, 4 bytes on 32-bit/wasm32 hosts):
 /// - null (`addr == 0`): `Location::Unknown`
 /// - odd (`addr & 1 == 1`): inline `Location::Dbg((addr >> 1) as u32)` when
 ///   `i <= usize::MAX >> 1` (every `u32` on 64-bit hosts; `0..=0x7fff_ffff` on
 ///   32-bit hosts)
 /// - non-null even (`addr != 0 && addr & 1 == 0`): owned `Box<Location>`
-///   (used for non-`Dbg` variants, and for `Dbg(i)` exceeding `usize::MAX >> 1`
-///   on 32-bit hosts). Sound because `align_of::<Location>() >= 2`.
-///
-/// A representation only: [Located] still takes and returns a [Location].
+///   (used for non-`Dbg` variants, for `Dbg(i)` exceeding `usize::MAX >> 1`
+///   on 32-bit hosts, and lazily promoted on first `&Location` borrow via
+///   [`Self::as_ref`]). Sound because `align_of::<Location>() >= 2` and an
+///   inline `odd -> even` promotion happens at most once while `&self` exists,
+///   with deallocation only under `&mut self` (`Drop` / overwrite).
 #[repr(transparent)]
-pub(crate) struct CompactLoc(*mut Location);
+pub(crate) struct CompactLoc(core::sync::atomic::AtomicPtr<Location>);
+
+static UNKNOWN_LOC: Location = Location::Unknown;
 
 const _: () = assert!(core::mem::size_of::<CompactLoc>() == core::mem::size_of::<usize>());
 const _: () = assert!(core::mem::align_of::<Location>() >= 2);
-// SAFETY: `CompactLoc` uniquely owns any boxed `Location`, matching the
-// previous `enum CompactLoc { Unknown, Dbg(u32), Other(Box<Location>) }`.
+// SAFETY: `CompactLoc` uniquely owns any boxed `Location` (and any lazy
+// odd -> even promotion in `as_ref` uses Acquire/Release atomics).
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Option<Box<Location>>>();
@@ -205,7 +209,7 @@ unsafe impl Send for CompactLoc {}
 unsafe impl Sync for CompactLoc {}
 
 impl CompactLoc {
-    pub(crate) const UNKNOWN: Self = Self(core::ptr::null_mut());
+    pub(crate) const UNKNOWN: Self = Self(core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()));
 
     #[inline]
     fn fits_inline_dbg(i: u32) -> bool {
@@ -216,45 +220,78 @@ impl CompactLoc {
     fn boxed(loc: Location) -> Self {
         let p = Box::into_raw(Box::new(loc));
         debug_assert!(!p.is_null() && (p.addr() & 1) == 0);
-        Self(p)
+        Self(core::sync::atomic::AtomicPtr::new(p))
     }
 
     #[inline]
     pub(crate) fn from_loc(loc: Location) -> Self {
         match loc {
             Location::Unknown => Self::UNKNOWN,
-            Location::Dbg(i) if Self::fits_inline_dbg(i) => {
-                Self(core::ptr::without_provenance_mut(((i as usize) << 1) | 1))
-            }
+            Location::Dbg(i) if Self::fits_inline_dbg(i) => Self(
+                core::sync::atomic::AtomicPtr::new(core::ptr::without_provenance_mut(
+                    ((i as usize) << 1) | 1,
+                )),
+            ),
             other => Self::boxed(other),
         }
     }
 
     #[inline]
+    pub(crate) fn as_ref(&self) -> &Location {
+        use core::sync::atomic::Ordering;
+        let p = self.0.load(Ordering::Acquire);
+        let addr = p.addr();
+        if addr == 0 {
+            &UNKNOWN_LOC
+        } else if (addr & 1) == 0 {
+            // SAFETY: non-null even pointers originate exclusively from `Box::into_raw`
+            // and remain valid until `&mut self` drops or overwrites `self`.
+            unsafe { &*p }
+        } else {
+            let boxed = Box::into_raw(Box::new(Location::Dbg((addr >> 1) as u32)));
+            debug_assert!(!boxed.is_null() && (boxed.addr() & 1) == 0);
+            match self
+                .0
+                .compare_exchange(p, boxed, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => unsafe { &*boxed },
+                Err(cur) => {
+                    unsafe {
+                        drop(Box::from_raw(boxed));
+                        &*cur
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
     pub(crate) fn to_loc(&self) -> Location {
-        let addr = self.0.addr();
+        let p = self.0.load(core::sync::atomic::Ordering::Acquire);
+        let addr = p.addr();
         if addr == 0 {
             Location::Unknown
         } else if (addr & 1) == 1 {
             Location::Dbg((addr >> 1) as u32)
         } else {
-            // SAFETY: non-null even pointers originate exclusively from `Self::boxed`.
-            unsafe { (*self.0).clone() }
+            // SAFETY: non-null even pointers originate exclusively from `Box::into_raw`.
+            unsafe { (*p).clone() }
         }
     }
 
     /// The `Dbg` index, 0 when there is none.
     #[inline]
     pub(crate) fn dbg(&self) -> u32 {
-        let addr = self.0.addr();
+        let p = self.0.load(core::sync::atomic::Ordering::Acquire);
+        let addr = p.addr();
         if (addr & 1) == 1 {
             (addr >> 1) as u32
         } else if addr == 0 {
             0
         } else {
-            // SAFETY: non-null even pointers originate exclusively from `Self::boxed`.
-            // Handles boxed `Dbg(i)` fallback on 32-bit hosts.
-            match unsafe { &*self.0 } {
+            // SAFETY: non-null even pointers originate exclusively from `Box::into_raw`.
+            // Handles boxed `Dbg(i)` fallback on 32-bit hosts or after `as_ref()`.
+            match unsafe { &*p } {
                 Location::Dbg(i) => *i,
                 _ => 0,
             }
@@ -265,12 +302,14 @@ impl CompactLoc {
 impl Clone for CompactLoc {
     #[inline]
     fn clone(&self) -> Self {
-        let addr = self.0.addr();
+        let p = self.0.load(core::sync::atomic::Ordering::Acquire);
+        let addr = p.addr();
         if addr == 0 || (addr & 1) == 1 {
-            Self(self.0)
+            Self(core::sync::atomic::AtomicPtr::new(p))
         } else {
-            // SAFETY: non-null even pointers originate exclusively from `Self::boxed`.
-            Self::boxed(unsafe { (*self.0).clone() })
+            // SAFETY: non-null even pointers originate exclusively from `Box::into_raw`.
+            // Re-inlines `Location::Dbg(i)` if it had been promoted by `as_ref`.
+            Self::from_loc(unsafe { (*p).clone() })
         }
     }
 }
@@ -278,24 +317,26 @@ impl Clone for CompactLoc {
 impl Drop for CompactLoc {
     #[inline]
     fn drop(&mut self) {
-        let addr = self.0.addr();
+        let p = *self.0.get_mut();
+        let addr = p.addr();
         if addr != 0 && (addr & 1) == 0 {
-            // SAFETY: non-null even pointers originate exclusively from `Self::boxed`.
-            unsafe { drop(Box::from_raw(self.0)) };
+            // SAFETY: non-null even pointers originate exclusively from `Box::into_raw`.
+            unsafe { drop(Box::from_raw(p)) };
         }
     }
 }
 
 impl Debug for CompactLoc {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let addr = self.0.addr();
+        let p = self.0.load(core::sync::atomic::Ordering::Acquire);
+        let addr = p.addr();
         if addr == 0 {
             f.write_str("Unknown")
         } else if (addr & 1) == 1 {
             f.debug_tuple("Dbg").field(&((addr >> 1) as u32)).finish()
         } else {
-            // SAFETY: non-null even pointers originate exclusively from `Self::boxed`.
-            f.debug_tuple("Other").field(unsafe { &*self.0 }).finish()
+            // SAFETY: non-null even pointers originate exclusively from `Box::into_raw`.
+            f.debug_tuple("Other").field(unsafe { &*p }).finish()
         }
     }
 }
@@ -481,10 +522,10 @@ impl Parsable for Location {
     }
 }
 
-/// Any object that has an associated location.
-pub trait Located {
-    fn loc(&self) -> Location;
-    fn set_loc(&mut self, loc: Location);
+impl From<&Location> for Location {
+    fn from(loc: &Location) -> Self {
+        loc.clone()
+    }
 }
 
 /// Recursively set the [Location] of every operation and block

@@ -33,7 +33,6 @@ use crate::{
     identifier::Identifier,
     irbuild::{cloning::IrMapping, decontext::StableHash},
     linked_list::ContainsLinkedList,
-    location::Located,
     operation::{OpDbg, Operation},
     printable::{Printable, State},
     region::Region,
@@ -580,7 +579,7 @@ fn hash_blocks_full(
     }
 
     for block in blocks {
-        for op in block.deref(ctx).iter(ctx) {
+        for op in block.iter(ctx) {
             hash_op_full(ctx, numbering, op, ignore_config, state);
         }
     }

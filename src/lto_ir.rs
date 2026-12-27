@@ -1332,10 +1332,7 @@ fn encode_body(enc: &mut Encoder<'_>, func_op: Ptr<Operation>) -> Option<SerBody
         let mut vals: Vec<Value> = Vec::with_capacity(next_v as usize);
         for &b in &raw_blocks {
             let br = b.deref(ctx);
-            rec.push(match pliron::location::Located::loc(&*br) {
-                pliron::location::Location::Dbg(l) => l,
-                _ => 0,
-            });
+            rec.push(br.dbg_loc());
             vals.extend(br.arguments(ctx));
         }
         for &b in &raw_blocks {

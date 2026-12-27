@@ -31,9 +31,9 @@ use crate::{
         parsers::{list_parser, location, spaced},
     },
     linked_list::{LinkedList, private},
-    location::{CompactLoc, Located, Location},
+    location::{CompactLoc, Location},
     op::{ConcreteOpInfo, Op, OpId, OpObj, op_impls},
-    parsable::{self, Parsable, ParseResult, StateStream},
+    parsable::{self, Parsable, ParseResult, StateStream, StreamLocation},
     printable::{self, Printable},
     region::Region,
     result::Result,
@@ -1016,6 +1016,22 @@ impl Operation {
             .into_iter()
     }
 
+    /// Get a reference to this operation's [Location].
+    pub fn loc(&self) -> &Location {
+        self.loc.as_ref()
+    }
+
+    /// PLIRON: owned copy of this operation's [Location] without promoting an inline `Dbg`.
+    #[inline]
+    pub fn loc_owned(&self) -> Location {
+        self.loc.to_loc()
+    }
+
+    /// Set this operation's [Location].
+    pub fn set_loc(&mut self, loc: Location) {
+        self.loc = CompactLoc::from_loc(loc);
+    }
+
     /// Get type of the idx'th result. Panics on invalid index.
     pub fn get_type(&self, ctx: &Context, idx: usize) -> TypeHandle {
         self.results_slice(ctx)[idx].ty
@@ -1566,8 +1582,10 @@ impl<T: DefUseParticipant + DefTrait> Operand<T> {
             _dummy: PhantomData,
         };
         if !def.get_defnode_ref(ctx).has_use_of(ctx, &r#use) {
-            let loc = user_op.deref(ctx).loc();
-            verify_err!(loc, DefUseVerifyErr::OperandNotUseOfDef)
+            verify_err!(
+                user_op.deref(ctx).loc(),
+                DefUseVerifyErr::OperandNotUseOfDef
+            )
         } else {
             Ok(())
         }
@@ -1621,9 +1639,8 @@ pub fn verify_value_dominance(ir: Ptr<Operation>, ctx: &Context) -> Result<()> {
         for r#use in value.uses_iter(ctx) {
             let user_op = r#use.user_op();
             if !dom_info.value_strictly_dominates_op(ctx, value, user_op) {
-                let loc = user_op.deref(ctx).loc();
                 return walk_break(verify_error!(
-                    loc,
+                    user_op.deref(ctx).loc(),
                     DefUseVerifyErr::UseNotDominatedByDef(value.unique_name(ctx))
                 ));
             }
@@ -1639,13 +1656,15 @@ pub fn verify_value_dominance(ir: Ptr<Operation>, ctx: &Context) -> Result<()> {
     ) -> WalkResult<pliron::result::Error> {
         match ir_node {
             IRNode::Operation(opr) => {
-                for result in opr.deref(ctx).results(ctx) {
+                let results: Vec<_> = opr.deref(ctx).results(ctx).collect();
+                for result in results {
                     check_value_use(ctx, dom_info, result)?;
                 }
                 walk_advance()
             }
             IRNode::BasicBlock(block) => {
-                for arg in block.deref(ctx).arguments(ctx) {
+                let args: Vec<_> = block.deref(ctx).arguments(ctx).collect();
+                for arg in args {
                     check_value_use(ctx, dom_info, arg)?;
                 }
                 walk_advance()
@@ -1735,15 +1754,6 @@ impl Printable for Operation {
     }
 }
 
-impl Located for Operation {
-    fn loc(&self) -> Location {
-        self.loc.to_loc()
-    }
-
-    fn set_loc(&mut self, loc: Location) {
-        self.loc = CompactLoc::from_loc(loc);
-    }
-}
 
 /// Configuration for the [Operation] parser.
 #[derive(Clone)]

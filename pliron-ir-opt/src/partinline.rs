@@ -38,7 +38,6 @@ use pliron::irbuild::cloning::{IrMapping, clone_operation};
 use pliron::irbuild::inserter::OpInsertionPoint;
 use pliron::irbuild::listener::DummyListener;
 use pliron::irbuild::rewriter::{IRRewriter, Rewriter};
-use pliron::location::Located;
 use pliron::op::Op;
 use pliron::operation::Operation;
 use pliron::r#type::{TypeHandle, Typed};
@@ -1773,7 +1772,7 @@ fn rewrite_site(
     }
     let block = call.deref(ctx).get_parent_block().unwrap();
     let region = block.deref(ctx).get_parent_region().unwrap();
-    let loc = call.deref(ctx).loc();
+    let loc = call.deref(ctx).loc_owned();
     let bcount = st.prof_bcount.get(block).copied();
 
     // Split right after `call`: `block` holds stage 0, `callb` holds `call`,

@@ -210,7 +210,7 @@ fn cone_args(
         return false;
     }
     *fuel -= 1;
-    let Some(db) = v.get_defining_block(ctx) else {
+    let Some(db) = v.get_parent_block(ctx) else {
         // No defining block: an entry-block arg or module constant.
         return true;
     };

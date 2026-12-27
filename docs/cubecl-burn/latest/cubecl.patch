@@ -205,19 +205,6 @@ index 18c8bac8e..23b96b7d1 100644
      let params = params.map(|(i, arg)| gen_param(ctx, op, i, arg)).join(", ");
  
      let body = block_to_cpp(ctx, entry_block);
-diff --git a/crates/cubecl-cpp/src/shared/branch.rs b/crates/cubecl-cpp/src/shared/branch.rs
-index 1548d35af..fecadb83d 100644
---- a/crates/cubecl-cpp/src/shared/branch.rs
-+++ b/crates/cubecl-cpp/src/shared/branch.rs
-@@ -70,7 +70,7 @@ fn line_directive<'c>(
-     next_line: Option<(&'c PathBuf, u32)>,
-     out: &mut String,
- ) -> Option<(&'c PathBuf, u32)> {
--    let Some(source) = leaf_line(ctx, op.deref(ctx).loc()) else {
-+    let Some(source) = leaf_line(ctx, &op.deref(ctx).loc()) else {
-         return next_line;
-     };
-     if next_line == Some(source) {
 diff --git a/crates/cubecl-cpp/src/shared/metadata.rs b/crates/cubecl-cpp/src/shared/metadata.rs
 index e34f01b87..11cc6ba79 100644
 --- a/crates/cubecl-cpp/src/shared/metadata.rs
@@ -636,18 +623,9 @@ index 26542de1c..cfb832b76 100644
              ctx,
              |ctx, r#use| op_is_in_func(ctx, func_op, r#use.user_op()),
 diff --git a/crates/cubecl-ir/src/debug.rs b/crates/cubecl-ir/src/debug.rs
-index 7e9c50bc3..5ea6e7ed0 100644
+index 7e9c50bc3..05a21d9b5 100644
 --- a/crates/cubecl-ir/src/debug.rs
 +++ b/crates/cubecl-ir/src/debug.rs
-@@ -28,7 +28,7 @@ use pliron::{
-     combine::stream::position::SourcePosition,
-     context::{Context, Ptr},
-     irbuild::listener::InsertionListener,
--    location::{Location, Source},
-+    location::{Located, Location, Source},
-     operation::Operation,
-     std_deps::path::PathBuf,
- };
 @@ -201,6 +201,7 @@ pub fn leaf_line<'c>(ctx: &'c Context, loc: &Location) -> Option<(&'c PathBuf, u
              src: Source::InMemory,
              ..
@@ -1709,21 +1687,6 @@ index 01d932b10..2017afe1b 100644
              .map(|_| None)
              .collect::<SmallVec<[_; 8]>>();
          self.successor_regions(ctx, &operands)
-diff --git a/crates/cubecl-ir/src/lib.rs b/crates/cubecl-ir/src/lib.rs
-index 298e5f513..655b504fe 100644
---- a/crates/cubecl-ir/src/lib.rs
-+++ b/crates/cubecl-ir/src/lib.rs
-@@ -79,9 +79,9 @@ pub mod prelude {
-             match_rewrite::{MatchRewrite, MatchRewriter},
-             rewriter::{IRRewriter, Rewriter},
-         },
-+        location::Located,
-         op::{Op, op_cast, op_impls},
-         operation::Operation,
--        parsable::StreamLocation,
-         pass::*,
-         result::Result,
-         r#type::{Type, TypeHandle, Typed, TypedHandle, type_cast, type_impls},
 diff --git a/crates/cubecl-ir/src/rewrite.rs b/crates/cubecl-ir/src/rewrite.rs
 index 8b47df5d1..84a0e83e4 100644
 --- a/crates/cubecl-ir/src/rewrite.rs
@@ -1982,7 +1945,7 @@ index 5737e8cf2..3055465ab 100644
  }
  
 diff --git a/crates/cubecl-llvm/src/cpu/f16_evaluation.rs b/crates/cubecl-llvm/src/cpu/f16_evaluation.rs
-index 33e643cff..87688af65 100644
+index 33e643cff..407bd2e12 100644
 --- a/crates/cubecl-llvm/src/cpu/f16_evaluation.rs
 +++ b/crates/cubecl-llvm/src/cpu/f16_evaluation.rs
 @@ -105,7 +105,7 @@ fn is_f16_arithmetic(ctx: &Context, op: Ptr<Operation>) -> bool {
@@ -2019,15 +1982,6 @@ index 33e643cff..87688af65 100644
      let narrowed = CastOp::new(ctx, narrow_ty, wide_result);
      narrowed.get_operation().insert_before(ctx, op);
  
-@@ -164,7 +164,7 @@ fn widen(
-     let cast = CastOp::new(ctx, wide_ty, value);
-     match value.defining_op() {
-         Some(definition) => cast.get_operation().insert_after(ctx, definition),
--        None => match value.get_parent_block(ctx) {
-+        None => match value.get_defining_block(ctx) {
-             Some(block) => cast.get_operation().insert_at_front(block, ctx),
-             None => cast.get_operation().insert_before(ctx, user),
-         },
 @@ -384,7 +384,7 @@ fn hold_in_f32(
  
          for r#use in widening {
@@ -2659,86 +2613,6 @@ index 09b050324..94a5a9ff3 100644
              .collect();
  
          let default_term = terminator(ctx, default_block);
-diff --git a/crates/cubecl-llvm/src/shared/debug_info.rs b/crates/cubecl-llvm/src/shared/debug_info.rs
-index b95a63cc0..951a4ce26 100644
---- a/crates/cubecl-llvm/src/shared/debug_info.rs
-+++ b/crates/cubecl-llvm/src/shared/debug_info.rs
-@@ -4,66 +4,25 @@
- //! each function, and one for each inlined `#[cube]` function.
- 
- use crate::{prelude::*, shared::llvm_module::LlvmModule};
--use cubecl_core::ir::{ContextExt, debug::DebugState, settings::DebugInfo};
--use cubecl_runtime::debug_source::{kernel_source_root, source_md5s};
-+use cubecl_core::ir::settings::DebugInfo;
- use pliron_llvm::{
-     llvm_sys::core::{LLVMContext, LLVMModule},
--    metadata_conversions::to_llvm_ir::{
--        DebugInfoOptions, DwarfEmissionKind, DwarfSourceLanguage, SourceText,
--    },
--    to_llvm_ir::{self, ToLLVMOptions},
-+    to_llvm_ir,
- };
- 
--/// Converts `module` to LLVM IR, with the debug data of `level`.
-+/// Converts `module` to LLVM IR.
- ///
--/// At `Full`, the `DIFile` of each file embeds its source text if `embed_source` is set. NVPTX
--/// must not set it: `ptxas` rejects the `.file` directive with a source text.
--///
--/// The compile directory is the directory that has the relative source files on this computer,
--/// if one does ([`kernel_source_root`]). At `Full`, the file must have the compiled text.
-+/// NOTE (pliron/kernel-jit-latest): vendored `pliron-llvm` sits at 0.19 (`ToLLVMOptions` /
-+/// DWARF debug info conversion from pliron 0.20 is not yet vendored), so `level` and
-+/// `embed_source` are ignored here until `vendor/pliron` rebases onto 0.20.
- pub(crate) fn convert_module(
-     ctx: &Context,
-     llvm_ctx: &LLVMContext,
-     module: ModuleOp,
--    level: DebugInfo,
--    embed_source: bool,
-+    _level: DebugInfo,
-+    _embed_source: bool,
- ) -> pliron::result::Result<LLVMModule> {
--    let debug_info =
--        (level != DebugInfo::None).then(|| debug_info_options(ctx, level, embed_source));
--    to_llvm_ir::convert_module(ctx, llvm_ctx, module, ToLLVMOptions { debug_info })
--}
--
--/// The debug data options of `level`, for [`convert_module`].
--fn debug_info_options(ctx: &Context, level: DebugInfo, embed_source: bool) -> DebugInfoOptions<'_> {
--    let mut options = DebugInfoOptions {
--        emission_kind: match level {
--            DebugInfo::Full => DwarfEmissionKind::Full,
--            _ => DwarfEmissionKind::LineTablesOnly,
--        },
--        language: DwarfSourceLanguage::Rust,
--        producer: "cubecl".to_string(),
--        optimized: true,
--        ..Default::default()
--    };
--    let Some(debug) = ctx.try_aux_ty::<DebugState>() else {
--        return options;
--    };
--    // Only `Full` has the source text, as the macro records it only then.
--    let md5s = source_md5s(debug, level);
--    if let Some(root) = kernel_source_root(debug, &md5s) {
--        options.directory = root;
--    }
--    if embed_source && !md5s.is_empty() {
--        for (path, text) in debug.sources() {
--            let md5 = md5s[path.as_str()].to_string();
--            options
--                .source_text
--                .insert(path.clone(), SourceText { text, md5 });
--        }
--        // LLVM writes the source text into the object only with DWARF 5.
--        options.dwarf_version = 5;
--    }
--    options
-+    to_llvm_ir::convert_module(ctx, llvm_ctx, module)
- }
- 
- /// Runs LLVM's verifier on the debug data of `module`, in a debug build of cubecl only. The test
 diff --git a/crates/cubecl-llvm/src/shared/intrinsic.rs b/crates/cubecl-llvm/src/shared/intrinsic.rs
 index 4597777d9..47b8082c5 100644
 --- a/crates/cubecl-llvm/src/shared/intrinsic.rs
@@ -3927,18 +3801,9 @@ index 42e160976..2f4c3151f 100644
  
  pub fn would_op_be_trivially_dead(ctx: &Context, op: Ptr<Operation>) -> bool {
 diff --git a/crates/cubecl-opt/src/passes/mem2reg.rs b/crates/cubecl-opt/src/passes/mem2reg.rs
-index 49e5e9b26..187dc8ff8 100644
+index 49e5e9b26..d4ac08a55 100644
 --- a/crates/cubecl-opt/src/passes/mem2reg.rs
 +++ b/crates/cubecl-opt/src/passes/mem2reg.rs
-@@ -280,7 +280,7 @@ impl<'a> AllocPromoter<'a> {
-             return Ok(default_val);
-         }
-         let mut rewriter = IRRewriter::<DummyListener>::default();
--        let block = self.alloc.ptr.get_parent_block(ctx);
-+        let block = self.alloc.ptr.get_defining_block(ctx);
-         rewriter.set_insertion_point_to_block_start(block.expect("Should have parent"));
-         let value = self
-             .allocator
 @@ -426,7 +426,7 @@ impl<'a> AllocPromoter<'a> {
          while let Some((block, mut reaching_def)) = dfs_stack.pop_back() {
              if self.info.merge_points.contains(&block) {
@@ -3957,33 +3822,6 @@ index 49e5e9b26..187dc8ff8 100644
              if !arg.is_used(ctx) {
                  merge_point_args_unused.insert(arg);
              } else {
-@@ -508,7 +508,7 @@ impl<'a> AllocPromoter<'a> {
-         }
- 
-         while let Some(arg) = merge_point_args_to_process.pop() {
--            let merge_point = arg.get_parent_block(ctx).unwrap();
-+            let merge_point = arg.get_defining_block(ctx).unwrap();
- 
-             for r#use in merge_point.uses(ctx) {
-                 let user_block = r#use.user_op().deref(ctx).get_parent_block().unwrap();
-@@ -535,7 +535,7 @@ impl<'a> AllocPromoter<'a> {
-         }
- 
-         for arg in merge_point_args_unused {
--            let merge_point = arg.get_parent_block(ctx).unwrap();
-+            let merge_point = arg.get_defining_block(ctx).unwrap();
-             let num_args = merge_point.deref(ctx).get_num_arguments();
-             BasicBlock::remove_argument(merge_point, ctx, num_args - 1);
-         }
-@@ -576,7 +576,7 @@ fn get_or_create_default_value(
-         return Ok(default_val);
-     }
-     let mut rewriter = IRRewriter::<DummyListener>::default();
--    let block = alloc.ptr.get_parent_block(ctx);
-+    let block = alloc.ptr.get_defining_block(ctx);
-     rewriter.set_insertion_point_to_block_start(block.expect("Should have parent"));
-     let value = allocator.default_value(ctx, &mut rewriter, alloc)?;
-     *default_value = Some(value);
 diff --git a/crates/cubecl-opt/src/passes/pre.rs b/crates/cubecl-opt/src/passes/pre.rs
 index 51876b17d..3f64d6217 100644
 --- a/crates/cubecl-opt/src/passes/pre.rs

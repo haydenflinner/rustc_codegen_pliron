@@ -165,7 +165,7 @@ fn frame_local(ctx: &Context, mut p: Value, depth: usize) -> bool {
             Some(d) if Operation::is_op::<GetElementPtrOp>(d, ctx) => p = d.deref(ctx).get_operand(ctx, 0),
             Some(_) => return false,
             None => {
-                let (Some(b), Ok(i)) = (p.get_defining_block(ctx), p.try_find_index(ctx)) else {
+                let (Some(b), Ok(i)) = (p.get_parent_block(ctx), p.try_find_index(ctx)) else {
                     return false;
                 };
                 // A parameter of the function is the caller's memory.
@@ -439,7 +439,7 @@ pub fn region_of(
             // set that holds a path from the entry to each of its blocks;
             // check it anyway.
             for v in op.deref(ctx).operands(ctx) {
-                if let Some(db) = v.get_defining_block(ctx)
+                if let Some(db) = v.get_parent_block(ctx)
                     && inside.contains(&db)
                     && !good.contains(&db)
                 {

@@ -14,20 +14,24 @@ use crate::{
     graph::walkers::interruptible::{WalkResult, walk_advance, walk_break},
     identifier::Identifier,
     linked_list::ContainsLinkedList,
-    location::{Located, Location},
-    op::{Op, op_cast},
-    operation::Operation,
-    printable::Printable,
+    location::Location,
+    op::{Op, op_cast, op_impls},
+    operation::{OpDbg, Operation},
+    printable::{self, Printable},
     region::Region,
     result::{AnyError, Result},
     symbol_table::{SymbolTableCollection, walk_symbol_table},
     r#type::{Type, TypeHandle, TypeInterfaceMarker, Typed, type_impls},
-    utils::{const_bound_n::LessThanN, table::HMap},
-    value::Value,
+    utils::{
+        const_bound_n::LessThanN,
+        table::{HMap, HSet},
+    },
+    value::{DefiningEntity, Use, Value},
     verify_err, verify_error,
 };
 use alloc::{
     string::{String, ToString},
+    vec,
     vec::Vec,
 };
 use core::ops::Range;
@@ -76,6 +80,9 @@ pub trait BranchOpInterface: IsTerminatorInterface {
     ///  - The operand range it returns is contained in `0..Operation::get_num_operands()`.
     ///
     /// Typically, an impl will include a call to `<Self as OperandSegmentInterface>::verify`.
+    ///
+    /// This exists so that `<Self as BranchOpInterface>::verify` can safely
+    /// call [Self::successor_operand_range] and use its results without a panic.
     fn verify_successor_operand_layout(&self, ctx: &Context) -> Result<()>;
 
     /// Return the index range of operands forwarded to successor `succ_idx`.
@@ -203,6 +210,437 @@ pub trait OneSuccInterface: BranchOpInterface {
         let op = op.get_operation().deref(ctx);
         if op.get_num_successors() != 1 {
             return verify_err!(op.loc(), NSuccsVerifyErr(1, op.get_num_successors()));
+        }
+        Ok(())
+    }
+}
+
+/// The source of a control-flow edge of a [RegionBranchOpInterface] op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RegionBranchPoint {
+    /// The op itself, when control reaches it.
+    Parent,
+    /// A terminator in one of the regions of the op.
+    Terminator(Ptr<Operation>),
+}
+
+/// The target of a control-flow edge of a [RegionBranchOpInterface] op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RegionSuccessor {
+    /// The entry block of this region. Its arguments receive values.
+    Region(Ptr<Region>),
+    /// Control continues after the region branch op. Its results receive values.
+    After,
+}
+
+/// A control-flow edge of a [RegionBranchOpInterface] op.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RegionEdge {
+    /// The source of the edge.
+    pub from: RegionBranchPoint,
+    /// The target of the edge.
+    pub to: RegionSuccessor,
+    /// Operands (of the operation at [Self::from]) that flow on this edge,
+    /// each paired with the value that receives it (its receiver).
+    ///
+    /// The receiver is:
+    ///   - an entry block argument of the [Self::to] region, or
+    ///   - a result of the [Self::to] op.
+    pub flows: Vec<(Use<Value>, Value)>,
+    /// Operands that can be read on this edge, before control reaches [Self::to].
+    /// Each operand belongs to either:
+    /// - the operation at [Self::from], or
+    /// - the [RegionBranchOpInterface] op.
+    pub reads: Vec<Use<Value>>,
+}
+
+/// Prints `parent`, or the terminator op (with its regions elided).
+impl Printable for RegionBranchPoint {
+    fn fmt(
+        &self,
+        ctx: &Context,
+        _state: &printable::State,
+        f: &mut core::fmt::Formatter<'_>,
+    ) -> core::fmt::Result {
+        match self {
+            RegionBranchPoint::Parent => write!(f, "parent"),
+            RegionBranchPoint::Terminator(terminator) => write!(
+                f,
+                "{}",
+                OpDbg {
+                    op: *terminator,
+                    ctx
+                }
+            ),
+        }
+    }
+}
+
+/// Prints `region <index>` (the index in the region branch op), or `after`.
+impl Printable for RegionSuccessor {
+    fn fmt(
+        &self,
+        ctx: &Context,
+        _state: &printable::State,
+        f: &mut core::fmt::Formatter<'_>,
+    ) -> core::fmt::Result {
+        match self {
+            RegionSuccessor::Region(region) => {
+                write!(f, "region {}", region.deref(ctx).find_index_in_parent(ctx))
+            }
+            RegionSuccessor::After => write!(f, "after"),
+        }
+    }
+}
+
+/// Prints `<from> -> <to>: [<operand> -> <receiver>, ...], reads: [<operand>, ...]`.
+impl Printable for RegionEdge {
+    fn fmt(
+        &self,
+        ctx: &Context,
+        state: &printable::State,
+        f: &mut core::fmt::Formatter<'_>,
+    ) -> core::fmt::Result {
+        write!(
+            f,
+            "{} -> {}: [",
+            self.from.print(ctx, state),
+            self.to.print(ctx, state)
+        )?;
+        for (i, (operand, receiver)) in self.flows.iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            write!(
+                f,
+                "{} -> {}",
+                operand.get_def(ctx).print(ctx, state),
+                receiver.print(ctx, state)
+            )?;
+        }
+        write!(f, "], reads: [")?;
+        for (i, operand) in self.reads.iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{}", operand.get_def(ctx).print(ctx, state))?;
+        }
+        write!(f, "]")
+    }
+}
+
+#[derive(Error, Debug)]
+pub enum RegionBranchOpInterfaceVerifyErr {
+    #[error("region_edges must only target regions of the op itself")]
+    ForeignRegionSuccessor,
+    #[error("region_edges must only start at terminators in the regions of the op itself")]
+    InvalidTerminator,
+    #[error(
+        "region_edges must only use operands of the operation at the edge's source as flow operands"
+    )]
+    OperandNotAtBranchPoint,
+    #[error("region_edges must only use entry block arguments of the target region as receivers")]
+    ReceiverNotRegionArgument,
+    #[error("region_edges must only use results of the target op as receivers")]
+    ReceiverNotResult,
+    #[error("region_edges must not pass two operands of an edge to the same receiver")]
+    DuplicateReceiver,
+    #[error(
+        "region_edges must pass operands to receivers of the same type, but {operand} flows into {receiver}"
+    )]
+    FlowTypeMismatch { operand: String, receiver: String },
+    #[error(
+        "region_edges must only list operands of the op itself, or of the operation at the edge's source, as reads"
+    )]
+    ReadNotOpOrSourceOperand,
+    #[error("region_edges must pass operands to the same receivers on all edges into a successor")]
+    ReceiverSetMismatch,
+}
+
+/// An [Op] whose regions are entered and exited through known control-flow edges,
+/// with known values passed along each edge.
+///
+/// This is a simpler form of MLIR's [RegionBranchOpInterface].
+///
+/// - [Self::region_edges] lists all control-flow edges of the op:
+///   into, out of, and between its regions.
+/// - An edge
+///   - pairs operands of its source (this op, or a terminator in its regions)
+///     with their receiver values ([RegionEdge::flows]). The types must match.
+///   - lists operands (of this op, or of its source) that can be read
+///     ([RegionEdge::reads]) when control takes the edge.
+/// - All edges into the same successor have the same receivers.
+///
+/// No assumption can be made about the value of an entry block argument or a result
+/// that is not the receiver of any [RegionEdge::flows]. Analyses must treat such
+/// values as ⊥ (the safe bottom value of a meet semi-lattice).
+///
+/// [RegionBranchOpInterface]: https://github.com/llvm/llvm-project/blob/ea7d852a70e8/mlir/include/mlir/Interfaces/ControlFlowInterfaces.td
+#[op_interface]
+pub trait RegionBranchOpInterface {
+    /// Verify that [Self::region_edges] does not panic.
+    /// For example, verify the regions, terminators and operand counts that it reads.
+    ///
+    /// This exists so that `<Self as RegionBranchOpInterface>::verify` can call
+    /// this method and use its result without a panic.
+    fn verify_region_edges_layout(&self, ctx: &Context) -> Result<()>;
+
+    /// Get all possible [RegionEdge]s of this op.
+    fn region_edges(&self, ctx: &Context) -> Vec<RegionEdge>;
+
+    /// Get the edges that start at `point`.
+    fn edges_from(&self, ctx: &Context, point: RegionBranchPoint) -> Vec<RegionEdge> {
+        self.region_edges(ctx)
+            .into_iter()
+            .filter(|edge| edge.from == point)
+            .collect()
+    }
+
+    /// Get the edges that end at `successor`.
+    fn edges_to(&self, ctx: &Context, successor: RegionSuccessor) -> Vec<RegionEdge> {
+        self.region_edges(ctx)
+            .into_iter()
+            .filter(|edge| edge.to == successor)
+            .collect()
+    }
+
+    /// Get the operands that are read on edges from `point`.
+    fn operands_read_from(&self, ctx: &Context, point: RegionBranchPoint) -> Vec<Use<Value>> {
+        let mut reads = Vec::new();
+        for operand in self
+            .edges_from(ctx, point)
+            .into_iter()
+            .flat_map(|edge| edge.reads)
+        {
+            if !reads.contains(&operand) {
+                reads.push(operand);
+            }
+        }
+        reads
+    }
+
+    /// Get the operands that are read on edges to `successor`.
+    fn operands_read_to(&self, ctx: &Context, successor: RegionSuccessor) -> Vec<Use<Value>> {
+        let mut reads = Vec::new();
+        for operand in self
+            .edges_to(ctx, successor)
+            .into_iter()
+            .flat_map(|edge| edge.reads)
+        {
+            if !reads.contains(&operand) {
+                reads.push(operand);
+            }
+        }
+        reads
+    }
+
+    /// Get the operands that are read on edges from terminators in `region`.
+    fn operands_read_from_region(&self, ctx: &Context, region: Ptr<Region>) -> Vec<Use<Value>> {
+        let mut reads = Vec::new();
+        for edge in self.region_edges(ctx) {
+            let RegionBranchPoint::Terminator(terminator) = edge.from else {
+                continue;
+            };
+            if terminator.deref(ctx).get_parent_region(ctx) != Some(region) {
+                continue;
+            }
+            for operand in edge.reads {
+                if !reads.contains(&operand) {
+                    reads.push(operand);
+                }
+            }
+        }
+        reads
+    }
+
+    /// Get the [flows](RegionEdge::flows) of all edges, as `(operand, receiver)` pairs.
+    fn region_flows(&self, ctx: &Context) -> Vec<(Use<Value>, Value)> {
+        self.region_edges(ctx)
+            .into_iter()
+            .flat_map(|edge| edge.flows)
+            .collect()
+    }
+
+    /// Get the receivers in `successor`, each once.
+    fn successor_receivers(&self, ctx: &Context, successor: RegionSuccessor) -> Vec<Value> {
+        let mut receivers = Vec::new();
+        for (_, receiver) in self
+            .edges_to(ctx, successor)
+            .into_iter()
+            .flat_map(|edge| edge.flows)
+        {
+            if !receivers.contains(&receiver) {
+                receivers.push(receiver);
+            }
+        }
+        receivers
+    }
+
+    /// Get the operands that [flow](RegionEdge::flows) into `receiver`.
+    fn incoming_operands(&self, ctx: &Context, receiver: Value) -> Vec<Use<Value>> {
+        self.region_flows(ctx)
+            .into_iter()
+            .filter_map(|(operand, to)| (to == receiver).then_some(operand))
+            .collect()
+    }
+
+    /// Get the regions that the terminators of `region` branch to.
+    fn successor_regions(&self, ctx: &Context, region: Ptr<Region>) -> Vec<Ptr<Region>> {
+        let mut successors = Vec::new();
+        for edge in self.region_edges(ctx) {
+            let (RegionBranchPoint::Terminator(terminator), RegionSuccessor::Region(target)) =
+                (edge.from, edge.to)
+            else {
+                continue;
+            };
+            if terminator.deref(ctx).get_parent_region(ctx) == Some(region)
+                && !successors.contains(&target)
+            {
+                successors.push(target);
+            }
+        }
+        successors
+    }
+
+    /// Get the regions reachable from `region` through one or more edges between regions.
+    /// `region` itself is included only if it is on a cycle.
+    fn reachable_regions(&self, ctx: &Context, region: Ptr<Region>) -> Vec<Ptr<Region>> {
+        let mut reachable: Vec<Ptr<Region>> = Vec::new();
+        let mut worklist = vec![region];
+        while let Some(source) = worklist.pop() {
+            for target in self.successor_regions(ctx, source) {
+                if !reachable.contains(&target) {
+                    reachable.push(target);
+                    worklist.push(target);
+                }
+            }
+        }
+        reachable
+    }
+
+    /// Is `region` reachable from itself (for example, a loop body)?
+    fn is_repetitive_region(&self, ctx: &Context, region: Ptr<Region>) -> bool {
+        self.reachable_regions(ctx, region).contains(&region)
+    }
+
+    fn verify(op: &dyn Op, ctx: &Context) -> Result<()>
+    where
+        Self: Sized,
+    {
+        let this = op.get_operation();
+        let loc = op.loc(ctx);
+        let self_op = op_cast::<dyn RegionBranchOpInterface>(op)
+            .expect("Op must implement RegionBranchOpInterface");
+        self_op.verify_region_edges_layout(ctx)?;
+        let mut successor_receivers: Vec<(RegionSuccessor, HSet<Value>)> = Vec::new();
+        for edge in self_op.region_edges(ctx) {
+            let receivers: HSet<Value> = edge.flows.iter().map(|(_, receiver)| *receiver).collect();
+            match successor_receivers
+                .iter()
+                .find(|(successor, _)| *successor == edge.to)
+            {
+                Some((_, first)) => {
+                    // We've already seen this region successor. The receivers must match.
+                    if *first != receivers {
+                        return verify_err!(
+                            loc,
+                            RegionBranchOpInterfaceVerifyErr::ReceiverSetMismatch
+                        );
+                    }
+                }
+                // We're seeing this region successor for the first time.
+                None => successor_receivers.push((edge.to, receivers)),
+            }
+            // The operation at the source of this edge.
+            let source = match edge.from {
+                RegionBranchPoint::Parent => this,
+                RegionBranchPoint::Terminator(terminator) => {
+                    let terminator_op = Operation::get_op_dyn(terminator, ctx);
+                    if terminator.deref(ctx).get_parent_op(ctx) != Some(this)
+                        || !op_impls::<dyn IsTerminatorInterface>(terminator_op.as_ref())
+                    {
+                        return verify_err!(
+                            loc,
+                            RegionBranchOpInterfaceVerifyErr::InvalidTerminator
+                        );
+                    }
+                    terminator
+                }
+            };
+            // The read operands must belong to the source or to this op.
+            if edge
+                .reads
+                .iter()
+                .any(|operand| operand.user_op() != this && operand.user_op() != source)
+            {
+                return verify_err!(
+                    loc,
+                    RegionBranchOpInterfaceVerifyErr::ReadNotOpOrSourceOperand
+                );
+            }
+            if let RegionSuccessor::Region(region) = edge.to
+                && region.deref(ctx).get_parent_op() != this
+            {
+                return verify_err!(
+                    loc,
+                    RegionBranchOpInterfaceVerifyErr::ForeignRegionSuccessor
+                );
+            }
+            let mut receivers = Vec::new();
+            for (operand, receiver) in &edge.flows {
+                // The flow operands must belong to the source.
+                if operand.user_op() != source {
+                    return verify_err!(
+                        loc,
+                        RegionBranchOpInterfaceVerifyErr::OperandNotAtBranchPoint
+                    );
+                }
+                match (edge.to, receiver.defining_entity()) {
+                    (RegionSuccessor::Region(region), DefiningEntity::Block(block)) => {
+                        if region.deref(ctx).get_entry_block() != Some(block) {
+                            return verify_err!(
+                                loc,
+                                RegionBranchOpInterfaceVerifyErr::ReceiverNotRegionArgument
+                            );
+                        }
+                    }
+                    (RegionSuccessor::Region(_), DefiningEntity::Op(_)) => {
+                        return verify_err!(
+                            loc,
+                            RegionBranchOpInterfaceVerifyErr::ReceiverNotRegionArgument
+                        );
+                    }
+                    (RegionSuccessor::After, DefiningEntity::Op(def_op)) => {
+                        if def_op != this {
+                            return verify_err!(
+                                loc,
+                                RegionBranchOpInterfaceVerifyErr::ReceiverNotResult
+                            );
+                        }
+                    }
+                    (RegionSuccessor::After, DefiningEntity::Block(_)) => {
+                        return verify_err!(
+                            loc,
+                            RegionBranchOpInterfaceVerifyErr::ReceiverNotResult
+                        );
+                    }
+                }
+                if receivers.contains(receiver) {
+                    return verify_err!(loc, RegionBranchOpInterfaceVerifyErr::DuplicateReceiver);
+                }
+                receivers.push(*receiver);
+                let operand_ty = operand.get_def(ctx).get_type(ctx);
+                let receiver_ty = receiver.get_type(ctx);
+                if operand_ty != receiver_ty {
+                    return verify_err!(
+                        loc,
+                        RegionBranchOpInterfaceVerifyErr::FlowTypeMismatch {
+                            operand: operand_ty.disp(ctx).to_string(),
+                            receiver: receiver_ty.disp(ctx).to_string(),
+                        }
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -665,7 +1103,7 @@ pub enum SymbolTableInterfaceErr {
 pub trait SymbolTableInterface: SingleBlockRegionInterface + OneRegionInterface {
     /// Lookup a symbol in this symbol table op. Linear search.
     fn lookup(&self, ctx: &Context, sym: &Identifier) -> Option<Ptr<Operation>> {
-        for op in self.get_body(ctx, 0).deref(ctx).iter(ctx) {
+        for op in self.get_body(ctx, 0).iter(ctx) {
             if let Some(sym_op) =
                 op_cast::<dyn SymbolOpInterface>(Operation::get_op_dyn(op, ctx).as_ref())
                 && &sym_op.get_symbol_name(ctx) == sym
@@ -683,18 +1121,18 @@ pub trait SymbolTableInterface: SingleBlockRegionInterface + OneRegionInterface 
         let op = op_cast::<dyn SymbolTableInterface>(op).unwrap();
 
         // Check that every symbol is defined only once.
-        let mut seen = HMap::<Identifier, Location>::default();
+        let mut seen = HMap::<Identifier, Ptr<Operation>>::default();
         let table_ops_block = op.get_body(ctx, 0);
-        for op in table_ops_block.deref(ctx).iter(ctx) {
+        for op in table_ops_block.iter(ctx) {
             if let Some(sym_op) =
                 op_cast::<dyn SymbolOpInterface>(Operation::get_op_dyn(op, ctx).as_ref())
             {
                 let sym = sym_op.get_symbol_name(ctx);
-                if let Some(prev_loc) = seen.insert(sym.clone(), op.deref(ctx).loc()) {
+                if let Some(prev_op) = seen.insert(sym.clone(), op) {
                     return verify_err!(
                         op.deref(ctx).loc(),
                         verify_error!(
-                            prev_loc,
+                            prev_op.deref(ctx).loc(),
                             SymbolTableInterfaceErr::SymbolRedefined(sym.to_string())
                         )
                     );
@@ -1227,7 +1665,7 @@ fn resolve_index_range(m: u32, n: i32, len: usize) -> IndexRange {
 ///     Gets the index of that entity, and its type.
 fn verify_index_range_types<E1: AnyError, E2: AnyError>(
     ctx: &Context,
-    loc: Location,
+    loc: &Location,
     entities: impl Iterator<Item = Value> + Clone,
     range: (u32, i32),
     check: impl Fn(&dyn Type) -> bool,

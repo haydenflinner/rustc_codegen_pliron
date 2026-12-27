@@ -36,7 +36,6 @@ use pliron::irbuild::inserter::OpInsertionPoint;
 use pliron::irbuild::listener::DummyListener;
 use pliron::irbuild::rewriter::{IRRewriter, Rewriter};
 use pliron::linked_list::ContainsLinkedList;
-use pliron::location::Located;
 use pliron::op::Op;
 use pliron::operation::Operation;
 use pliron::r#type::{TypeHandle, Typed, TypedHandle};
@@ -133,7 +132,7 @@ pub(crate) fn record_call(
     let fty = FuncType::get(ctx, void, vec![ptr_t, ptr_t], false);
     let id = crate::pgo::ident(st, ICALL_SYM);
     let c = CallOp::new(ctx, CallOpCallable::Direct(id), fty, vec![site, target]).get_operation();
-    let loc = op.deref(ctx).loc();
+    let loc = op.deref(ctx).loc_owned();
     c.deref_mut(ctx).set_loc(loc);
     c.insert_before(ctx, op);
     st.calls.insert(c, plain_call(fty.into(), ICALL_SYM));
@@ -334,7 +333,7 @@ fn guard(
 ) {
     let block = op.deref(ctx).get_parent_block().unwrap();
     let region = block.deref(ctx).get_parent_region().unwrap();
-    let loc = op.deref(ctx).loc();
+    let loc = op.deref(ctx).loc_owned();
     let args = Operation::get_op::<CallOp>(op, ctx).unwrap().args(ctx);
     let res = (op.deref(ctx).get_num_results() > 0).then(|| op.deref(ctx).get_result(ctx, 0));
     let unwind = st.invokes.get(op).copied();

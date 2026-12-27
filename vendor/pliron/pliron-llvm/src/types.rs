@@ -18,7 +18,6 @@ use pliron::{
         parsers::{delimited_list_parser, location, spaced, type_parser},
         printers::{enclosed, list_with_sep},
     },
-    location::Located,
     parsable::{IntoParseResult, Parsable, ParseResult, StateStream},
     printable::{self, ListSeparator, Printable},
     result::Result,
@@ -260,7 +259,7 @@ impl Printable for StructType {
                 list_with_sep(fields, ListSeparator::CharSpace(',')),
             )
             .fmt(ctx, state, f)?;
-            write!(f, " : {}", layout.disp(ctx))?;
+            write!(f, " : {}", layout.print(ctx, state))?;
         }
 
         // Done processing this struct. Remove it from the stack.

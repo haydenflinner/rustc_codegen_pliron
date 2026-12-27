@@ -25,7 +25,6 @@ use pliron::builtin::op_interfaces::{CallOpCallable, CallOpInterface};
 use pliron::context::{Context, Ptr};
 use pliron::identifier::Identifier;
 use pliron::linked_list::ContainsLinkedList;
-use pliron::location::Located;
 use pliron::op::Op;
 use pliron::operation::Operation;
 use pliron::r#type::{TypeHandle, Typed, TypedHandle};
@@ -794,7 +793,7 @@ fn make_write_call(
         vec![output, data, len],
     )
     .get_operation();
-    let loc = before.deref(ctx).loc();
+    let loc = before.deref(ctx).loc_owned();
     nc.deref_mut(ctx).set_loc(loc);
     nc.insert_before(ctx, before);
     st.calls
@@ -1007,7 +1006,7 @@ fn replace_indirect_call(
     let fl = LoadOp::new(ctx, fn_slot, ptr_ty);
     fl.set_alignment(ctx, st.target.ptr_bytes() as u32);
     let flop = fl.get_operation();
-    let loc = call.deref(ctx).loc();
+    let loc = call.deref(ctx).loc_owned();
     flop.deref_mut(ctx).set_loc(loc.clone());
     flop.insert_before(ctx, call);
     let fn_ptr = flop.deref(ctx).get_result(ctx, 0);

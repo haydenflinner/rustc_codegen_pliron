@@ -30,7 +30,6 @@ use pliron_llvm::ops::{
     UnreachableOp,
 };
 use pliron_llvm::types::FuncType;
-use pliron::location::Located;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::has_body;

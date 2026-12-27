@@ -27,10 +27,10 @@ use crate::{
         printers::{iter_with_sep, iter_with_sep_by},
     },
     linked_list::{ContainsLinkedList, LinkedList, private},
-    location::{CompactLoc, Located, Location},
+    location::{CompactLoc, Location},
     op::op_impls,
     operation::{DefUseVerifyErr, OpDbg, Operation, OperationParserConfig},
-    parsable::{self, IntoParseResult, Parsable, ParseResult},
+    parsable::{self, IntoParseResult, Parsable, ParseResult, StreamLocation},
     printable::{self, ListSeparator, Printable, indented_nl},
     region::Region,
     result::Result,
@@ -319,6 +319,28 @@ impl BasicBlock {
         self.label = label;
     }
 
+    /// Get a reference to this block's [Location].
+    pub fn loc(&self) -> &Location {
+        self.loc.as_ref()
+    }
+
+    /// PLIRON: owned copy of this block's [Location] without promoting an inline `Dbg`.
+    #[inline]
+    pub fn loc_owned(&self) -> Location {
+        self.loc.to_loc()
+    }
+
+    /// Set this block's [Location].
+    pub fn set_loc(&mut self, loc: Location) {
+        self.loc = CompactLoc::from_loc(loc);
+    }
+
+    /// PLIRON: the `Location::Dbg` index (0 when none), without allocating.
+    #[inline]
+    pub fn dbg_loc(&self) -> u32 {
+        self.loc.dbg()
+    }
+
     /// Get parent region.
     pub fn get_parent_region(&self) -> Option<Ptr<Region>> {
         self.region_links.parent_region
@@ -469,14 +491,15 @@ impl BasicBlock {
             ptr.deref(ctx).unique_name(ctx),
             ptr.preds(ctx).first().unwrap().deref(ctx).unique_name(ctx)
         );
-        if let Some(arg) = ptr.deref(ctx).arguments(ctx).find(|arg| arg.is_used(ctx)) {
+        let used_arg = ptr.deref(ctx).arguments(ctx).find(|arg| arg.is_used(ctx));
+        if let Some(arg) = used_arg {
             panic!(
                 "Attempting to erase block {} whose argument {} has use outside the block",
                 ptr.deref(ctx).unique_name(ctx),
                 arg.unique_name(ctx)
             );
         }
-        if let Some(op) = ptr.deref(ctx).iter(ctx).find(|op| op.deref(ctx).has_use(ctx)) {
+        if let Some(op) = ptr.iter(ctx).find(|op| op.deref(ctx).has_use(ctx)) {
             panic!(
                 "Attempting to erase block {} which contains {} with use outside the block",
                 ptr.deref(ctx).unique_name(ctx),
@@ -507,15 +530,6 @@ impl BasicBlock {
     }
 }
 
-impl Located for BasicBlock {
-    fn loc(&self) -> Location {
-        self.loc.to_loc()
-    }
-
-    fn set_loc(&mut self, loc: Location) {
-        self.loc = CompactLoc::from_loc(loc);
-    }
-}
 
 impl private::ContainsLinkedList<Operation> for BasicBlock {
     fn set_head(&mut self, head: Option<Ptr<Operation>>) {

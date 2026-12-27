@@ -19,10 +19,10 @@ use pliron::{
     identifier::Identifier,
     init_env_logger_for_tests, input_err,
     irfmt::parsers::{attr_parser, process_parsed_ssa_defs},
-    location::{Located, Location},
+    location::Location,
     op::{Op, OpObj, verify_op},
     operation::Operation,
-    parsable::{IntoParseResult, Parsable, ParseResult, StateStream},
+    parsable::{IntoParseResult, Parsable, ParseResult, StateStream, StreamLocation},
     printable::{self, Printable},
     result::Result,
     utils::apint::APInt,
@@ -46,7 +46,7 @@ impl ReturnOp {
             vec![],
             0,
         );
-        ReturnOp { op }
+        Self { op }
     }
 }
 
@@ -77,7 +77,7 @@ impl ConstantOp {
             .attributes()
             .0
             .insert(constant_op::ATTR_KEY_VALUE.clone(), Box::new(int_attr));
-        ConstantOp { op }
+        Self { op }
     }
 
     pub fn get_value(&self, ctx: &Context) -> AttrObj {

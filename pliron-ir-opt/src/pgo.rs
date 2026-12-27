@@ -16,7 +16,6 @@ use std::hash::Hasher;
 use cranelift_module::Linkage;
 use pliron::basic_block::BasicBlock;
 use pliron::builtin::op_interfaces::{CallOpCallable, SingleBlockRegionInterface};
-use pliron::location::Located;
 use pliron_llvm::op_interfaces::CastOpInterface;
 use pliron::builtin::ops::ModuleOp;
 use pliron::builtin::types::{IntegerType, Signedness};
@@ -146,7 +145,7 @@ pub(crate) fn record_memop(
         len
     } else {
         let z = pliron_llvm::ops::ZExtOp::new(ctx, len, i64t).get_operation();
-        let loc = op.deref(ctx).loc();
+        let loc = op.deref(ctx).loc_owned();
         z.deref_mut(ctx).set_loc(loc);
         z.insert_before(ctx, op);
         z.deref(ctx).get_result(ctx, 0)
@@ -160,7 +159,7 @@ pub(crate) fn record_memop(
         vec![site, len64],
     )
     .get_operation();
-    let loc = op.deref(ctx).loc();
+    let loc = op.deref(ctx).loc_owned();
     c.deref_mut(ctx).set_loc(loc);
     c.insert_before(ctx, op);
     st.calls.insert(

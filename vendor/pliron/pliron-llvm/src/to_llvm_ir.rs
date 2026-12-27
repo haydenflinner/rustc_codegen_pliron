@@ -30,7 +30,7 @@ use pliron::{
     identifier::Identifier,
     input_err, input_err_noloc, input_error, input_error_noloc,
     linked_list::ContainsLinkedList,
-    location::{Located, Location},
+    location::Location,
     op::{Op, op_cast},
     operation::Operation,
     printable::Printable,
@@ -81,13 +81,14 @@ use crate::{
         llvm_half_type_in_context, llvm_int_type_in_context, llvm_is_a, llvm_lookup_intrinsic_id,
         llvm_pointer_type_in_context, llvm_position_builder_at_end, llvm_replace_all_uses_with,
         llvm_scalable_vector_type, llvm_set_alignment, llvm_set_atomic_sync_scope_id,
-        llvm_set_fast_math_flags, llvm_set_global_constant, llvm_set_initializer, llvm_set_linkage,
-        llvm_set_nneg, llvm_set_ordering, llvm_set_volatile, llvm_struct_create_named,
-        llvm_struct_set_body, llvm_struct_type_in_context, llvm_type_of, llvm_vector_type,
-        llvm_void_type_in_context,
+        llvm_set_current_debug_location2, llvm_set_fast_math_flags, llvm_set_global_constant,
+        llvm_set_initializer, llvm_set_linkage, llvm_set_nneg, llvm_set_ordering,
+        llvm_set_volatile, llvm_struct_create_named, llvm_struct_set_body,
+        llvm_struct_type_in_context, llvm_type_of, llvm_vector_type, llvm_void_type_in_context,
     },
     metadata_conversions::to_llvm_ir::{
-        MdConversionContext, convert_md_attachments, convert_module_metadata,
+        DebugInfoOptions, MdConversionContext, begin_function_debug_info, convert_md_attachments,
+        convert_module_metadata, finish_debug_info, set_debug_location,
     },
     op_interfaces::{
         AlignableOpInterface, FastMathFlags, IsDeclaration, LlvmSymbolName, NNegFlag,
@@ -136,15 +137,19 @@ pub struct ConversionContext<'a> {
     // Mapping from pliron types to LLVM types.
     pub(crate) types: TypeConversionContext,
     // The active LLVM builder.
-    builder: LLVMBuilder,
+    pub(crate) builder: LLVMBuilder,
     // Scratch builder in a scratch function for attempting to evaluate constants.
     scratch_builder: LLVMBuilder,
     // State for converting the module's metadata.
-    pub(crate) md: MdConversionContext,
+    pub(crate) md: MdConversionContext<'a>,
 }
 
 impl<'a> ConversionContext<'a> {
-    pub fn new(llvm_ctx: &'a LLVMContext, cur_llvm_module: &'a LLVMModule) -> Self {
+    pub fn new(
+        llvm_ctx: &'a LLVMContext,
+        cur_llvm_module: &'a LLVMModule,
+        options: ToLLVMOptions<'a>,
+    ) -> Self {
         Self {
             cur_llvm_module,
             value_map: HMap::default(),
@@ -156,7 +161,7 @@ impl<'a> ConversionContext<'a> {
             types: TypeConversionContext::default(),
             builder: LLVMBuilder::new(llvm_ctx),
             scratch_builder: LLVMBuilder::new(llvm_ctx),
-            md: MdConversionContext::default(),
+            md: MdConversionContext::new(cur_llvm_module, options.debug_info),
         }
     }
 
@@ -164,6 +169,7 @@ impl<'a> ConversionContext<'a> {
         self.value_map.clear();
         self.block_map.clear();
         llvm_clear_insertion_position(&self.builder);
+        llvm_set_current_debug_location2(&self.builder, None);
     }
 }
 
@@ -2106,7 +2112,7 @@ fn convert_block(
     let block_llvm = cctx.block_map[&block];
     llvm_position_builder_at_end(&cctx.builder, block_llvm);
 
-    for opr in block.deref(ctx).iter(ctx) {
+    for opr in block.iter(ctx) {
         let op = Operation::get_op_dyn(opr, ctx);
         let op = op.as_ref();
         let Some(op_conv) = op_cast::<dyn ToLLVMValue>(op) else {
@@ -2116,6 +2122,7 @@ fn convert_block(
                 ToLLVMErr::MissingOpConversion(op.get_opid().to_string())
             );
         };
+        set_debug_location(ctx, llvm_ctx, cctx, opr);
         let op_llvm = op_conv.convert(ctx, llvm_ctx, cctx)?;
         convert_md_attachments(ctx, llvm_ctx, cctx, opr, op_llvm)?;
         {
@@ -2170,13 +2177,16 @@ fn convert_function(
             block.deref(ctx).unique_name(ctx).as_ref(),
         );
         llvm_position_builder_at_end(&cctx.builder, llvm_block);
-        for arg in block.deref(ctx).arguments(ctx) {
+        let args: Vec<_> = block.deref(ctx).arguments(ctx).collect();
+        for arg in args {
             let arg_type = convert_type(ctx, llvm_ctx, &mut cctx.types, arg.get_type(ctx))?;
             let phi = llvm_build_phi(&cctx.builder, arg_type, arg.unique_name(ctx).as_ref());
             cctx.value_map.insert(arg, phi);
         }
         cctx.block_map.insert(block, llvm_block);
     }
+
+    begin_function_debug_info(ctx, cctx, func_op, func_llvm);
 
     // Convert within every block.
     for block in topological_order(ctx, &f_region) {
@@ -2797,11 +2807,19 @@ fn convert_global_initializer(
     Ok(None)
 }
 
+/// Options for [convert_module].
+#[derive(Debug, Default)]
+pub struct ToLLVMOptions<'a> {
+    /// Emit debug data from the op [Location]s, if set.
+    pub debug_info: Option<DebugInfoOptions<'a>>,
+}
+
 /// Convert pliron [ModuleOp] to [LLVMModule].
 pub fn convert_module(
     ctx: &Context,
     llvm_ctx: &LLVMContext,
     module: ModuleOp,
+    options: ToLLVMOptions,
 ) -> Result<LLVMModule> {
     let mod_name = module.get_symbol_name(ctx);
     let llvm_module = LLVMModule::new(mod_name.as_ref(), llvm_ctx);
@@ -2812,7 +2830,19 @@ pub fn convert_module(
     if let Some(target_triple) = crate::attributes::get_target_triple(ctx, module) {
         llvm_module.set_target_triple(&target_triple);
     }
-    let cctx = &mut ConversionContext::new(llvm_ctx, &llvm_module);
+    convert_module_contents(ctx, llvm_ctx, module, &llvm_module, options)?;
+    Ok(llvm_module)
+}
+
+/// Convert the contents of `module` into `llvm_module`.
+fn convert_module_contents(
+    ctx: &Context,
+    llvm_ctx: &LLVMContext,
+    module: ModuleOp,
+    llvm_module: &LLVMModule,
+    options: ToLLVMOptions,
+) -> Result<()> {
+    let cctx = &mut ConversionContext::new(llvm_ctx, llvm_module, options);
 
     // Setup the scratch builder for evaluating constants.
     // `scratch_module` is freed at the end of this function, when it exits the scope.
@@ -2827,7 +2857,7 @@ pub fn convert_module(
     llvm_position_builder_at_end(&cctx.scratch_builder, scratch_function_entry);
 
     // Create new functions and map them.
-    for op in module.get_body(ctx, 0).deref(ctx).iter(ctx) {
+    for op in module.get_body(ctx, 0).iter(ctx) {
         if let Some(func_op) = Operation::get_op::<FuncOp>(op, ctx) {
             let func_ty = func_op.get_type(ctx).deref(ctx);
             let func_ty_to_llvm = type_cast::<dyn ToLLVMType>(&*func_ty).ok_or_else(|| {
@@ -2838,7 +2868,7 @@ pub fn convert_module(
             let fn_ty_llvm = func_ty_to_llvm.convert(ctx, llvm_ctx, &mut cctx.types)?;
             let name = func_op.get_symbol_name(ctx);
             let llvm_name = func_op.llvm_symbol_name(ctx).unwrap_or(name.clone().into());
-            let func_llvm = llvm_add_function(&llvm_module, &llvm_name, fn_ty_llvm);
+            let func_llvm = llvm_add_function(llvm_module, &llvm_name, fn_ty_llvm);
             if let Some(attrs) = func_op.get_attr_llvm_func_attrs(ctx) {
                 add_function_attributes(
                     ctx,
@@ -2860,7 +2890,7 @@ pub fn convert_module(
                 .unwrap_or(global_name.clone().into());
             let global_addr_space = global_op.address_space(ctx);
             let global_llvm = llvm_add_global_in_address_space(
-                &llvm_module,
+                llvm_module,
                 global_ty_llvm,
                 &llvm_global_name,
                 global_addr_space,
@@ -2873,7 +2903,7 @@ pub fn convert_module(
     // the instructions converted below attach metadata, so this goes in between.
     convert_module_metadata(ctx, llvm_ctx, cctx, module)?;
 
-    for op in module.get_body(ctx, 0).deref(ctx).iter(ctx) {
+    for op in module.get_body(ctx, 0).iter(ctx) {
         if let Some(func_op) = Operation::get_op::<FuncOp>(op, ctx) {
             let func_llvm = cctx.function_map[&func_op.get_symbol_name(ctx)];
             convert_md_attachments(ctx, llvm_ctx, cctx, op, func_llvm)?;
@@ -2921,5 +2951,6 @@ pub fn convert_module(
         llvm_delete_global(*placeholder);
     }
 
-    Ok(llvm_module)
+    finish_debug_info(llvm_ctx, cctx);
+    Ok(())
 }
