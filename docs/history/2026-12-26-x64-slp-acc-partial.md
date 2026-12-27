@@ -103,3 +103,18 @@ Adding a 3-line `(rule 1 (lower_i64x2_sshr_imm vec 63) ...)` emitting
 - `arrow_string::length` (`+2.39M` x2, `5.86x` LLVM): `windows(2)` +
   `TrustedLen` dual-exit sliding-window `i32x4` `psubd` remains a dedicated
   `loopvec` architectural item.
+
+## 5. x86-64 residue check at `f23832f8` (`big-vps`, exact callgrind `2x - 1x`)
+
+Apples-to-apples against the saved board LLVM refs (`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`, 3/3 checksums exact):
+
+| Crate | `f23832f8` (`dbg=lt`) | `f23832f8` (`dbg=none`) | Board LLVM | Ratio (`dbg=lt`) | Delta (`dbg=lt`) | Prior `PARITY.md` |
+|---|---:|---:|---:|---:|---:|---|
+| `image` | `392,968,093` | `426,793,928` (`1.2298x`) | `347,036,288` | **`1.1324x`** | `+45,931,805` | `1.1409x` (`395,923,720`) |
+| `arrow` | `196,375,349` | `196,375,349` (`1.0035x`) | `195,691,488` | **`1.0035x`** | `+683,861` | `1.0322x` |
+| `tokio` | `268,257,741` | `267,090,608` (`1.0611x`) | `251,717,455` | **`1.0657x`** | `+16,540,286` | `1.0655x` (`268,205,063`) |
+
+- **`arrow` (`1.0035x`)**: closed; only `+684k` remains (`arrow_string::length` deferred architectural item + un-hoisted `movdqu` mask load in `Max`/`Min`).
+- **`tokio` (`1.0657x`)**: closed; diffuse `poll` control-flow / register-pressure boundary.
+- **`image` (`1.1324x`)**: `-2.96M` better than `395.92M` under `dbg=lt`; remaining gap is structural (`horizontal_sample`, `resize`, `fdeflate`, `CicpRgb`).
+- **Notable finding (`debug=none` vs `line-tables-only` on `image`)**: plain `cargo build --release` (`debug=none`) executes **`+33,825,835` (`+8.61%`)** more instructions on x86-64 `popular-image` than `debug=line-tables-only` (`426.79M` vs `392.97M`; `x1` `446.75M` vs `412.93M`, verified with `PLIRON_STEPCACHE=0 PLIRON_CGUCACHE=0`), with jumps in `CicpRgb::cast_pixels_by_layout` (`8.74M -> 20.94M`), `fdeflate::compress::write_data` (`13.63M -> 21.32M`), `popular_image::picture` (`15.67M -> 20.89M`), `read_compressed` (`24.12M -> 27.42M`), and `unfilter` (`23.15M -> 25.75M`). Likely caused by `st.dbg` gates in `pliron-ir-opt/src/cleanup.rs:119` (`clean_fn`), `pliron-ir-opt/src/inline.rs:964` (`movable`), or `pliron-ir-opt/src/irunroll.rs:1644`. (`arrow` is identical under both; `tokio` is `-1.17M` better under `debug=none`.)
