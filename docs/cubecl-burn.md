@@ -2,11 +2,15 @@
 
 CubeCL's CPU runtime (`cubecl-cpu`, used by Burn's `cpu` feature) lowers every
 kernel to a pliron `llvm`-dialect `ModuleOp`. Normally `pliron-llvm` turns that
-into LLVM IR and LLVM's ORC JIT compiles it. With `CUBECL_PLIRON_CLIF=1` the
+into LLVM IR and LLVM's ORC JIT compiles it. With `CUBECL_PLIRON_CLIF=1` (or in
+zero-LLVM builds with `--no-default-features --features std,persistence`) the
 same `ModuleOp` instead goes through this repo's pipeline
 (`pliron-clif-lower`: scan, ir-opt, Cranelift, our CLIF passes), comes out as a
-native object, and loads through the same ORC JIT wrapper. **Both paths live in
-one binary; the env var picks one per process.** This page is the recipe, the
+native object, and loads through our pure-Rust ELF/Mach-O in-memory loader
+(`pliron_clif_lower::jitload`, no LLVM ORC). **When built with default features
+both paths live in one binary (`CUBECL_PLIRON_CLIF=1` picks CLIF); with
+`--no-default-features --features std,persistence` LLVM is omitted from the
+dependency graph and binary completely.** This page is the recipe, the
 test table and the numbers. (A different integration, building Burn/CubeCL's
 *host* code with `-Zcodegen-backend`, is in [`cubecl-burn-host.md`](cubecl-burn-host.md).)
 
@@ -90,6 +94,35 @@ and [`history/2026-12-26-cubecl-x86-64.md`](history/2026-12-26-cubecl-x86-64.md)
   and fixed 3 default-pipeline miscompiles (`1ee521b2`, `2188dca2`, `01e5a53a`)
   + `llvm.ldexp` (`86867a28`).
 
+- **Linux x86-64 E2E, pure-Rust zero-LLVM `jitload`, and `pliron 0.20.0` rebase (2026-12-27, [`history/2026-12-27-burn-x64-and-jitload.md`](history/2026-12-27-burn-x64-and-jitload.md)):**
+  - **Linux x86-64 E2E (`big-vps`, Intel i7-7700 AVX2/FMA/F16C, NixOS)**:
+    full zero-LLVM double integration (`burn-backend-tests` `cpu,std,fusion`
+    compiled by keyed `-Zcodegen-backend=librustc_codegen_pliron.so` +
+    `CUBECL_PLIRON_CLIF=1` + ELF `jitload` at `102f46df`): **2,930 passed, 0
+    pliron-only failures, 1 shared upstream failure** (same `graph_capture`
+    test verified failing under LLVM control), **8 ignored** (`12,474` CLIF
+    kernels, `0` LLVM kernels), plus zero-LLVM `cubecl-cpu` **1,505/1,505
+    passed, 0 failed, 20 ignored** (`1,798` CLIF kernels, `0` LLVM kernels) —
+    **4,435 passing tests on Linux x86-64, 0 pliron-only failures, 14,272 CLIF
+    kernels**. Caught and fixed 5 real compiler bugs (`9d34267e` `loopvec`
+    256-bit unordered reduction, `921a2067` AVX2+F16C wide cast lockstep,
+    `dc17be19` `X64_RELOADFOLD` unconverged fallback, `d43ff070` `indvars`
+    dead `noff` reuse, `102f46df` `ldmerge` `iconst.i128`).
+  - **Pure-Rust zero-LLVM `jitload` (`f2148ecd` + `c79f04c7`)**:
+    `cubecl-cpu --no-default-features --features std,persistence` drops
+    `llvm-sys` / `tracel-llvm-bundler` completely (`0` LLVM crates in `cargo
+    tree`, `0` LLVM symbols in `nm -u`, system libs only in `ldd`/`otool -L`).
+    `release_jit` binary size drops **115 -> 54 MB** unstripped / **89 -> 40
+    MB** stripped on macOS AArch64 (`2.23×` smaller) and **147.4 -> 74.5 MiB**
+    unstripped / **116.0 -> 53.6 MiB** stripped on Linux x86-64 (`2.17×`
+    smaller); object load latency drops from **~242 µs** (ORC) to **21 µs**
+    median on macOS AArch64 (`11.5×` faster) and **31–39 µs** median on Linux
+    x86-64.
+  - **`vendor/pliron` rebased to `v0.20.0` (`6cc0a140`)**: preserves all
+    `PLIRON:` memory-layout patches (`Operation` 64 B, `BasicBlock` 96 B,
+    flat pools, intrusive use lists) while adopting upstream `0.20.0` APIs
+    and restoring `ToLLVMOptions` DWARF debug info in `docs/cubecl-burn/latest/cubecl.patch`.
+
 ## Checkouts and branches
 
 | repo | path | branch | base | what the branch adds |
@@ -136,9 +169,12 @@ through a read-copy-set helper in `cubecl-ir/src/attributes/entrypoint.rs`).
 Upstream pliron's crate (`pliron-spirv` etc.) is **not** ported: build the
 `cubecl-spirv`/Vulkan backends against stock pliron, not this tree.
 
-LLVM itself comes from `tracel-llvm-bundler` (LLVM 23.1.0-3, downloaded once
-to `~/.cache/tracel`, 58 MB); Homebrew's LLVM is not used. The LLVM path needs
-it, the CLIF path only needs it for the ORC JIT object loader.
+LLVM itself comes from `tracel-llvm-bundler` (LLVM 23.1.0, downloaded once
+to `~/.cache/tracel`, ~58 MB); Homebrew's LLVM is not used. Only the optional
+default-on `llvm` feature needs it; building `cubecl-cpu` with
+`--no-default-features --features std,persistence` eliminates `llvm-sys` and
+`tracel-llvm-bundler` entirely and loads CLIF objects via
+`pliron_clif_lower::jitload`.
 
 ## Build
 
@@ -351,14 +387,17 @@ geomean, MEM the nine-run RSS geomean. Reproduce with the commands under
 
 ## What is next
 
+- Speed verification of newly-landed upstream kernel shapes (`checked_io`
+  whole-tensor `reduce` via `PLIRON_VSELECT_MASK` and `tile-DSL` `CpuGemm`
+  f16/bf16 via `PLIRON_SLP_FPROMOTE` / `PLIRON_A64_FMLA16`) once flipped
+  default-on.
 - x86-64 Haswell codegen follow-ups (see [`history/2026-12-26-cubecl-x86-64.md`](history/2026-12-26-cubecl-x86-64.md)):
   256-bit `i32x8` `icmp`+`select` vectorization (`max_pool2d_with_indices_backward`
-  3.08x), widening non-FMA `<32 x half>` `fadd` to 4× `f32x8` `vaddps`
-  (`compute_direct_f16` 2.00x), and lowering `llvm.fmuladd` to `mulps+addps` on
-  no-FMA SSE2 (eliminating `fmaf` libcalls).
-- Re-run end-to-end x86-64 `cubecl-cpu` runtime tests on a real x86-64 Linux host
-  with LLVM 23 dev libs (the refreshed `docs/cubecl-burn/cubecl.patch` already
-  carries the `F16C`/`NATIVE_FP16`/`WIDE_VECTOR_BITS` fix in `engine.rs`).
-- Burn's own pinned cubecl (`5e521ef`) is not supported by this port; moving
-  Burn forward to cubecl 0.11 upstream would remove the three compat edits.
-- cubek's `cargo test` suites on the CPU runtime.
+  3.08x) and widening non-FMA `<32 x half>` `fadd` to 4× `f32x8` `vaddps`
+  (`compute_direct_f16` 2.00x).
+- Wire `burn-cpu` / `burn-cubecl` to forward `cubecl-cpu`'s optional `llvm`
+  feature so downstream Burn apps can opt into zero-LLVM builds via a single
+  Cargo feature flag.
+- Upstream the `pliron` flat-pool / interned-attribute APIs (or provide a
+  compatibility shim) so `docs/cubecl-burn/latest/cubecl.patch` shrinks to just
+  the `jitload` + CLIF engine hook.
