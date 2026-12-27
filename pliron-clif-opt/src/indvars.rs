@@ -1029,6 +1029,15 @@ fn elim_shadowed(
             break;
         }
     }
+    // `noff` was populated before `dead` was computed; do not let `np_off`
+    // reuse a dead (or affine-deleted) `np + d` instruction that the cleanup
+    // loop below will remove from its block.
+    noff.retain(|_, v| {
+        !matches!(
+            func.dfg.value_def(*v),
+            ValueDef::Result(di, _) if dead.contains(&di) || adefs.contains(&di)
+        )
+    });
     // Every use of an `iv`-affine value must be a bound icmp (both
     // sides affine is ambiguous), the lockstep adds themselves, the
     // step backedge arg, or an exit arg with a live `np` counterpart.
@@ -4646,6 +4655,49 @@ mod tests {
                 );
             }
         }
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        if let Err(e) = cranelift_codegen::verify_function(&func, &flags) {
+            panic!("indvars produced invalid IR: {e}\n{}", func.display());
+        }
+    }
+
+    #[test]
+    fn elim_shadowed_does_not_reuse_dead_np_offset() {
+        // Counted loop with iv in 0..8 (step 1), stepped shadow `imul iv, 4`,
+        // a live compare on `iv + 2 < 8` (which maps to `np + 8`), and a dead
+        // `iadd (imul iv, 4), 8` in the body. `elim_shadowed` must not pick
+        // the dead `np + 8` value from `noff` to rewrite the live compare and
+        // then delete its defining instruction via `dead`.
+        let src = "function %f(i64, i64) -> i64 {
+        block0(v0: i64, v1: i64):
+            v2 = iconst.i64 0
+            v3 = iconst.i64 1
+            v4 = iconst.i64 4
+            v5 = iconst.i64 2
+            v7 = iconst.i64 8
+            jump block1(v2)
+
+        block1(v10: i64):
+            v11 = imul v10, v4
+            v12 = iadd v10, v3
+            v18 = iadd v10, v5
+            v6 = iconst.i64 8
+            v13 = iadd v11, v6
+            v14 = icmp ult v13, v1
+            v15 = load.i64 notrap v0
+            v16 = iadd v15, v11
+            store notrap v16, v0
+            v17 = icmp ult v18, v7
+            brif v17, block1(v12), block2(v16)
+
+        block2(v20: i64):
+            return v20
+        }";
+        let mut func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let mut an = crate::pipeline::Analysis::default();
+        let mut derived = crate::vmap::VMap::default();
+        let changed = run(&mut func, &mut an, &crate::target::Target::host(), &mut derived);
+        assert!(changed > 0, "expected indvars to step imul and eliminate shadowed iv");
         let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
         if let Err(e) = cranelift_codegen::verify_function(&func, &flags) {
             panic!("indvars produced invalid IR: {e}\n{}", func.display());
