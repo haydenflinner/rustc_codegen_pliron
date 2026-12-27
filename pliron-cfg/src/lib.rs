@@ -31,7 +31,7 @@ pub struct PassConfig {
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
 /// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`,
-/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD`, `PLIRON_A64_PMULL_LANE`, `PLIRON_A64_UABDL`, `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT`, `PLIRON_A64_FLAGDUP`, `PLIRON_A64_NEGSHL`, `PLIRON_A64_ADDLSL1`, `PLIRON_A64_BITBIF`, `PLIRON_A64_SHIFTREG`, `PLIRON_A64_TLSOUT`, `PLIRON_A64_ATOMFREE`, `PLIRON_REMAT_SADDR_IDX`, `PLIRON_ELABKEEP_EXACT`, `PLIRON_ELABKEEP_ADDR`, `PLIRON_XORSEL`, `PLIRON_ROTVAR`, `PLIRON_SHIFT_NEG`, `PLIRON_UEXT32_ALU`, `PLIRON_A64_DIV_NONZERO`, `PLIRON_PREIDX`, `PLIRON_AMODESHARE_ISHL`, `PLIRON_A64_POPCNT_VEC`, `PLIRON_A64_LEAF_NOFP` and `PLIRON_SHRINKWRAP_FRAME` (aarch64; its unset value is mode `2`), `PLIRON_X64_SSE2SHUF` (x86-64 without SSSE3), `PLIRON_X64_ANDZF` (x86-64), and the vendored
+/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK`, `PLIRON_VNOT` and `PLIRON_VSELECT_MASK` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD`, `PLIRON_A64_FCVTAU`, `PLIRON_A64_UABD`, `PLIRON_A64_PMULL_LANE`, `PLIRON_A64_UABDL`, `PLIRON_A64_NARROWADD`, `PLIRON_EDITPAIR_SORT`, `PLIRON_A64_FLAGDUP`, `PLIRON_A64_NEGSHL`, `PLIRON_A64_ADDLSL1`, `PLIRON_A64_BITBIF`, `PLIRON_A64_SHIFTREG`, `PLIRON_A64_TLSOUT`, `PLIRON_A64_ATOMFREE`, `PLIRON_REMAT_SADDR_IDX`, `PLIRON_ELABKEEP_EXACT`, `PLIRON_ELABKEEP_ADDR`, `PLIRON_XORSEL`, `PLIRON_ROTVAR`, `PLIRON_SHIFT_NEG`, `PLIRON_UEXT32_ALU`, `PLIRON_A64_DIV_NONZERO`, `PLIRON_PREIDX`, `PLIRON_AMODESHARE_ISHL`, `PLIRON_A64_POPCNT_VEC`, `PLIRON_A64_LEAF_NOFP` and `PLIRON_SHRINKWRAP_FRAME` (aarch64; its unset value is mode `2`), `PLIRON_X64_SSE2SHUF` (x86-64 without SSSE3), `PLIRON_X64_ANDZF` (x86-64), and the vendored
 /// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`,
 /// `PLIRON_WTREE_EFFECT`, `PLIRON_WDCE`, `PLIRON_WIVREBASE`
 /// (and `PLIRON_WBRIF`, whose unset value is the `lean` mode), and
@@ -42,6 +42,20 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-27 (`docs/history/2026-12-27-vselect-fpromote-flip.md`):
+    // Pack 4 adjacent `fpromote.f32(load.f16)` lanes into `load.f16x4` +
+    // `fvpromote_f16.f32x4` (`fcvtl.4s, .4h` baseline ARMv8.0-A NEON).
+    // Gated to `p.target.is_aarch64()` in `pipeline.rs` (false on x64/wasm).
+    // Latest-master CubeCL `Simple Unit (max tile)` f16: `b=2 1024³`
+    // `424.5 -> 36.7 ms` (11.6x faster, 0.66x LLVM `55.96 ms`), `b=1 1536³`
+    // `309.5 -> 62.3 ms` (5.0x faster, 1.20x LLVM). Paired with vendored
+    // AArch64-default `PLIRON_VSELECT_MASK` (`opts.rs` `pliron_aarch64_knob`,
+    // `scalarize.rs`): CubeCL `sum_whole_tensor` `1x16777216` f16
+    // `6.54 -> 1.13 ms` (5.80x, 0.52x LLVM), f32 `6.09 -> 2.00 ms` (3.05x,
+    // 1.33x LLVM), `CpuGemm` f32 `b=2 1024³` `61.1 -> 50.6 ms` (0.94x LLVM).
+    // `popular` `image`/`rayon` exact +0; `wasm_smoke` clean. Off switches:
+    // `PLIRON_SLP_FPROMOTE=0`, `PLIRON_VSELECT_MASK=0`.
+    "PLIRON_SLP_FPROMOTE",
     // 2026-12-27 (`docs/history/2026-12-27-eh-gate-and-a64-leaf-nofp.md`):
     // Gate native `.eh_frame`/`__eh_frame`/`.pdata` emission and Cranelift's
     // `unwind_info` ISA flag on `unwind || sess.must_emit_unwind_tables()`

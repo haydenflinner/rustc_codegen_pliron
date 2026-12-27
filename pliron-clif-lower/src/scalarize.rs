@@ -62,6 +62,14 @@ fn elementwise(ctx: &Context, op: Ptr<Operation>) -> bool {
 /// Ops the lowerer applies per native SIMD leaf, when every vector they touch
 /// is all 128-bit SIMD leaves (`types::leaves`); splitting those would only
 /// lose SIMD. 64-bit vectors (`f32x2`) stay split: x64 mis-lowers some of them.
+fn vselect_mask_on() -> bool {
+    match std::env::var("PLIRON_VSELECT_MASK").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => cfg!(target_arch = "aarch64"),
+    }
+}
+
 fn native_leafwise(ctx: &Context, op: Ptr<Operation>) -> bool {
     if !crate::types::WIDE_SIMD.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
@@ -87,7 +95,7 @@ fn native_leafwise(ctx: &Context, op: Ptr<Operation>) -> bool {
                 && simd_leaves(ctx, t)
         })
         .count();
-    let scalar_vselect = crate::env_is("PLIRON_VSELECT_MASK", "1")
+    let scalar_vselect = vselect_mask_on()
         && Operation::get_op::<SelectOp>(op, ctx).is_some()
         && vec_of(ctx, tys[0]).is_none()
         && tys.len() >= 3
@@ -978,7 +986,7 @@ pub fn vsplat_rewrite(ctx: &mut Context, func: Ptr<Operation>) {
 /// to `select(scalar_i1, x, y)` so `native_leafwise` keeps the vector select
 /// intact for `opts/pliron.isle`'s broadcast-mask `band`/`bitselect` rule.
 fn peel_splat_bool_selects(ctx: &mut Context, func: Ptr<Operation>) {
-    if !crate::env_is("PLIRON_VSELECT_MASK", "1") {
+    if !vselect_mask_on() {
         return;
     }
     let mut todo = Vec::new();
