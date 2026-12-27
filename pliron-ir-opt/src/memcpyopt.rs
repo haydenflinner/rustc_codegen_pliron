@@ -4818,6 +4818,43 @@ mod tests {
         assert!(!srcfwd_wstore_try(&input, false));
     }
 
+    /// Regression (Burn `OutputPlanner::output_kind`, `Option::unwrap_or`):
+    /// on the `^some` arm (not reachable from the `^none` copy), a `wstore`
+    /// writes `tmp`, then a store to `src` (constructing/dropping the unused
+    /// default) overwrites `src` before joining into `^join` where `tmp` is
+    /// read. Seeding `reached_after` from `copies` alone missed the `src`
+    /// write on `^some`, rebasing `tmp -> src` so `store *src` clobbered
+    /// `store *tmp` before `^join` read it. Must refuse.
+    #[test]
+    fn srcfwd_wstore_src_write_between_wstore_and_read_refused() {
+        let input = r#"
+        builtin.module @m {
+        ^block_0_0():
+          llvm.func @t: llvm.func <llvm.void (builtin.integer i1) variadic = false> [] {
+          ^entry(flag: builtin.integer i1):
+            eight = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+            tmp = llvm.alloca [builtin.integer i8 x eight] : llvm.ptr (0);
+            src = llvm.alloca [builtin.integer i8 x eight] : llvm.ptr (0);
+            v_in = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+            v_def = llvm.constant <builtin.integer <3: i64>> : builtin.integer i64;
+            llvm.cond_br if flag ^some() else ^none()
+          ^some():
+            llvm.store *tmp <- v_in;
+            llvm.store *src <- v_def;
+            llvm.br ^join()
+          ^none():
+            llvm.store *src <- v_def;
+            m = llvm.call_intrinsic @"llvm.memcpy" (tmp, src, eight) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+            llvm.br ^join()
+          ^join():
+            r = llvm.load tmp : builtin.integer i64;
+            llvm.return
+          }
+        }
+"#;
+        assert!(!srcfwd_wstore_try(input, true), "src write between sibling-arm wstore and join read must refuse");
+    }
+
     /// `src` read after the store: the rebased store landed its bytes on
     /// `src` early — the read would see them where the program kept them
     /// in the private temp. Must refuse.
@@ -6019,7 +6056,19 @@ fn srcfwd_one(
             }
         }
         if !writes.is_empty() {
-            let Some(hit) = reached_after(ctx, st, &copies, &writes, None) else {
+            // Every defined byte in `t` originates from either a fill copy in
+            // `copies` or a direct store in `wstores`. A write to `src`
+            // reachable from ANY producer (including a `wstore` on a branch
+            // not reachable from `copies`, e.g. `Option::unwrap_or` storing
+            // `Some` into `t` then initializing/dropping `default` in `src`)
+            // and reaching a consumer without a refill clobbers `t`'s bytes
+            // once `t` is rebased onto `src`.
+            let starts: Vec<Ptr<Operation>> = copies
+                .iter()
+                .copied()
+                .chain(wstores.iter().map(|w| w.0))
+                .collect();
+            let Some(hit) = reached_after(ctx, st, &starts, &writes, None) else {
                 sfno!(name, "walk budget");
             };
             if !hit.is_empty() {
