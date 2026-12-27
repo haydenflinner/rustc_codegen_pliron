@@ -548,6 +548,24 @@ pub const DEFAULT_ON: &[&str] = &[
     // `PLIRON_VERIFY=full`. Test `slp_acc_sel.rs`.
     // Off switch: `PLIRON_SLP_ACC_SEL=0`.
     "PLIRON_SLP_ACC_SEL",
+    // 2026-12-26 (`docs/history/2026-12-26-x64-slp-acc-partial.md`):
+    // `PLIRON_SLP_ACC_PARTIAL` packs partial-width `i16x8` Paeth-style
+    // byte filter loops (2/3/4/6/8-bpp) with coupled `(a, c)` params,
+    // strength-reduced `c * 3` shadow params, `unarrow`/`paddb`/`uwiden_low`,
+    // and `noalias` `prev` reuse. x86-64 `popular-image`: `unfilter` x2
+    // 58.00M -> 51.60M (-6.40M, -11.0%), total -2.83M/iter, 0 unintended
+    // firings across 8 other x64pop crates; aarch64 popular-10: 10/10 exact
+    // checksums, geomean 0.9975x on/off (`image` 227.01M -> 225.60M).
+    // Test `slp_acc_partial.rs`. Off switch: `PLIRON_SLP_ACC_PARTIAL=0`.
+    "PLIRON_SLP_ACC_PARTIAL",
+    // 2026-12-26 (`docs/history/2026-12-26-x64-slp-acc-partial.md`):
+    // `PLIRON_SLP_ACC_SEL_CMP64` lets `PLIRON_SLP_ACC_SEL` emit `icmp.i64x2`
+    // on baseline SSE2 x86-64 (paired with 2-op `lower_i64x2_sshr_imm(..., 63)`
+    // in `isa/x64/lower.isle`). x86-64 `popular-arrow` `x2-x1`: 202.23M ->
+    // 196.38M (-5.85M/iter, -2.89%, 1.0334x -> 1.0035x LLVM); no-op on
+    // aarch64 (`cmp64` already true). Test `slp_acc_sel_cmp64.rs`.
+    // Off switch: `PLIRON_SLP_ACC_SEL_CMP64=0`.
+    "PLIRON_SLP_ACC_SEL_CMP64",
     // 2026-12-26 (`docs/history/2026-12-26-csv-attrib.md`): on targets
     // without `[base + idx + disp]` addressing (`!target.amode_index_disp()`,
     // i.e. aarch64/wasm32), `lcse`'s `memoff_nest` does not peel a

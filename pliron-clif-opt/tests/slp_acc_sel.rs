@@ -367,13 +367,22 @@ fn slp_acc_sel_i64x2_and_sse2_cmp64_guard() {
         return v62
     }";
     let before = parse(src);
-    // Baseline SSE2 (`cmp64 = false`): must skip 64-bit vector `icmp`.
+    // Baseline SSE2 (`cmp64 = false`): with `PLIRON_SLP_ACC_SEL_CMP64=0`, must
+    // skip 64-bit vector `icmp`; with default-on (`!= "0"`), packs cleanly.
     let mut sse2 = before.clone();
-    assert_eq!(
-        run_slp(&mut sse2, true, false),
-        0,
-        "must not emit i64x2 icmp when cmp64=false"
-    );
+    if std::env::var("PLIRON_SLP_ACC_SEL_CMP64").as_deref() == Ok("0") {
+        assert_eq!(
+            run_slp(&mut sse2, true, false),
+            0,
+            "must not emit i64x2 icmp when cmp64=false and PLIRON_SLP_ACC_SEL_CMP64=0"
+        );
+    } else {
+        assert!(
+            run_slp(&mut sse2, true, false) > 0,
+            "expected i64x2 pack on SSE2 with PLIRON_SLP_ACC_SEL_CMP64 default-on:\n{sse2}"
+        );
+        same(&before, &sse2, 256);
+    }
     // AArch64 / SSE4.2+ (`cmp64 = true`): must pack cleanly.
     let mut after = before.clone();
     assert!(run_slp(&mut after, false, true) > 0, "expected i64x2 pack:\n{after}");
