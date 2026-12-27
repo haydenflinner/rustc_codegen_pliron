@@ -25,27 +25,76 @@ use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
 use cranelift_codegen::ir::{
-    Block, BlockArg, BlockCall, Function, Inst, InstBuilder, InstructionData, Opcode, Value,
+    Block, BlockArg, BlockCall, Function, Inst, InstBuilder, InstructionData, Opcode, Type, Value,
     ValueDef,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-fn iconst_of(func: &Function, v: Value) -> Option<u64> {
+fn iconst_ty_imm(func: &Function, v: Value) -> Option<(Type, i64)> {
     let v = func.dfg.resolve_aliases(v);
     let i = func.dfg.value_def(v).inst()?;
     match func.dfg.insts[i] {
         InstructionData::UnaryImm {
             opcode: Opcode::Iconst,
             imm,
-        } => Some(imm.bits() as u64),
+        } => Some((func.dfg.value_type(v), imm.bits())),
         _ => None,
     }
 }
 
+fn iconst_of(func: &Function, v: Value) -> Option<u64> {
+    iconst_ty_imm(func, v).map(|(_, bits)| bits as u64)
+}
+
+fn arg_eq(func: &Function, a: BlockArg, b: BlockArg) -> bool {
+    match (a, b) {
+        (BlockArg::Value(va), BlockArg::Value(vb)) => {
+            let va = func.dfg.resolve_aliases(va);
+            let vb = func.dfg.resolve_aliases(vb);
+            va == vb
+                || iconst_ty_imm(func, va)
+                    .zip(iconst_ty_imm(func, vb))
+                    .is_some_and(|(ca, cb)| ca == cb)
+        }
+        _ => a == b,
+    }
+}
+
 fn dest_eq(func: &Function, a: BlockCall, b: BlockCall) -> bool {
-    a.block(&func.dfg.value_lists) == b.block(&func.dfg.value_lists)
-        && a.args(&func.dfg.value_lists)
-            .eq(b.args(&func.dfg.value_lists))
+    if a.block(&func.dfg.value_lists) != b.block(&func.dfg.value_lists) {
+        return false;
+    }
+    let aa: Vec<BlockArg> = a.args(&func.dfg.value_lists).collect();
+    let ba: Vec<BlockArg> = b.args(&func.dfg.value_lists).collect();
+    aa.len() == ba.len() && aa.into_iter().zip(ba).all(|(x, y)| arg_eq(func, x, y))
+}
+
+fn defined_in_any(func: &Function, v: Value, blks: [Block; 3]) -> bool {
+    let v = func.dfg.resolve_aliases(v);
+    matches!(
+        func.dfg.value_def(v),
+        ValueDef::Result(i, _) if func.layout.inst_block(i).is_some_and(|b| blks.contains(&b))
+    )
+}
+
+fn args_rematable(func: &Function, args: &[BlockArg], absorbed: [Block; 3]) -> bool {
+    args.iter().all(|&a| match a {
+        BlockArg::Value(v) if defined_in_any(func, v, absorbed) => iconst_ty_imm(func, v).is_some(),
+        _ => true,
+    })
+}
+
+fn remat_args(cur: &mut FuncCursor<'_>, args: &mut [BlockArg], absorbed: [Block; 3]) {
+    let mut cache: FxHashMap<(Type, i64), Value> = FxHashMap::default();
+    for a in args.iter_mut() {
+        if let BlockArg::Value(v) = *a
+            && defined_in_any(cur.func, v, absorbed)
+        {
+            let (ty, imm) = iconst_ty_imm(cur.func, v).expect("verified iconst");
+            let nv = *cache.entry((ty, imm)).or_insert_with(|| cur.ins().iconst(ty, imm));
+            *a = BlockArg::Value(nv);
+        }
+    }
 }
 
 fn clone_dest(func: &mut Function, bc: BlockCall) -> (Block, Vec<BlockArg>) {
@@ -318,10 +367,18 @@ pub fn run(func: &mut Function, cfg: &ControlFlowGraph) -> usize {
         {
             continue;
         }
-        let (t_blk, t_args) = clone_dest(func, t_bc);
-        let (l_blk, l_args) = clone_dest(func, l_bc);
-        let (fhi_blk, fhi_args) = clone_dest(func, f_hi_bc);
-        let (fmid_blk, fmid_args) = clone_dest(func, f_mid_bc);
+        let (t_blk, mut t_args) = clone_dest(func, t_bc);
+        let (l_blk, mut l_args) = clone_dest(func, l_bc);
+        let (fhi_blk, mut fhi_args) = clone_dest(func, f_hi_bc);
+        let (fmid_blk, mut fmid_args) = clone_dest(func, f_mid_bc);
+        let absorbed = [b1, b2, b3];
+        if !args_rematable(func, &t_args, absorbed)
+            || !args_rematable(func, &l_args, absorbed)
+            || !args_rematable(func, &fhi_args, absorbed)
+            || !args_rematable(func, &fmid_args, absorbed)
+        {
+            continue;
+        }
         let f_same = dest_eq(func, f_hi_bc, f_mid_bc);
         let all_same = f_same && dest_eq(func, f_hi_bc, l_bc);
 
@@ -335,8 +392,10 @@ pub fn run(func: &mut Function, cfg: &ControlFlowGraph) -> usize {
         let x_off = cur.ins().iadd(x_fold, neg_v);
         let w_v = cur.ins().iconst(ty, w as i64);
         let ok = cur.ins().icmp(IntCC::UnsignedLessThanOrEqual, x_off, w_v);
+        remat_args(&mut cur, &mut t_args, absorbed);
 
         if all_same {
+            remat_args(&mut cur, &mut l_args, absorbed);
             cur.func.replace(t0).brif(ok, t_blk, &t_args, l_blk, &l_args);
         } else {
             let b_miss = cur.func.dfg.make_block();
@@ -345,7 +404,9 @@ pub fn run(func: &mut Function, cfg: &ControlFlowGraph) -> usize {
             let mut mcur = FuncCursor::new(cur.func).at_bottom(b_miss);
             let lo1_v = mcur.ins().iconst(ty, lo1 as i64);
             let is_lo = mcur.ins().icmp(IntCC::UnsignedLessThan, x, lo1_v);
+            remat_args(&mut mcur, &mut l_args, absorbed);
             if f_same {
+                remat_args(&mut mcur, &mut fhi_args, absorbed);
                 mcur.ins().brif(is_lo, l_blk, &l_args, fhi_blk, &fhi_args);
             } else {
                 let b_mid = mcur.func.dfg.make_block();
@@ -354,6 +415,8 @@ pub fn run(func: &mut Function, cfg: &ControlFlowGraph) -> usize {
                 let mut hcur = FuncCursor::new(mcur.func).at_bottom(b_mid);
                 let hi2_v = hcur.ins().iconst(ty, hi2 as i64);
                 let is_hi = hcur.ins().icmp(IntCC::UnsignedGreaterThan, x, hi2_v);
+                remat_args(&mut hcur, &mut fhi_args, absorbed);
+                remat_args(&mut hcur, &mut fmid_args, absorbed);
                 hcur.ins().brif(is_hi, fhi_blk, &fhi_args, fmid_blk, &fmid_args);
             }
         }
