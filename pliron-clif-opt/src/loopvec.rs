@@ -7434,15 +7434,21 @@ pub fn run(
     let max_conv = crate::env_get("PLIRON_LOOPVEC_CONV")
         .and_then(|s| s.parse().ok())
         .unwrap_or(MAX_CONV);
+    let mut cached_fp: Option<(proots::Facts, VMap<Value>)> = None;
     for lp in loops.into_iter().take(max_loops) {
         // PGO: measured-dead loop — vector clones are pure code size.
         if prof.get(&la.loop_header(lp)) == Some(&0) {
             continue;
         }
-        let facts = proots::facts_cfg(func, &cfg);
-        let ps = proots::alias_of(&facts);
+        // `facts_cfg` and `alias_of` are whole-function analyses; compute
+        // once per unchanged `func`/`cfg` instead of once per loop.
+        let (facts, ps) = cached_fp.get_or_insert_with(|| {
+            let facts = proots::facts_cfg(func, &cfg);
+            let ps = proots::alias_of(&facts);
+            (facts, ps)
+        });
         let Some(mut p) = plan_with_band1(
-            func, &ps, &facts, &cfg, &dt, &la, lp, noalias, fname, cmp64, x64, wc,
+            func, ps, facts, &cfg, &dt, &la, lp, noalias, fname, cmp64, x64, wc,
         ) else {
             continue;
         };
@@ -7504,6 +7510,7 @@ pub fn run(
             };
         }
         apply(func, &p, pty, x64);
+        cached_fp = None;
         done.push(p.h);
         n += 1;
         if n >= max_conv {

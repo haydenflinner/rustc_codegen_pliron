@@ -854,22 +854,32 @@ pub fn run(
     // Only a plain notrap store is killable, and `decode` can only
     // demote candidates to `RwAll`, never create them — a function with
     // no candidate skips the whole CFG/alias/iso setup and the dataflow.
+    // Likewise, without any stack slot (exit-dead `Root::S`), a single
+    // store to a `Root::V` is always exposed on return and cannot be
+    // overwritten by itself, so at least 2 stores are required.
+    let no_slots = func.sized_stack_slots.is_empty();
     let mut candidate = false;
+    let mut stores = 0u32;
     'scan: for b in func.layout.blocks() {
         for i in func.layout.block_insts(b) {
-            if let InstructionData::Store { opcode, .. } = func.dfg.insts[i]
-                && matches!(
-                    opcode,
-                    Opcode::Store | Opcode::Istore8 | Opcode::Istore16 | Opcode::Istore32
-                )
-                && loadfwd::notrap(func, i)
-            {
-                candidate = true;
-                break 'scan;
+            if let InstructionData::Store { opcode, .. } = func.dfg.insts[i] {
+                stores += 1;
+                if !candidate
+                    && matches!(
+                        opcode,
+                        Opcode::Store | Opcode::Istore8 | Opcode::Istore16 | Opcode::Istore32
+                    )
+                    && loadfwd::notrap(func, i)
+                {
+                    candidate = true;
+                }
+                if candidate && (!no_slots || stores >= 2) {
+                    break 'scan;
+                }
             }
         }
     }
-    if !candidate {
+    if !candidate || (no_slots && stores < 2) {
         return 0;
     }
     // Shared per-`ver` inputs: the three pipeline runs (and any other

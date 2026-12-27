@@ -52,7 +52,7 @@ pub fn run_with_opts(
     fold_brif_same_pass: bool,
 ) -> usize {
     let fixes = {
-        let CfgDtLa { cfg, dt, .. } = an.cfg_dt_la(func);
+        let (cfg, dt) = an.cfg_dt(func);
         collect(func, cfg, dt, facts, fold_brif_same_pass)
     };
     apply(func, an, fixes)
@@ -70,7 +70,7 @@ pub fn run_facts_only(func: &mut Function, an: &mut Analysis, facts: &crate::vfa
         return 0;
     }
     let fixes = {
-        let CfgDtLa { cfg, dt, .. } = an.cfg_dt_la(func);
+        let (cfg, dt) = an.cfg_dt(func);
         let with = collect(func, cfg, dt, facts, false);
         if with.is_empty() {
             return 0;

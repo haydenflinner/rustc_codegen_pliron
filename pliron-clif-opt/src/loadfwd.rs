@@ -3899,7 +3899,8 @@ pub fn run_deref(
     let ldst_of = |func: &Function, rpo: &[Block], need_clobber: bool| {
         let mut m: cranelift_codegen::entity::SecondaryMap<Block, bool> =
             cranelift_codegen::entity::SecondaryMap::new();
-        let mut any_load = false;
+        let mut load_count = 0u32;
+        let mut any_store = false;
         let mut any_clobber = false;
         for &b in rpo {
             let mut has_st = false;
@@ -3909,13 +3910,14 @@ pub fn run_deref(
                 match *d {
                     InstructionData::Load { .. } => {
                         has_ld = true;
-                        any_load = true;
-                        if !need_clobber || any_clobber {
+                        load_count = load_count.saturating_add(1);
+                        if load_count >= 2 && (!need_clobber || any_clobber) {
                             break;
                         }
                     }
                     InstructionData::Store { .. } => {
                         has_st = true;
+                        any_store = true;
                         any_clobber = true;
                     }
                     _ if need_clobber && !any_clobber => {
@@ -3931,14 +3933,34 @@ pub fn run_deref(
                 m[b] = true;
             }
         }
-        (m, any_load, any_clobber)
+        (m, load_count, any_store, any_clobber)
     };
-    let (mut has_ldst, has_load, has_clobber) = ldst_of(func, &rpo, probing);
+    let (mut has_ldst, load_count, has_store, has_clobber) = ldst_of(func, &rpo, probing);
+    let has_load = load_count > 0;
     if probing && (!has_load || !has_clobber) {
         return 0;
     }
     if !probing && !has_load && !*RSE {
         return 0;
+    }
+    // A single load with no store and no loop can never forward from a
+    // dominating load/store or hoist out of a loop in `pre`.
+    if !probing && !*RSE && load_count == 1 && !has_store {
+        let mut rpo_pos: cranelift_codegen::entity::SecondaryMap<Block, u32> =
+            cranelift_codegen::entity::SecondaryMap::new();
+        for (idx, &b) in rpo.iter().enumerate() {
+            rpo_pos[b] = idx as u32 + 1;
+        }
+        let has_backedge = rpo.iter().any(|&b| {
+            let bp = rpo_pos[b];
+            cfg.pred_iter(b).any(|p| {
+                let pp = rpo_pos[p.block];
+                pp != 0 && pp >= bp
+            })
+        });
+        if !has_backedge {
+            return 0;
+        }
     }
     let mut n = 0;
     // `ms` disjointness pays off in `pre` (more locs survive → more
