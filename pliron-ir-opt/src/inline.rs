@@ -1396,6 +1396,8 @@ pub fn with_lean_for_test<T>(k: usize, f: impl FnOnce() -> T) -> T {
 
 thread_local! {
     static TEST_TWOPASS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TEST_TWOPASS_WARMLEAF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_TWOPASS_ZW_WARMOPS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_ALWAYS_TF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_CALLER_MAX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
@@ -3256,6 +3258,12 @@ pub fn run(
     let twopass_fanin_raw = crate::env_is("PLIRON_INLINE_TWOPASS_FANIN", "1");
     let twopass_nonoret = crate::env_is("PLIRON_INLINE_TWOPASS_NONORET", "1");
     let twopass_zero_warm = crate::env_is("PLIRON_INLINE_TWOPASS_ZERO_WARM", "1");
+    let twopass_zw_warmops = TEST_TWOPASS_ZW_WARMOPS
+        .with(|c| c.get())
+        .unwrap_or_else(|| crate::env_is("PLIRON_INLINE_TWOPASS_ZW_WARMOPS", "1"));
+    let twopass_warmleaf = TEST_TWOPASS_WARMLEAF
+        .with(|c| c.get())
+        .unwrap_or_else(|| crate::env_is("PLIRON_INLINE_TWOPASS_WARMLEAF", "1"));
     let twopass_inval = crate::env_is("PLIRON_INLINE_TWOPASS_INVAL", "1");
     let twopass_rt_cap: usize = crate::env_get("PLIRON_INLINE_TWOPASS_RT_CAP")
         .and_then(|s| s.parse().ok())
@@ -4077,6 +4085,7 @@ pub fn run(
                     let mut cost = sn;
                     let mut site_save = 0usize;
                     let mut t_withsave = 0usize;
+                    let mut loop_bonus_given = false;
                     if model {
                         // `PLIRON_INLINE_WARMCALLW=1`: only calls that can run
                         // on a normal path pay `call_w`. A panic or unwind
@@ -4193,6 +4202,7 @@ pub fn run(
                                 .contains(&b)
                         {
                             t = t.saturating_add(limit * lb / 4);
+                            loop_bonus_given = true;
                         }
                         if pair > 0
                             && !f.always_inline
@@ -4537,12 +4547,45 @@ pub fn run(
                             lc.ncalls
                         };
                         let wc = twopass_warmcall
-                            || (twopass_zero_warm && ci.nwarm == 0 && ci.n <= limit);
+                            || (twopass_zero_warm
+                                && ci.nwarm == 0
+                                && if twopass_zw_warmops {
+                                    ci.nwarm_ops <= limit
+                                } else {
+                                    ci.n <= limit
+                                });
                         let rc = twopass_score(lc.n, eff_calls, ci.nwarm, wc, twopass_callw);
+                        // PLIRON (`PLIRON_INLINE_TWOPASS_WARMLEAF=1`, opt-in):
+                        // Pass 1's `warm_leaf` loop-bonus check ran on raw
+                        // uncleaned `ci.nwarm_ops` and raw `sn`, penalizing
+                        // warm-call-sparse loop helpers whose raw IR is bloated
+                        // by alloca/lifetime/br scaffolding (e.g. pulldown-cmark
+                        // `scan_containers` 581->295 lean, `scan_code_fence`
+                        // 991->182 lean). Re-evaluate `warm_leaf` using the
+                        // already-computed clean `lc.n`.
+                        let mut t_for_tp = t;
+                        if twopass_warmleaf
+                            && twopass_mode == 2
+                            && model
+                            && warm_fanin
+                            && !loop_bonus_given
+                            && ci.nwarm <= loop_calls
+                            && lc.n <= warm_ops_bound(twopass_t, lb)
+                            && fanin > 0
+                            && adj
+                                .as_ref()
+                                .and_then(|a| a.callers(cs.as_str()))
+                                .is_some_and(|n| lc.n.saturating_mul(n) <= t.saturating_mul(fanin))
+                            && loops
+                                .get_or_insert_with(|| loop_blocks(ctx, st, caller))
+                                .contains(&b)
+                        {
+                            t_for_tp = t.saturating_add(limit * lb / 4).min(limit.saturating_mul(MAX_T));
+                        }
                         // What the caps since the savings took off `t`.
                         let capped = t_withsave.saturating_sub(t);
                         let mut rt = twopass_threshold(
-                            t,
+                            t_for_tp,
                             if capsave { site_save.saturating_sub(capped) } else { site_save },
                             limit,
                             twopass_t,
@@ -8118,5 +8161,225 @@ builtin.module @m {
         // With PLIRON_INLINE_ALWAYS_TF=1, all wraps and AVX2 leaves inline into caller,
         // while baseline still refuses to inline the AVX2 leaf (soundness preserved).
         assert_eq!(run_case(true), (0, 1));
+    }
+
+    #[test]
+    fn twopass_warmleaf_and_zw_warmops_rescue_scaffolded_loop_leaf() {
+        use crate::state::{CallInfo, FuncInfo, State};
+        use pliron::builtin::op_interfaces::SymbolOpInterface;
+        use pliron::context::Context;
+        use pliron::irfmt::parsers::spaced;
+        use pliron::linked_list::ContainsLinkedList;
+        use pliron::operation::Operation;
+        use pliron::parsable::parse_from_str;
+        use pliron_llvm::ops::{CallOp, FuncOp};
+
+        // Model `FirstPass::pop` / `scan_containers` / `scan_code_fence`:
+        // - Helper `@leaf` has 0 warm calls, 12 noreturn cold panic calls
+        //   (so `ncalls = 12 > loop_calls`, `nwarm = 0`), ~250 warm ops
+        //   plus 140 dead panic-block ops (`ci.n = 390 > limit = 320`,
+        //   `ci.nwarm_ops = 250 <= 320`), and clean `lean_cost` ~185
+        //   (with alloca/bitcast scaffolding inflated in raw `ci.n`).
+        // - Called by 7 callers (1 in a loop `@loop_caller`, 6 non-loop `@c0..@c5`),
+        //   so raw fan-in `390 * 7 = 2730 > 320 * 8 = 2560` fails Pass 1 `warm_leaf`,
+        //   whereas clean lean fan-in `~185 * 7 = 1295 <= 2560` passes Pass 2
+        //   `TWOPASS_WARMLEAF`, and `ci.nwarm_ops <= 320` waives the 12 dead panic
+        //   calls under `TWOPASS_ZW_WARMOPS` so `rc ~ 185 <= rt = 510`.
+        let mut body = String::new();
+        body.push_str("    c0 = llvm.constant <builtin.integer <0: i32>> : builtin.integer i32;\n");
+        body.push_str("    c1 = llvm.constant <builtin.integer <1: i32>> : builtin.integer i32;\n");
+        let mut prev = "x".to_string();
+        // ~195 real arithmetic ops (above `twopass_t = 170` without loop bonus,
+        // below `rt = 510` with loop bonus, and under `limit = 320` warm ops).
+        for i in 0..195 {
+            let v = format!("v{i}");
+            body.push_str(&format!(
+                "    {v} = llvm.add {prev}, c1 <{{nsw=false,nuw=false}}> : builtin.integer i32;\n"
+            ));
+            prev = v;
+        }
+        // ~75 zero-cost `alloca` scaffolding ops inflating raw `ci.n`.
+        for i in 0..75 {
+            body.push_str(&format!(
+                "    sc{i} = llvm.alloca [builtin.integer i32 x c1] : llvm.ptr (0);\n"
+            ));
+        }
+        body.push_str(&format!(
+            "    cond = llvm.icmp {prev} <EQ> c0 : builtin.integer i32;\n"
+        ));
+        body.push_str("    llvm.cond_br if cond ^p0() else ^chk1()\n");
+        for i in 1..18 {
+            body.push_str(&format!("  ^chk{i}():\n"));
+            let next = if i == 17 {
+                "^ret()".to_string()
+            } else {
+                format!("^chk{}()", i + 1)
+            };
+            body.push_str(&format!("    llvm.cond_br if cond ^p{i}() else {next}\n"));
+        }
+        // 18 reachable noreturn cold panic blocks (~18*6 = 108 dead panic-block ops),
+        // pushing raw `ci.n` (~398) past `320` while keeping `ci.nwarm_ops <= 320`
+        // and `ci.nwarm = 0`. Without `zw_warmops`, `195 + 18*20 = 555 > 510`.
+        for i in 0..18 {
+            body.push_str(&format!("  ^p{i}():\n"));
+            for j in 0..4 {
+                body.push_str(&format!(
+                    "    pk{i}_{j} = llvm.constant <builtin.integer <{j}: i32>> : builtin.integer i32;\n"
+                ));
+            }
+            body.push_str(&format!(
+                "    _pc{i} = llvm.call @panic () : llvm.func <llvm.void() variadic = false>;\n"
+            ));
+            body.push_str("    llvm.unreachable\n");
+        }
+        body.push_str(&format!("  ^ret():\n    llvm.return {prev}\n"));
+
+        let mut extra_callers = String::new();
+        for i in 0..6 {
+            extra_callers.push_str(&format!(
+                "  llvm.func @c{i}: llvm.func <builtin.integer i32(builtin.integer i32) variadic = false> [] {{\n\
+                 ^entry(x: builtin.integer i32):\n\
+                   r = llvm.call @leaf (x) : llvm.func <builtin.integer i32(builtin.integer i32) variadic = false>;\n\
+                   llvm.return r\n\
+                 }};\n"
+            ));
+        }
+
+        let src = format!(
+            "builtin.module @m {{\n\
+             ^block_0_0():\n\
+               llvm.func @panic: llvm.func <llvm.void() variadic = false> [];\n\
+               llvm.func @leaf: llvm.func <builtin.integer i32(builtin.integer i32) variadic = false> [] {{\n\
+               ^entry(x: builtin.integer i32):\n\
+             {body}\
+               }};\n\
+             {extra_callers}\
+               llvm.func @loop_caller: llvm.func <builtin.integer i32(builtin.integer i32) variadic = false> [] {{\n\
+               ^entry(n: builtin.integer i32):\n\
+                 z = llvm.constant <builtin.integer <0: i32>> : builtin.integer i32;\n\
+                 one = llvm.constant <builtin.integer <1: i32>> : builtin.integer i32;\n\
+                 llvm.br ^hdr(z, z)\n\
+               ^hdr(i: builtin.integer i32, acc: builtin.integer i32):\n\
+                 r = llvm.call @leaf (acc) : llvm.func <builtin.integer i32(builtin.integer i32) variadic = false>;\n\
+                 ni = llvm.add i, one <{{nsw=false,nuw=false}}> : builtin.integer i32;\n\
+                 more = llvm.icmp ni <ULT> n : builtin.integer i32;\n\
+                 llvm.cond_br if more ^hdr(ni, r) else ^done(r)\n\
+               ^done(res: builtin.integer i32):\n\
+                 llvm.return res\n\
+               }}\n\
+             }}\n"
+        );
+
+        let run_case = |warmleaf: bool, zw_warmops: bool| -> usize {
+            let mut ctx = Context::default();
+            let m = parse_from_str(spaced(Operation::top_level_parser()), &mut ctx, &src).unwrap();
+            let mut st = State::default();
+            let mut fops = std::collections::HashMap::new();
+            for b in super::blocks(&ctx, m) {
+                for o in b.deref(&ctx).iter(&ctx) {
+                    if let Some(f) = Operation::get_op::<FuncOp>(o, &ctx) {
+                        let name = f.get_symbol_name(&ctx).as_ref().to_string();
+                        let ty = f.get_type(&ctx);
+                        fops.insert(name.clone(), o);
+                        st.funcs.insert(
+                            name.clone(),
+                            FuncInfo {
+                                op: o,
+                                ty: ty.into(),
+                                linkage: if name == "panic" {
+                                    cranelift_module::Linkage::Import
+                                } else {
+                                    cranelift_module::Linkage::Local
+                                },
+                                exts: Default::default(),
+                                no_inline: false,
+                                always_inline: false,
+                                inline_hint: false,
+                                cold: name == "panic",
+                                nounwind: false,
+                                odr: false,
+                                sret_ty: None,
+                                frozen: Vec::new(),
+                                noalias: Vec::new(),
+                                nonnull: Vec::new(),
+                                ret_nonnull: 0,
+                                nparams: usize::from(name != "panic"),
+                                tail_cc: false,
+                                target_features: 0,
+                            },
+                        );
+                    }
+                }
+            }
+            for k in st.funcs.keys() {
+                st.ident_to_sym.insert(k.clone(), k.clone());
+            }
+            for &fop in fops.values() {
+                if !crate::has_body(&ctx, fop) {
+                    continue;
+                }
+                for b in super::blocks(&ctx, fop) {
+                    for o in b.deref(&ctx).iter(&ctx) {
+                        if let Some(c) = Operation::get_op::<CallOp>(o, &ctx) {
+                            let cname = c
+                                .get_attr_llvm_call_callee(&ctx)
+                                .unwrap()
+                                .as_ref()
+                                .to_string();
+                            let fty = st.funcs[&cname].ty.clone();
+                            st.calls.insert(
+                                o,
+                                CallInfo {
+                                    fn_ty: fty,
+                                    exts: Default::default(),
+                                    foreign: cname == "panic",
+                                    cc: None,
+                                    tail: false,
+                                    nocap: None,
+                                    sret_nocap: false,
+                                    arg_extent: None,
+                                    arg_noalias: None,
+                                    arg_byval_ro: None,
+                                    arg_ro: None,
+                                    bb: false,
+                                    callee: Some(cname.clone()),
+                                    noret: cname == "panic",
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            let mut adj = None;
+            super::TEST_TWOPASS_WARMLEAF.with(|c| c.set(Some(warmleaf)));
+            super::TEST_TWOPASS_ZW_WARMOPS.with(|c| c.set(Some(zw_warmops)));
+            super::run(
+                &mut ctx,
+                &mut st,
+                super::Mode { small: false, small_limit: 0, hot: 0 },
+                None,
+                false,
+                None,
+                &mut adj,
+            );
+            super::TEST_TWOPASS_WARMLEAF.with(|c| c.set(None));
+            super::TEST_TWOPASS_ZW_WARMOPS.with(|c| c.set(None));
+            super::blocks(&ctx, fops["loop_caller"])
+                .into_iter()
+                .flat_map(|b| b.deref(&ctx).iter(&ctx))
+                .filter(|&o| {
+                    Operation::get_op::<CallOp>(o, &ctx)
+                        .and_then(|c| c.get_attr_llvm_call_callee(&ctx))
+                        .is_some_and(|s| s.as_ref().to_string() == "leaf")
+                })
+                .count()
+        };
+        // Both off: raw fan-in + dead panic-block ops block `@leaf` at the loop site.
+        assert_eq!(run_case(false, false), 1);
+        // Only warmleaf without zw_warmops: 12 dead panic calls still add +240 (`> rt`).
+        assert_eq!(run_case(true, false), 1);
+        // Both on: `@leaf` earns the loop bonus on its lean size and waives its 12
+        // dead panic calls (`ci.nwarm == 0 && ci.nwarm_ops <= limit`), inlining cleanly.
+        assert_eq!(run_case(true, true), 0);
     }
 }
