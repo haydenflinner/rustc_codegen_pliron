@@ -36,6 +36,7 @@ are authoritative for what is present. Rebase-specific integration decisions:
   of the 0.138 base and are tracked as upstream files, not pliron patches.
 
 - **R10 audit (`src/machinst/vcode.rs` `EMITCSE`):** `EMITCSE` now checks `emitcse_is_remat_reload` (using `remat_def` + bounds-checked `regalloc.edit_vregs`) in addition to `dead_slots` for `Stack -> Reg` edits, so a rematerializable vreg sharing a spill slot with a plain vreg is neither dropped as a mirror hit nor recorded as mirroring the slot. Regression: `pliron-clif-opt/tests/r10_emitcse.rs`.
+- **AArch64 Tier 1 leaf frame-pointer omission (`src/isa/aarch64/abi.rs`, `PLIRON_A64_LEAF_NOFP`):** frameless leaf functions (`FunctionCalls::None`, zero clobbers/fixed/outgoing stack, non-Winch call conv) with `incoming_args_size > 0` omit the `x29`/`x30` linkage frame and read stack arguments SP-relative (`AMode::IncomingArg` in `emit.rs::mem_finalize` is already SP-relative). Regression: `pliron-clif-opt/tests/a64_leaf_nofp.rs` and `test.sh` stanza `ehomit`.
 
 The historical 0.137.3 sync-point discussion below is retained because most
 structural decisions are unchanged; read version references there as applying

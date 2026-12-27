@@ -52,6 +52,16 @@ enum SaveSlot {
     VecPair(Reg, Reg),
 }
 
+/// PLIRON (`PLIRON_A64_LEAF_NOFP`, opt-in `=1`): omit the x29/x30 linkage
+/// frame on frameless AArch64 leaf functions (`FunctionCalls::None`, zero
+/// clobbers/fixed/outgoing stack) that have `incoming_args_size > 0` on
+/// standard calling conventions (`AMode::IncomingArg` is already SP-relative
+/// in `emit.rs::mem_finalize`).
+fn a64_leaf_nofp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_A64_LEAF_NOFP").as_deref() == Ok("1"))
+}
+
 /// PLIRON: `PLIRON_A64_FLATSAVE=0` keeps upstream's pre-indexed pushes.
 /// Otherwise callee saves are stored at fixed offsets after one `sp`
 /// adjustment (LLVM's prologue shape): each `stp ..., [sp, #-16]!` writes
@@ -1612,10 +1622,17 @@ impl ABIMachineSpec for AArch64MachineDeps {
         // Compute clobber size.
         let clobber_size = compute_clobber_size(call_conv, &regs);
 
+        let keep_incoming_fp = incoming_args_size > 0
+            && (function_calls != FunctionCalls::None
+                || call_conv == isa::CallConv::Winch
+                || !a64_leaf_nofp());
         let needs_linkage_frame = flags.preserve_frame_pointers()
-                // The function arguments that are passed on the stack are addressed
-                // relative to the Frame Pointer.
-                || incoming_args_size > 0
+                // PLIRON (`PLIRON_A64_LEAF_NOFP`): `AMode::IncomingArg` is
+                // addressed relative to `sp` (`emit.rs::mem_finalize`), not
+                // `fp`. Frameless leaves (`FunctionCalls::None`, 0 clobbers,
+                // 0 fixed/outgoing frame, non-Winch call conv) omit the
+                // x29/x30 linkage frame per AAPCS64 / Darwin ARM64 ABI.
+                || keep_incoming_fp
                 || tail_args_size > incoming_args_size
                 || clobber_size > 0
                 || fixed_frame_storage_size > 0

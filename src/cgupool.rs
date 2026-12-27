@@ -73,6 +73,11 @@ pub(crate) struct CrateCfg {
     pub target: crate::target::Target,
     /// `panic_strategy() == Unwind` — lowering needs the EH paths.
     pub unwind: bool,
+    /// Emit unwind tables (`.eh_frame`/`__eh_frame`/`.pdata`): true when
+    /// `unwind` is active, rustc's `must_emit_unwind_tables()` demands them
+    /// (`-Cforce-unwind-tables`, `default_uwtable`, `requires_uwtable`), or
+    /// `PLIRON_OMIT_EH` is off.
+    pub emit_eh: bool,
     /// COFF+unwind: emulated EH makes `nounwind` load-bearing in lower.
     pub coff_eh: bool,
     /// `--emit llvm-asm` or `PLIRON_DUMP`: keep the pre-opt IR text.
@@ -96,6 +101,8 @@ impl CrateCfg {
         let opt = sess.opts.optimize;
         let optimize = opt != OptLevel::No;
         let unwind = sess.panic_strategy() == rustc_target::spec::PanicStrategy::Unwind;
+        let emit_eh =
+            unwind || sess.must_emit_unwind_tables() || !env_is("PLIRON_OMIT_EH", "1");
         let binary_format = sess.target.options.binary_format;
         let fmt = match binary_format {
             rustc_target::spec::BinaryFormat::MachO => pgo::ObjFmt::MachO,
@@ -130,6 +137,7 @@ impl CrateCfg {
             xfacts: pass_enabled("PLIRON_XFACTS") && sess.opts.incremental.is_none(),
             target: crate::target::of(sess),
             unwind,
+            emit_eh,
             coff_eh: binary_format == rustc_target::spec::BinaryFormat::Coff && unwind,
             emit_ir,
             hot: env_get("PLIRON_HOT")
@@ -137,7 +145,7 @@ impl CrateCfg {
             isa: if wasm {
                 None
             } else {
-                Some(crate::build_isa(sess, tailcalls))
+                Some(crate::build_isa(sess, tailcalls, emit_eh))
             },
             wasm_features: if wasm {
                 wasm::target_features(&sess.target, &sess.opts)
@@ -159,6 +167,8 @@ impl CrateCfg {
         let wasm = sess.target.arch == rustc_target::spec::Arch::Wasm32;
         let optimize = sess.opts.optimize != OptLevel::No;
         let unwind = sess.panic_strategy() == rustc_target::spec::PanicStrategy::Unwind;
+        let emit_eh =
+            unwind || sess.must_emit_unwind_tables() || !env_is("PLIRON_OMIT_EH", "1");
         let binary_format = sess.target.options.binary_format;
         let fmt = match binary_format {
             rustc_target::spec::BinaryFormat::MachO => pgo::ObjFmt::MachO,
@@ -176,13 +186,14 @@ impl CrateCfg {
             xfacts: false,
             target: crate::target::of(sess),
             unwind,
+            emit_eh,
             coff_eh: binary_format == rustc_target::spec::BinaryFormat::Coff && unwind,
             emit_ir,
             hot: false,
             isa: if wasm {
                 None
             } else {
-                Some(crate::build_isa(sess, tailcalls || env_set("PLIRON_TAILCALL")))
+                Some(crate::build_isa(sess, tailcalls || env_set("PLIRON_TAILCALL"), emit_eh))
             },
             wasm_features: Vec::new(),
             sse42: sess
@@ -3069,8 +3080,9 @@ pub(crate) fn finish_b(
     let obj = if cfg.target.is_wasm() {
         wasm::lower_to_wasm_clif(ctx, st, host, name, &cfg.wasm_features, cfg.unwind)
     } else {
-        lower::lower_to_object(
+        lower::lower_to_object_with_eh(
             cfg.unwind,
+            cfg.emit_eh,
             cfg.hot,
             ctx,
             st,

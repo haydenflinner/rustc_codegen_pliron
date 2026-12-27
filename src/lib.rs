@@ -199,8 +199,10 @@ fn native_feat(_sess: &Session, _feature: &str) -> bool {
 // r[impl front.target.fp]
 // r[impl native.obj.pic-tls]
 // r[impl native.obj.fp]
-pub(crate) fn build_isa(sess: &Session, tail_calls: bool) -> Arc<dyn TargetIsa> {
+pub(crate) fn build_isa(sess: &Session, tail_calls: bool, emit_eh: bool) -> Arc<dyn TargetIsa> {
     let mut fb = settings::builder();
+    fb.set("unwind_info", if emit_eh { "true" } else { "false" })
+        .unwrap();
     // COFF has no GOT: is_pic would emit sym@GOTPCREL loads that read the
     // symbol's bytes rather than its address.
     let coff = sess.target.options.binary_format == rustc_target::spec::BinaryFormat::Coff;

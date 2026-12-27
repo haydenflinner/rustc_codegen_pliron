@@ -900,6 +900,49 @@ t_ehresume() {
   [ "$n1" -lt "$n0" ] || { echo "ehresume: _Unwind_Resume references $n0 -> $n1 with the knob on" >&2; return 1; }
 }
 
+t_ehomit() {
+  # PLIRON_OMIT_EH: omit unwind tables (.eh_frame/__eh_frame) when panic=abort
+  # and rustc's must_emit_unwind_tables() is false (-Cforce-unwind-tables=no,
+  # or targets without default_uwtable/requires_uwtable), while keeping them
+  # for panic=unwind (even with -Cforce-unwind-tables=no) and explicit
+  # -Cforce-unwind-tables=yes. Also executes a 10-arg leaf function end-to-end
+  # on aarch64 under PLIRON_A64_LEAF_NOFP.
+  rustc --edition 2021 -O tests/ehomit/main.rs -o $out/ehomit-stock$exe || return 1
+  if [[ -z "$exe" ]]; then
+    # 1. panic=unwind (default AND force-unwind-tables=no) MUST keep eh_frame & run Drop.
+    local fl
+    for fl in "-Cpanic=unwind" "-Cpanic=unwind -Cforce-unwind-tables=no"; do
+      PLIRON_OMIT_EH=1 rustc $BE --edition 2021 -O -Ccodegen-units=1 $fl tests/ehomit/main.rs -o $out/ehomit-uw$exe || return 1
+      diff <($out/ehomit-stock$exe) <($out/ehomit-uw$exe) || { echo "ehomit: unwind [$fl] output differs" >&2; return 1; }
+      PLIRON_OMIT_EH=1 rustc $BE --edition 2021 -O -Ccodegen-units=1 $fl --emit=obj tests/ehomit/main.rs -o $out/ehomit-uw.o || return 1
+      $llvmod -h $out/ehomit-uw.o | grep -q "eh_frame" || { echo "ehomit: [$fl] missing eh_frame" >&2; return 1; }
+    done
+    # 2. panic=abort -Cforce-unwind-tables=no: PLIRON_OMIT_EH=1 omits eh_frame; =0 emits it.
+    PLIRON_OMIT_EH=1 rustc $BE --edition 2021 -O -Ccodegen-units=1 -Cpanic=abort -Cforce-unwind-tables=no --emit=obj tests/ehomit/main.rs -o $out/ehomit-ab-on.o || return 1
+    if $llvmod -h $out/ehomit-ab-on.o | grep -q "eh_frame"; then
+      echo "ehomit: panic=abort -Cforce-unwind-tables=no still emitted eh_frame" >&2; return 1
+    fi
+    PLIRON_OMIT_EH=0 rustc $BE --edition 2021 -O -Ccodegen-units=1 -Cpanic=abort -Cforce-unwind-tables=no --emit=obj tests/ehomit/main.rs -o $out/ehomit-ab-off.o || return 1
+    $llvmod -h $out/ehomit-ab-off.o | grep -q "eh_frame" || { echo "ehomit: PLIRON_OMIT_EH=0 failed to emit eh_frame" >&2; return 1; }
+    # 3. panic=abort -Cforce-unwind-tables=yes MUST emit eh_frame.
+    PLIRON_OMIT_EH=1 rustc $BE --edition 2021 -O -Ccodegen-units=1 -Cpanic=abort -Cforce-unwind-tables=yes --emit=obj tests/ehomit/main.rs -o $out/ehomit-ab-yes.o || return 1
+    $llvmod -h $out/ehomit-ab-yes.o | grep -q "eh_frame" || { echo "ehomit: panic=abort -Cforce-unwind-tables=yes missing eh_frame" >&2; return 1; }
+  fi
+  # 4. End-to-end 10-arg leaf execution + aarch64 frameless check under PLIRON_A64_LEAF_NOFP.
+  PLIRON_OMIT_EH=1 PLIRON_A64_LEAF_NOFP=1 rustc $BE --edition 2021 -O -Ccodegen-units=1 -Cpanic=abort tests/ehomit/main.rs -o $out/ehomit-ab$exe || return 1
+  local got=$($out/ehomit-ab$exe)
+  [ "$got" = "sum10=73255" ] || { echo "ehomit: sum10 got '$got', want 'sum10=73255'" >&2; return 1; }
+  case "$(rustc -vV | sed -n 's/host: //p')" in
+    aarch64-*)
+      PLIRON_A64_LEAF_NOFP=1 rustc $BE --edition 2021 -O -Ccodegen-units=1 --emit=obj tests/ehomit/main.rs -o $out/ehomit-leaf.o || return 1
+      local body=$($llvmod -d --no-show-raw-insn $out/ehomit-leaf.o | awk '/sum10_leaf>:/{f=1;next} /^[0-9a-f]+ </{f=0} f')
+      if echo "$body" | grep -qE "stp[[:space:]]+x29,[[:space:]]*x30"; then
+        echo "ehomit: sum10_leaf still emitted stp x29, x30 under PLIRON_A64_LEAF_NOFP=1" >&2; return 1
+      fi
+      ;;
+  esac
+}
+
 t_tapsample() {
   # PLIRON_NFOLD_EARLY + PLIRON_BCHECK_NARROW: image's horizontal_sample
   # tap loop (`get_pixel(left + i as u32, y)` under `enumerate()`) is
@@ -4120,6 +4163,7 @@ want tapsample && t_tapsample
 want slprec && t_slprec
 want ehcatch && t_ehcatch
 want ehresume && t_ehresume
+want ehomit && t_ehomit
 want bcheck && t_bcheck
 want unswitch && t_unswitch
 want slotmerge && t_slotmerge

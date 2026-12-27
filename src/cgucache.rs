@@ -321,6 +321,7 @@ fn cfg_hash(cfg: &CrateCfg, h: &mut Sha) {
         xfacts,
         target,
         unwind,
+        emit_eh,
         coff_eh,
         emit_ir,
         hot,
@@ -331,7 +332,7 @@ fn cfg_hash(cfg: &CrateCfg, h: &mut Sha) {
         icp: _,     // bypassed when set (`key_a`)
         fat_lto: _, // bypassed when set
     } = cfg;
-    (optimize, xfacts, unwind, coff_eh, emit_ir, hot, sse42).hash(h);
+    (optimize, xfacts, unwind, emit_eh, coff_eh, emit_ir, hot, sse42).hash(h);
     target.hash(h);
     wasm_features.hash(h);
     format!("{fmt:?}").hash(h);
