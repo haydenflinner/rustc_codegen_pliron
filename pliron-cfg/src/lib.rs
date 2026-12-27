@@ -42,6 +42,25 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-26 (`docs/history/2026-12-26-html-rewriter-x64-sweep.md`):
+    // x86-64 heldout (6 det.) + popular (10/10) exact-callgrind sweep (119/119
+    // OK, `csv` `visit_map` exact 0 across all 7 sides):
+    // - `PLIRON_SWITCHADAPT`: -348,502 det. heldout (-348.7k html, -3,648 B
+    //   .text), -1 pulldown, -164 ripgrep, 0 csv. (Wall-time candidate for
+    //   `placement.py` on html.)
+    // - `PLIRON_X64_ZEXT_UEXT32`: -163,030 det. heldout (-57.6k html, -87.5k
+    //   pulldown, -17.9k json), -672 popular, -720 B .text.
+    // - `PLIRON_X64_JT_BRANCH`: -335,162 det. heldout (-208.2k html, -126.8k
+    //   pulldown), -2,624 B .text across both boards. (Wall-time candidate
+    //   for `placement.py` on mixed switches.)
+    // - `PLIRON_X64_SWITCH_PRETEST`: -166,253 det. heldout (-117.0k html,
+    //   -48.7k pulldown), -74 / -80 B popular.
+    // Off switches: `PLIRON_<NAME>=0`. `PLIRON_IVCMP_PEEL` stays default-off
+    // (+249,090 regression on pulldown-cmark).
+    "PLIRON_SWITCHADAPT",
+    "PLIRON_X64_ZEXT_UEXT32",
+    "PLIRON_X64_JT_BRANCH",
+    "PLIRON_X64_SWITCH_PRETEST",
     // 2026-12-26 (`docs/history/2026-12-26-heldout-x64.md`):
     // Wave 4 (`pulldown-cmark` & x86-64 heldout-8 sub-parity closure):
     // 1. `PLIRON_LOADPRE_BACKEDGE_DOM` (`loadfwd.rs`): when inserting a

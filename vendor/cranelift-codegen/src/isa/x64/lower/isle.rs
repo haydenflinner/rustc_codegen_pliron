@@ -693,38 +693,39 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON.get_or_init(|| std::env::var_os("PLIRON_X64_NARROWAND").is_none_or(|v| v != "0"))
     }
 
-    /// PLIRON (`PLIRON_X64_ZEXT_UEXT32=1`, opt-in): treat `uextend.i32` as
-    /// zeroing the upper 32 bits of its 64-bit destination register on x64
-    /// (every `uextend.i32` lowering writes a 32-bit GPR), dropping the
-    /// redundant `mov r32, r32` emitted before `br_table` and similar uses.
+    /// PLIRON (`PLIRON_X64_ZEXT_UEXT32`, default on since 2026-12-26, `=0` off):
+    /// treat `uextend.i32` as zeroing the upper 32 bits of its 64-bit destination
+    /// register on x64 (every `uextend.i32` lowering writes a 32-bit GPR),
+    /// dropping the redundant `mov r32, r32` emitted before `br_table`.
     #[inline]
     fn pliron_x64_zext_uext32(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_ZEXT_UEXT32").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_ZEXT_UEXT32").is_none_or(|v| v != "0"))
     }
 
-    /// PLIRON (`PLIRON_X64_JT_BRANCH=1`, opt-in): emit `cmpq $n, idx; jae default`
-    /// inside `JmpTableSeq` instead of a branchless `mov; cmp; cmovb` clamp,
-    /// skipping the indirect table trip for out-of-range indices.
+    /// PLIRON (`PLIRON_X64_JT_BRANCH`, default on since 2026-12-26, `=0` off):
+    /// emit `cmpq $n, idx; jae default` inside `JmpTableSeq` instead of a
+    /// branchless `mov; cmp; cmovb` clamp, skipping the indirect table trip for
+    /// out-of-range indices.
     #[inline]
     fn pliron_x64_jt_branch_ok(&mut self, jt_size: u32) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("PLIRON_X64_JT_BRANCH").is_some_and(|v| v == "1")) {
+        if !*ON.get_or_init(|| std::env::var_os("PLIRON_X64_JT_BRANCH").is_none_or(|v| v != "0")) {
             return false;
         }
         jt_size > 0 && jt_size <= i32::MAX as u32
     }
 
-    /// PLIRON (`PLIRON_X64_SWITCH_PRETEST=1`, opt-in): x64 port of aarch64's
-    /// `PLIRON_SWITCH_PRETEST`. Matches `uextend((c - s) mod W)` (or negative
-    /// `iadd`) feeding a checked `br_table`, pads the front of the jump table
-    /// with `s` copies of `default`, and indexes directly with `c` so the
-    /// subtraction disappears. Padding is capped by `PLIRON_SWITCH_PRETEST_PAD`
-    /// (default 64).
+    /// PLIRON (`PLIRON_X64_SWITCH_PRETEST`, default on since 2026-12-26, `=0` off):
+    /// x64 port of aarch64's `PLIRON_SWITCH_PRETEST`. Matches
+    /// `uextend((c - s) mod W)` (or negative `iadd`) feeding a checked
+    /// `br_table`, pads the front of the jump table with `s` copies of
+    /// `default`, and indexes directly with `c` so the subtraction disappears.
+    /// Padding is capped by `PLIRON_SWITCH_PRETEST_PAD` (default 64).
     fn x64_btsub_pre(&mut self, op: u64, ty: Type, j: u64, n: u64) -> Option<u64> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| {
-            std::env::var_os("PLIRON_X64_SWITCH_PRETEST").is_some_and(|v| v == "1")
+            std::env::var_os("PLIRON_X64_SWITCH_PRETEST").is_none_or(|v| v != "0")
         }) {
             return None;
         }

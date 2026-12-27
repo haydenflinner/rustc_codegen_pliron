@@ -6,8 +6,10 @@
 //! backend dylib.
 
 pub mod armhoist;
+pub mod alpharange;
 pub mod bufpool;
 pub mod codecache;
+pub mod domstore;
 pub mod ehresume;
 mod pmap;
 pub mod argtail;
@@ -69,6 +71,7 @@ pub mod wide128;
 pub mod slotconst;
 pub mod rangechk;
 pub mod satclamp;
+pub mod scalarunroll2;
 pub mod slotpun;
 pub mod constdedup;
 pub mod constsink;

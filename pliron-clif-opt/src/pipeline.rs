@@ -6265,6 +6265,24 @@ fn s_localdse(p: &mut Pipe, _an: &mut Analysis) -> usize {
     dse::local_redundant_stores(&mut p.clctx.func)
 }
 
+fn s_domstore(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let (cfg, _) = an.cfg_dt(&p.clctx.func);
+    domstore::run(&mut p.clctx.func, cfg, p.noalias)
+}
+
+fn s_alpharange(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let (cfg, _) = an.cfg_dt(&p.clctx.func);
+    let k = alpharange::run(&mut p.clctx.func, cfg);
+    if k > 0 {
+        an.invalidate(&p.clctx.func);
+    }
+    k
+}
+
+fn s_scalarunroll2(p: &mut Pipe, an: &mut Analysis) -> usize {
+    scalarunroll2::run(&mut p.clctx.func, an)
+}
+
 fn s_widenpair(p: &mut Pipe, _an: &mut Analysis) -> usize {
     loadfwd::widen_narrow_load_pairs(&mut p.clctx.func)
 }
@@ -7148,7 +7166,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // Sparse grouped destinations as equality/range/bitmask tests (the
         // lexer-switch shape). Same pre-licm position: the case sets still
         // share destinations here, before edge duplication. Opt-in.
-        step("switchadapt", "switchadapt", Gate::OptIn("PLIRON_SWITCHADAPT"), s_switchadapt)
+        step("switchadapt", "switchadapt", Gate::Env("PLIRON_SWITCHADAPT"), s_switchadapt)
             .needs(shape::SWITCH),
         step("licm", "licm", Gate::Flag(FlagId::Licm), s_licm)
             .needs(shape::LOOPS)
@@ -7709,6 +7727,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // `p + d == e` exit tests with `d`, `e` invariant: `p == e - d`.
         // After ivretro, which rewrites a second IV as `p + d`.
         step("ivcmp", "ivcmp", Gate::Env("PLIRON_IVCMP"), s_ivcmp).needs(shape::LOOPS),
+        // Single-compare 2x scalar tail unroll for post-`ivcmp` counted byte loops
+        // (`from_iter`'s `to_ascii_lowercase`). Opt-in: `PLIRON_SCALAR_UNROLL2=1`.
+        step("scalarunroll2", "scalarunroll2", Gate::OptIn("PLIRON_SCALAR_UNROLL2"), s_scalarunroll2)
+            .needs(shape::LOOPS),
         // SCEV-lite consumers: exit-value replacement of a redundant
         // same-step recurrence; then the census (analysis only,
         // `PLIRON_TRACE=pliron::scev`).
@@ -7735,6 +7757,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // merge becomes one `icmp` per element instead of cmp+cmp+select
         // (or two `pcmpgtd` + mask ops per SIMD group).
         step("rgmerge", "rgmerge", Gate::Env("PLIRON_RGPAIR"), s_rgmerge),
+        // Paired unsigned range branch fold (`[lo, hi] U [lo|bit, hi|bit]` ->
+        // `((x & !bit) - lo) <=u (hi - lo)`). Opt-in: `PLIRON_ALPHARANGE=1`.
+        step("alpharange", "alpharange", Gate::OptIn("PLIRON_ALPHARANGE"), s_alpharange)
+            .needs(shape::CONDBR),
         // selargs/seltest resolve the niche selects in edge args, exposing
         // affine relations (`next = cur + 1` cursor pairs) that were opaque
         // to affparm at sameargs2 — one more round drops them, shrinking
@@ -8215,6 +8241,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // re-stores matching a live little-endian wide store). Opt-in:
         // `PLIRON_LOCAL_STORE_DSE=1`.
         step("localdse", "dse", Gate::OptIn("PLIRON_LOCAL_STORE_DSE"), s_localdse)
+            .needs(shape::STORE),
+        // Cross-block redundant-store elimination along single-pred chains
+        // (`StackItem::into_owned`). Opt-in: `PLIRON_DOM_STORE_DSE=1`.
+        step("domstore", "domstore", Gate::OptIn("PLIRON_DOM_STORE_DSE"), s_domstore)
             .needs(shape::STORE),
         // Widen `load.i32`/`uload32` followed by `load.i64` at the same address
         // (same block, or sole-pred `brif` target on an in-bounds stack slot)
