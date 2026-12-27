@@ -524,8 +524,10 @@ pub fn run_with(func: &mut Function, target: &Target, la: &LoopAnalysis) -> usiz
     if !enabled() {
         return 0;
     }
-    let Some(dm) = analyze(func) else { return 0 };
-    let mut k = drop_masks(func, &dm);
+    let bor_opt = pliron_cfg::env_is("PLIRON_DEMANDED_BOR", "1");
+    let mut k = if bor_opt { drop_ushr_ishl(func) } else { 0 };
+    let Some(dm) = analyze(func) else { return k };
+    k += drop_masks_with(func, &dm, bor_opt);
     k += widen(func, &dm, target, la);
     k
 }
@@ -575,14 +577,72 @@ fn known_zero(func: &Function, v: Value, depth: u8) -> u64 {
     }
 }
 
-/// Constant `band`/`bor`/`bxor` on bits nobody demands, plus (when
-/// `PLIRON_DEMANDED_BOR=1`) `bor`/`bxor` whose non-constant operand has
-/// zero in every demanded bit and `ushr(ishl(y, k), k)` when `y`'s top
-/// `k` bits are provably zero (sum_postcard's `(id << 32) | len` repack).
-fn drop_masks(func: &mut Function, dm: &Demanded) -> usize {
-    drop_masks_with(func, dm, pliron_cfg::env_is("PLIRON_DEMANDED_BOR", "1"))
+/// `ushr(ishl(y, k), k)` (optionally through a single `bor` whose other arm is
+/// zero in `[k..w)`) -> `y` when `y`'s top `k` bits are provably zero
+/// (sum_postcard's `(id << 32) | len` repack; `PLIRON_DEMANDED_BOR=1`).
+///
+/// Runs BEFORE `analyze(func)` rather than batched inside `drop_masks_with`:
+/// `ishl(y, k)` demands only the low `w - k` bits of `y`, so `drop_masks_with`
+/// may strip a `uextend(ireduce)` or `band` that zeroes `y`'s top `k` bits.
+/// Aliasing `ushr -> y` widens `y`'s demanded bits to include `[w - k..w)`, so
+/// `analyze` must see the rewritten uses before demanded-bits drops run.
+fn drop_ushr_ishl(func: &mut Function) -> usize {
+    let mut drops: Vec<(Inst, Value, Value)> = Vec::new();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            let InstructionData::Binary { opcode: Opcode::Ushr, args: [x, s] } = func.dfg.insts[i] else {
+                continue;
+            };
+            let r = func.dfg.first_result(i);
+            let ty = func.dfg.value_type(r);
+            let w = ty.bits();
+            let tm = tymask(ty);
+            if !tracked(ty) {
+                continue;
+            }
+            let Some(k) = iconst(func, s).filter(|&k| k > 0 && k < w as u64) else {
+                continue;
+            };
+            let k = k as u32;
+            let top = !(tm >> k) & tm;
+            let shifted_in = ((tm >> k) << k) & tm;
+            let mut src = func.dfg.resolve_aliases(x);
+            // Look through a single `bor` whose other arm is zero in
+            // the bits `ushr` shifts in (`[k..w)`).
+            if let Some(InstructionData::Binary { opcode: Opcode::Bor, args: [a, b] }) =
+                func.dfg.value_def(src).inst().map(|d| func.dfg.insts[d])
+            {
+                if shifted_in & !known_zero(func, a, 4) == 0 {
+                    src = func.dfg.resolve_aliases(b);
+                } else if shifted_in & !known_zero(func, b, 4) == 0 {
+                    src = func.dfg.resolve_aliases(a);
+                }
+            }
+            if let Some(InstructionData::Binary { opcode: Opcode::Ishl, args: [y, s2] }) =
+                func.dfg.value_def(src).inst().map(|d| func.dfg.insts[d])
+                && iconst(func, s2) == Some(k as u64)
+                && top & !known_zero(func, y, 4) == 0
+            {
+                drops.push((i, r, func.dfg.resolve_aliases(y)));
+            }
+        }
+    }
+    let mut k = 0;
+    for (i, r, x) in drops {
+        if !pliron_cfg::bisect("demanded") {
+            continue;
+        }
+        func.layout.remove_inst(i);
+        func.dfg.clear_results(i);
+        func.dfg.change_to_alias(r, x);
+        k += 1;
+    }
+    k
 }
 
+/// Constant `band`/`bor`/`bxor` on bits nobody demands, plus (when
+/// `PLIRON_DEMANDED_BOR=1`) `bor`/`bxor` whose non-constant operand has
+/// zero in every demanded bit.
 fn drop_masks_with(func: &mut Function, dm: &Demanded, bor_opt: bool) -> usize {
     let mut drops: Vec<(Inst, Value, Value)> = Vec::new();
     // `uextend`/`sextend` of `ireduce y` whose extended bits nobody reads,
@@ -606,41 +666,6 @@ fn drop_masks_with(func: &mut Function, dm: &Demanded, bor_opt: bool) -> usize {
                     }
                 }
                 continue;
-            }
-            if bor_opt
-                && let InstructionData::Binary { opcode: Opcode::Ushr, args: [x, s] } = func.dfg.insts[i]
-            {
-                let r = func.dfg.first_result(i);
-                let ty = func.dfg.value_type(r);
-                let w = ty.bits();
-                let tm = tymask(ty);
-                if tracked(ty)
-                    && let Some(k) = iconst(func, s).filter(|&k| k > 0 && k < w as u64)
-                {
-                    let k = k as u32;
-                    let top = !(tm >> k) & tm;
-                    let shifted_in = ((tm >> k) << k) & tm;
-                    let mut src = func.dfg.resolve_aliases(x);
-                    // Look through a single `bor` whose other arm is zero in
-                    // the bits `ushr` shifts in (`[k..w)`).
-                    if let Some(InstructionData::Binary { opcode: Opcode::Bor, args: [a, b] }) =
-                        func.dfg.value_def(src).inst().map(|d| func.dfg.insts[d])
-                    {
-                        if shifted_in & !known_zero(func, a, 4) == 0 {
-                            src = func.dfg.resolve_aliases(b);
-                        } else if shifted_in & !known_zero(func, b, 4) == 0 {
-                            src = func.dfg.resolve_aliases(a);
-                        }
-                    }
-                    if let Some(InstructionData::Binary { opcode: Opcode::Ishl, args: [y, s2] }) =
-                        func.dfg.value_def(src).inst().map(|d| func.dfg.insts[d])
-                        && iconst(func, s2) == Some(k as u64)
-                        && top & !known_zero(func, y, 4) == 0
-                    {
-                        drops.push((i, r, func.dfg.resolve_aliases(y)));
-                        continue;
-                    }
-                }
             }
             let InstructionData::Binary { opcode: opcode @ (Opcode::Band | Opcode::Bor | Opcode::Bxor), args: [a, b] } =
                 func.dfg.insts[i]
@@ -1629,8 +1654,9 @@ mod bor_tests {
     fn run_bor(src: &str) -> (Function, usize) {
         let before = cranelift_reader::parse_functions(src).unwrap().remove(0);
         let mut after = before.clone();
+        let mut n = drop_ushr_ishl(&mut after);
         let dm = analyze(&after).unwrap();
-        let n = drop_masks_with(&mut after, &dm, true);
+        n += drop_masks_with(&mut after, &dm, true);
         cranelift_codegen::verifier::verify_function(
             &after,
             &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
@@ -1729,5 +1755,50 @@ block0(v0: i64, v1: i64):
         );
         assert_eq!(n, 0, "{f}");
         assert_eq!(count_op(&f, Opcode::Ushr), 1, "{f}");
+    }
+
+    /// Regression (Burn double integration / `FnLower::block_arg_bits`):
+    /// `y = uextend.i64(ireduce.i32(v0))` feeds only `ishl(y, 32)` (which
+    /// demands only bits 0..31 of `y`), while `ushr(bor(lo, ishl(y, 32)), 32)`
+    /// collapses to `y` and demands all 64 bits. Batching both drops against
+    /// the same `Demanded`/`known_zero` snapshot strips `uextend(ireduce)` AND
+    /// aliases `ushr -> y -> v0`, leaking `v0`'s upper 32 bits into callers.
+    #[test]
+    fn ushr_bor_ishl_preserves_uextend_of_ireduce() {
+        let (f, n) = run_bor(
+            "function %f(i64, i32) -> i64 {
+block0(v0: i64, v1: i32):
+    v2 = iconst.i64 32
+    v3 = ireduce.i32 v0
+    v4 = uextend.i64 v3
+    v5 = ishl.i64 v4, v2
+    v6 = uextend.i64 v1
+    v7 = bor.i64 v6, v5
+    v8 = ushr.i64 v7, v2
+    return v8
+}",
+        );
+        assert!(n >= 1, "{f}");
+        assert_eq!(count_op(&f, Opcode::Ushr), 0, "{f}");
+        assert_eq!(count_op(&f, Opcode::Uextend), 2, "{f}");
+    }
+
+    /// Same batch-ordering hazard with a low `band` mask instead of `uextend(ireduce)`.
+    #[test]
+    fn ushr_ishl_preserves_band_mask() {
+        let (f, n) = run_bor(
+            "function %f(i64) -> i64 {
+block0(v0: i64):
+    v1 = iconst.i64 0xffff_ffff
+    v2 = iconst.i64 32
+    v3 = band.i64 v0, v1
+    v4 = ishl.i64 v3, v2
+    v5 = ushr.i64 v4, v2
+    return v5
+}",
+        );
+        assert!(n >= 1, "{f}");
+        assert_eq!(count_op(&f, Opcode::Ushr), 0, "{f}");
+        assert_eq!(count_op(&f, Opcode::Band), 1, "{f}");
     }
 }
