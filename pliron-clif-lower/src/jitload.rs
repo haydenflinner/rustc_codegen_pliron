@@ -552,7 +552,8 @@ fn load_unix(bytes: &[u8]) -> Result<LoadedObject, String> {
     // PC-relative relocations from .text to .data/.bss stay within ±2 GiB.
     // On macOS, `MAP_JIT` toggles the entire mapping RW<->RX, so put writable
     // sections in a separate anonymous RW mmap (only allocated if non-empty).
-    let (rx_ptr, rx_total, rw_ptr, rw_total, rw_base_in_rx) = if cfg!(target_os = "macos") {
+    #[cfg(target_os = "macos")]
+    let (rx_ptr, rx_total, rw_ptr, rw_total, rw_base_in_rx) = {
         let rx_p = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -587,7 +588,9 @@ fn load_unix(bytes: &[u8]) -> Result<LoadedObject, String> {
             (ptr::null_mut(), 0)
         };
         (rx_p.cast::<u8>(), rx_pages_len, rw_p, rw_len, false)
-    } else {
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (rx_ptr, rx_total, rw_ptr, rw_total, rw_base_in_rx) = {
         let rw_len = if rw_cur > 0 { align_up(rw_cur, ps) } else { 0 };
         let total = rx_pages_len + rw_len;
         let p = unsafe {
