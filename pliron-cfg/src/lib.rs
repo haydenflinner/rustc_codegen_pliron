@@ -42,6 +42,21 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-27 (`docs/history/2026-12-27-align16-spillvec-a64.md`):
+    // Cap non-escaping over-aligned (>16 B) local `AllocaOp` and internal
+    // `spill_vec` scratch slots at 16 B on AArch64 (`with_notrap()` clearing
+    // `aligned`), eliminating `band(iadd(stack_addr, align-1), -align)` that
+    // hid CubeCL tile-DSL `f16`/`bf16` dynamic `extractelement` scratch slots
+    // from `slotprom`/`loadfwd`/`dse`. Latest-master `CpuGemm (tile-DSL CPU)`
+    // beats LLVM on all 6 `f16`/`bf16` rows: `b=2 1024³` `f16` `40.85 ->
+    // 19.68 ms` (`0.93x` LLVM), `bf16` `40.27 -> 19.44 ms` (`0.77x`/`0.93x`
+    // quiet LLVM); `b=1 512³` `f16` `2.56 -> 1.21 ms` (`0.90x`), `bf16`
+    // `2.62 -> 1.28 ms` (`0.95x`); `b=1 1536³` `f16` `73.83 -> 32.78 ms`
+    // (`0.88x`), `bf16` `76.27 -> 32.76 ms` (`0.90x`); `str` `69-72 -> 4`,
+    // `fcvtl`/`fcvtl2` `40 -> 12`. `popular-10`: 10/10 exact checksums,
+    // `blake3 -0.01M`, 9/10 exact `0.00M`. Test: `align16_local_a64.rs`
+    // (3/3, bidirectional). Off switch: `PLIRON_ALIGN16_LOCAL_A64=0`.
+    "PLIRON_ALIGN16_LOCAL_A64",
     // 2026-12-27 (`docs/history/2026-12-27-vselect-fpromote-flip.md`):
     // Pack 4 adjacent `fpromote.f32(load.f16)` lanes into `load.f16x4` +
     // `fvpromote_f16.f32x4` (`fcvtl.4s, .4h` baseline ARMv8.0-A NEON).
