@@ -42,6 +42,20 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-28 (`docs/history/2026-12-28-align16-spillvec-x64.md`):
+    // Cap internal `spill_vec` and `shuffle256_memory` scratch slots at 16 B
+    // on x86-64 (`with_notrap()` clearing `aligned`; `isa/x64/lower.isle`
+    // emits unaligned `movdqu`/`vmovups` for all 128/256/512-bit vector
+    // accesses). Verified on Linux x86-64 AVX2/FMA/F16C zero-LLVM `cubek`
+    // `gemm_cpu`: `realign` (`and $-0x20`) `8 -> 0` across all four
+    // `unit_composition_kernel_*` objects; `f32` `vo_8` insns `-22%` to
+    // `-24%`, frames `1984/1952 -> 1088/1056 B` (`-45%`), `vmovups` stores
+    // `85 -> 34` (`-60%`), loads `78 -> 30` (`-62%`), non-overlapping
+    // speedups `2.35x` (`Square b=2 1024³`) and `1.44x` (`Square b=1 1536³`);
+    // `f16` `vo_16` frames `768/848 -> 304/336 B` (`-60%`). Test:
+    // `align16_spillvec_x64.rs` (bidirectional on x86-64). Off switch:
+    // `PLIRON_ALIGN16_SPILLVEC_X64=0`.
+    "PLIRON_ALIGN16_SPILLVEC_X64",
     // 2026-12-27 (`docs/history/2026-12-27-align16-spillvec-a64.md`):
     // Cap non-escaping over-aligned (>16 B) local `AllocaOp` and internal
     // `spill_vec` scratch slots at 16 B on AArch64 (`with_notrap()` clearing
