@@ -314,18 +314,20 @@ pub(crate) fn elab_keep_addr_on() -> bool {
     crate::pliron_aarch64_knob(&ON, "PLIRON_ELABKEEP_ADDR")
 }
 
-/// PLIRON (`PLIRON_ELAB_CONST_HOIST=1`, opt-in): when `keep_out_of_loop`
-/// checks whether an instruction's operands lie inside loop `l`, do not let
-/// a 0-operand scalar constant (`iconst`/`f32const`/`f64const`) that
-/// elaboration placed inside `l` trap an otherwise loop-invariant pure
-/// instruction inside `l`. When hoisted, any non-dominating constant operand
-/// is cloned into `e.hoist_block` (same pattern as `PLIRON_ELABKEEP_ADDR`).
-/// Fixes `compute_direct` x86-64: `ishl(outer, 3)` and ~75 downstream
-/// `fcvt`/`fadd`/`insertlane` ops were trapped inside the 8x-unrolled inner
-/// loop header (`122` vs `370-425` GOPS/s, 3.5x slower than LLVM).
+/// PLIRON (`PLIRON_ELAB_CONST_HOIST`, default on; `=0` off): when
+/// `keep_out_of_loop` checks whether an instruction's operands lie inside
+/// loop `l`, do not let a 0-operand scalar constant
+/// (`iconst`/`f32const`/`f64const`) that elaboration placed inside `l` trap
+/// an otherwise loop-invariant pure instruction inside `l`. When hoisted,
+/// any non-dominating constant operand is cloned into `e.hoist_block` (same
+/// pattern as `PLIRON_ELABKEEP_ADDR`).
+/// Verified 2026-12-28: `compute_direct` x86-64 `102-137 -> 399.6-425.6`
+/// GOPS/s (`3.0x-3.4x`, `1.00x-1.10x` LLVM); `popular-10` x86-64 exact
+/// `-19.935M` (`-0.766%`, `-7,328 B` `.text`, 0 regressions, 10/10 exact:
+/// `ripgrep -15.339M`, `image -1.835M`, `httparse -1.640M`, `arrow -1.114M`).
 pub(crate) fn elab_const_hoist_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_ELAB_CONST_HOIST").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("PLIRON_ELAB_CONST_HOIST").as_deref() != Ok("0"))
 }
 
 fn is_iconst_val(func: &Function, v: Value) -> bool {
