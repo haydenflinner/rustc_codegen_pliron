@@ -3854,6 +3854,38 @@ pub fn run_deref(
     let Some(entry) = func.layout.entry_block() else {
         return 0;
     };
+    let probing = PROBE.with(|c| c.get()).is_some();
+    let collect_sstops = |func: &Function,
+                          noalias: &FxHashSet<Value>,
+                          scoped_na: &FxHashSet<Value>,
+                          entry: Block|
+     -> FxHashSet<Value> {
+        SCOPED_REG.with(|c| {
+            c.borrow()
+                .keys()
+                .copied()
+                .filter(|&a| {
+                    scoped_na.contains(&a)
+                        && !noalias.contains(&a)
+                        && matches!(func.dfg.try_value_def(a), Some(ValueDef::Param(b, _))
+                            if b != entry && func.layout.is_block_inserted(b) && func.dfg.block_params(b).contains(&a))
+                })
+                .collect()
+        })
+    };
+    // During a `scopedfwd` probe, `hits` can only increment when
+    // `ScopedNa::build` finds a live non-empty `sstops` set. Checking
+    // before `rpo_of`/`ldst_of`/`isolated_escapes_with_dyn` skips all of
+    // them on functions with no surviving scoped-noalias param.
+    let mut precomputed_sstops: Option<FxHashSet<Value>> = if probing {
+        let ss = collect_sstops(func, noalias, scoped_na, entry);
+        if ss.is_empty() {
+            return 0;
+        }
+        Some(ss)
+    } else {
+        None
+    };
     let rpo_of = |cfg: &ControlFlowGraph| {
         // Reverse postorder.
         let mut post = Vec::new();
@@ -3888,7 +3920,6 @@ pub fn run_deref(
     // that mutation, exactly as the one-shot build did.
     let mut cfg2: Option<ControlFlowGraph> = None;
     let mut rpo = rpo_of(cfg);
-    let probing = PROBE.with(|c| c.get()).is_some();
     // One reachable-block scan builds BOTH the `has_load` early-exit check
     // (replacing the old full-layout scan) and `has_ldst[b]` so `pre` and
     // the forward fixpoint skip `transfer` on pure/branch blocks when
@@ -3990,19 +4021,24 @@ pub fn run_deref(
     // memory, like an operand-frozen operand: a stop here and not in
     // `noalias`, so the store arms kill under both names and
     // `kill_stops` translates locs kept under it.
-    let sstops: FxHashSet<Value> = SCOPED_REG.with(|c| {
-        c.borrow()
-            .keys()
-            .copied()
-            .filter(|&a| {
-                scoped_na.contains(&a)
-                    && !noalias.contains(&a)
-                    && matches!(func.dfg.try_value_def(a), Some(ValueDef::Param(b, _))
-                        if b != entry && func.layout.is_block_inserted(b) && func.dfg.block_params(b).contains(&a))
-            })
-            .collect()
-    });
+    let sstops: FxHashSet<Value> = precomputed_sstops
+        .take()
+        .unwrap_or_else(|| collect_sstops(func, noalias, scoped_na, entry));
     stop.extend(sstops.iter().copied());
+    // During a `scopedfwd` probe, `will_pre` is false and `iso`/`ncc` are
+    // unused if `ScopedNa::build` rejects every candidate. Build `sc`
+    // first so rejected functions skip `isolated_escapes_with_dyn`.
+    let mut precomputed_sc: Option<Option<ScopedNa>> = if probing {
+        let sc = pliron_cfg::asite!("lf::scna", || {
+            ScopedNa::build(func, ps, noalias, scoped_na, cfrozen, nocap, entry, sstops.clone())
+        });
+        if sc.as_ref().is_none_or(|s| s.reg.is_empty()) {
+            return 0;
+        }
+        Some(sc)
+    } else {
+        None
+    };
     let pm = if pre_ms || fwd_ms {
         pliron_cfg::asite!("lf::pmroots", || pmroots(func, ps, &stop, &bnd, pf))
     } else {
@@ -4150,8 +4186,10 @@ pub fn run_deref(
     let nm = NrMemo::default();
     // `PLIRON_SCOPED_NOALIAS`: after `pre`, so the escape scan sees the
     // function the fixpoint runs on.
-    let sc = pliron_cfg::asite!("lf::scna", || {
-        ScopedNa::build(func, ps, noalias, scoped_na, cfrozen, nocap, entry, sstops)
+    let sc = precomputed_sc.take().unwrap_or_else(|| {
+        pliron_cfg::asite!("lf::scna", || {
+            ScopedNa::build(func, ps, noalias, scoped_na, cfrozen, nocap, entry, sstops)
+        })
     });
     if probing && sc.as_ref().is_none_or(|s| s.reg.is_empty()) {
         return 0;

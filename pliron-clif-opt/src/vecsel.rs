@@ -354,6 +354,20 @@ fn use_counts(func: &ir::Function) -> FxHashMap<Value, u32> {
 /// of outer selects rewritten; dead compare/select instructions are swept by
 /// the caller-visible DCE included in the count.
 pub fn merge_nested_eq_selects(func: &mut ir::Function) -> usize {
+    let has_nested_select = func.layout.blocks().any(|b| {
+        func.layout.block_insts(b).any(|inst| {
+            matches!(
+                func.dfg.insts[inst],
+                InstructionData::Ternary {
+                    opcode: Opcode::Select,
+                    args,
+                } if select_parts(func, args[2]).is_some()
+            )
+        })
+    });
+    if !has_nested_select {
+        return 0;
+    }
     let uses = use_counts(func);
     let mut rewrites = Vec::new();
     for b in func.layout.blocks().collect::<Vec<_>>() {

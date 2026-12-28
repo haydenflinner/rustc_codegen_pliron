@@ -4477,6 +4477,19 @@ fn vectorize_i32x4_blockparam_gathers(func: &mut Function) -> usize {
     let Some(entry) = func.layout.entry_block() else {
         return 0;
     };
+    let has_4_i32_params = func.layout.blocks().any(|b| {
+        b != entry
+            && func
+                .dfg
+                .block_params(b)
+                .iter()
+                .filter(|&&p| func.dfg.value_type(p) == types::I32)
+                .count()
+                >= 4
+    });
+    if !has_4_i32_params {
+        return 0;
+    }
 
     #[derive(Clone, Copy)]
     struct InEdge {
