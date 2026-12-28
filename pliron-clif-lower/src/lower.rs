@@ -9868,19 +9868,19 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         self.as_lane(x, et)
                     }
                     None => {
-                        let (p, es) = self.spill_vec(opnds[0], &a);
+                        let (p, es, mf) = self.spill_vec(opnds[0], &a);
                         let addr = self.dyn_index(p, opnds[1], es, false);
-                        self.b.ins().load(et, MemFlagsData::trusted(), addr, 0)
+                        self.b.ins().load(et, mf, addr, 0)
                     }
                 }
             } else {
                 match self.const_int(opnds[1]) {
                     Some(i) => a[i as usize],
                     None => {
-                        let (p, es) = self.spill_vec(opnds[0], &a);
+                        let (p, es, mf) = self.spill_vec(opnds[0], &a);
                         let addr = self.dyn_index(p, opnds[1], es, false);
                         let t = self.b.func.dfg.value_type(a[0]);
-                        self.b.ins().load(t, MemFlagsData::trusted(), addr, 0)
+                        self.b.ins().load(t, mf, addr, 0)
                     }
                 }
             };
@@ -9898,12 +9898,12 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         a[j] = self.b.ins().insertlane(a[j], e, (i % n) as u8);
                     }
                     None => {
-                        let (p, es) = self.spill_vec(opnds[0], &a);
+                        let (p, es, mf) = self.spill_vec(opnds[0], &a);
                         let addr = self.dyn_index(p, opnds[2], es, false);
-                        self.b.ins().store(MemFlagsData::trusted(), e, addr, 0);
+                        self.b.ins().store(mf, e, addr, 0);
                         for (j, x) in a.iter_mut().enumerate() {
                             let o = (j as u32 * vt.bytes()) as i32;
-                            *x = self.b.ins().load(vt, MemFlagsData::trusted(), p, o);
+                            *x = self.b.ins().load(vt, mf, p, o);
                         }
                     }
                 }
@@ -9912,14 +9912,14 @@ impl<'a, 'b> FnLower<'a, 'b> {
             match self.const_int(opnds[2]) {
                 Some(i) => a[i as usize] = e,
                 None => {
-                    let (p, es) = self.spill_vec(opnds[0], &a);
+                    let (p, es, mf) = self.spill_vec(opnds[0], &a);
                     let addr = self.dyn_index(p, opnds[2], es, false);
-                    self.b.ins().store(MemFlagsData::trusted(), e, addr, 0);
+                    self.b.ins().store(mf, e, addr, 0);
                     let t = self.b.func.dfg.value_type(a[0]);
                     for (i, x) in a.iter_mut().enumerate() {
                         *x = self.b.ins().load(
                             t,
-                            MemFlagsData::trusted(),
+                            mf,
                             p,
                             (i as u64 * es) as i32,
                         );
@@ -9991,7 +9991,13 @@ impl<'a, 'b> FnLower<'a, 'b> {
         mask: &[u8; 32],
         rts: &[(u64, ClType)],
     ) -> Vals {
-        let out = self.slot(32, 32);
+        let cap16 = self.spill_vec_cap16(32);
+        let mf = if cap16 {
+            MemFlagsData::new().with_notrap()
+        } else {
+            MemFlagsData::trusted()
+        };
+        let out = self.slot(32, if cap16 { 16 } else { 32 });
         let coalesce = crate::env_is("PLIRON_VSHUF256_SPLIT", "1");
         let mut j = 0usize;
         while j < 32 {
@@ -10020,13 +10026,8 @@ impl<'a, 'b> FnLower<'a, 'b> {
             } else {
                 (1, clt::I8)
             };
-            let x = self
-                .b
-                .ins()
-                .load(ty, MemFlagsData::trusted(), base, off as i32);
-            self.b
-                .ins()
-                .store(MemFlagsData::trusted(), x, out, j as i32);
+            let x = self.b.ins().load(ty, mf, base, off as i32);
+            self.b.ins().store(mf, x, out, j as i32);
             j += width;
         }
         rts.iter()
@@ -10437,10 +10438,17 @@ impl<'a, 'b> FnLower<'a, 'b> {
         // the x86 intrinsic and common portable-SIMD forms.
         let ta = self.b.func.dfg.value_type(a[0]);
         let tb = self.b.func.dfg.value_type(a[1]);
-        let ap = self.slot(32, 32);
-        let bp = self.slot(32, 32);
-        self.b.ins().store(MemFlagsData::trusted(), a[0], ap, 0);
-        self.b.ins().store(MemFlagsData::trusted(), a[1], bp, 0);
+        let cap16 = self.spill_vec_cap16(32);
+        let mf = if cap16 {
+            MemFlagsData::new().with_notrap()
+        } else {
+            MemFlagsData::trusted()
+        };
+        let al = if cap16 { 16 } else { 32 };
+        let ap = self.slot(32, al);
+        let bp = self.slot(32, al);
+        self.b.ins().store(mf, a[0], ap, 0);
+        self.b.ins().store(mf, a[1], bp, 0);
         debug_assert_eq!(ta.bytes(), 32);
         debug_assert_eq!(tb.bytes(), 32);
         let layout = [(0, rt)];
@@ -10473,8 +10481,8 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 {
                     return self.set(op, r);
                 }
-                let (ap, _) = self.spill_vec(opnds[0], &ops[0]);
-                let (bp, _) = self.spill_vec(opnds[1], &ops[1]);
+                let (ap, _, _) = self.spill_vec(opnds[0], &ops[0]);
+                let (bp, _, _) = self.spill_vec(opnds[1], &ops[1]);
                 let r = self.shuffle256_memory(ap, bp, &mask, &rts);
                 return self.set(op, r);
             }
@@ -10486,8 +10494,8 @@ impl<'a, 'b> FnLower<'a, 'b> {
             // made ineligible for ymm.
             let data = &ops[0];
             let idxv = &ops[1];
-            let (dp, es) = self.spill_vec(opnds[0], data);
-            let (ip, ies) = self.spill_vec(opnds[1], idxv);
+            let (dp, es, mf) = self.spill_vec(opnds[0], data);
+            let (ip, ies, imf) = self.spill_vec(opnds[1], idxv);
             let rts = self.ty_leaves(self.res_ty(op));
             let rt0 = rts[0].1;
             let et = rt0.lane_type();
@@ -10501,12 +10509,12 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 let mut v = self.b.ins().vconst(rt, z);
                 for l in 0..rt.lane_count() as u64 {
                     let j = leaf as u64 * lanes_per_leaf + l;
-                    let mut ix = self.b.ins().load(it, MemFlagsData::trusted(), ip, (j * ies) as i32);
+                    let mut ix = self.b.ins().load(it, imf, ip, (j * ies) as i32);
                     ix = self.b.ins().band_imm_u(ix, (lanes - 1) as i64);
                     ix = self.resize(ix, self.tcfg.pointer_type(), false);
                     let off = self.b.ins().imul_imm_s(ix, es as i64);
                     let addr = self.b.ins().iadd(dp, off);
-                    let x = self.b.ins().load(et, MemFlagsData::trusted(), addr, 0);
+                    let x = self.b.ins().load(et, mf, addr, 0);
                     v = self.b.ins().insertlane(v, x, l as u8);
                 }
                 out.push(v);
@@ -10981,7 +10989,14 @@ impl<'a, 'b> FnLower<'a, 'b> {
         pliron_clif_opt::vecsel::fminmax_num(&mut self.b, max, a, b, sem)
     }
 
-    fn spill_vec(&mut self, v: Value, a: &Vals) -> (ir::Value, u64) {
+    fn spill_vec_cap16(&self, al: u64) -> bool {
+        al > 16
+            && ((self.st.target.is_aarch64() && pliron_cfg::env_is("PLIRON_ALIGN16_LOCAL_A64", "1"))
+                || (self.st.target.is_x64()
+                    && pliron_cfg::env_is("PLIRON_ALIGN16_SPILLVEC_X64", "1")))
+    }
+
+    fn spill_vec(&mut self, v: Value, a: &Vals) -> (ir::Value, u64, MemFlagsData) {
         let (sz, al) = size_align(self.ctx, v.get_type(self.ctx));
         // `spill_vec` only creates an internal, non-escaping scratch slot for
         // dynamic `extractelement`/`insertelement`/shuffle. Over-aligned
@@ -10990,9 +11005,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
         // even after `unroll` turns every index into a constant (CubeCL
         // tile-DSL `f16`/`bf16` microkernel: 64+ dead stores, 40 vs 8 fcvtl,
         // 116-119 vs 29 spills, 880B vs 144B frame).
-        let cap16 = al > 16
-            && self.st.target.is_aarch64()
-            && pliron_cfg::env_is("PLIRON_ALIGN16_LOCAL_A64", "1");
+        let cap16 = self.spill_vec_cap16(al);
         let al = if cap16 { 16 } else { al };
         let p = self.slot(sz, al);
         let es = match classify(self.ctx, v.get_type(self.ctx)) {
@@ -11007,7 +11020,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
         for (x, &(o, _)) in a.iter().zip(self.ty_leaves(v.get_type(self.ctx)).iter()) {
             self.b.ins().store(mf, *x, p, o as i32);
         }
-        (p, es)
+        (p, es, mf)
     }
 
     fn dyn_index(&mut self, base: ir::Value, idx: Value, scale: u64, nuw: bool) -> ir::Value {
