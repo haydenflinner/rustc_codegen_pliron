@@ -123,6 +123,140 @@ and [`history/2026-12-26-cubecl-x86-64.md`](history/2026-12-26-cubecl-x86-64.md)
     flat pools, intrusive use lists) while adopting upstream `0.20.0` APIs
     and restoring `ToLLVMOptions` DWARF debug info in `docs/cubecl-burn/latest/cubecl.patch`.
 
+- **User-facing `cpu-pliron` feature & latest-master speed verification (`6b36cf88`, [`history/2026-12-27-burn-feature-and-speed-verify.md`](history/2026-12-27-burn-feature-and-speed-verify.md)):**
+  - Wired zero-LLVM `cpu-pliron` across Burn + CubeCL (`burn = { features = ["cpu-pliron"] }`, works with `default-features = true`, zero `.rs` edits, `0` LLVM crates in `cargo tree`, `0` LLVM symbols in `nm -u`, no `CUBECL_PLIRON_CLIF=1` env var needed; `burn = { features = ["cpu"] }` stays 100% backward compatible with dual LLVM + CLIF).
+  - Latest-master CubeCL card at `6b36cf88` (load `18.4 → 9.5`, 3 interleaved reps, with `PLIRON_VSELECT_MASK` + `PLIRON_SLP_FPROMOTE` + pure-Rust `jitload`): **109 overall** (**SPD 90 / `1.142x`** across 36 rows, **`1.023x`** across the 30 non-f16/bf16-tile-GEMM rows; **CMP 150 / `0.273x`** = 3.67× faster across 405 kernels with **`0/405` slower**, median `1.53 vs 6.51 ms`, pure-Rust `jitload` **`20.0 µs`**; **COR 100**; **MEM 102 / `0.976x`** lower on 9/9 runs, `compute_direct` `0.887x`; object size **`1.082x`** with `41.2%` `<=` LLVM). `PLIRON_VSELECT_MASK` completely closed whole-tensor `reduce` (`1×16M` f32 **`3.492× → 1.024×`**, f16 **`4.924× → 0.822×`**, all 10 `reduce` rows **`0.950×`**); the 6 f16/bf16 `tile-DSL` `CpuGemm` rows remain at **`1.92×–2.05×`** (not moved by `PLIRON_SLP_FPROMOTE`).
+
+## How to use Pliron with Burn today
+
+This is the canonical setup for running Burn's CPU backend through Pliron on
+macOS AArch64 or Linux x86-64. You can adopt **CPU kernel JIT only** (stable
+Rust, zero LLVM dependency) or **full zero-LLVM double integration** (Pliron
+compiles both Burn's host Rust code and every CubeCL CPU kernel).
+
+### Step 1 — Clone and apply the latest-master patches
+
+```sh
+export PLIRON=/path/to/rustc_codegen_pliron   # at or after 6b36cf88
+
+git clone https://github.com/tracel-ai/cubecl.git cubecl-latest
+git -C cubecl-latest checkout ffcd704b8805329dd3a2db234c4aecbf9fa73afb
+git -C cubecl-latest apply "$PLIRON/docs/cubecl-burn/latest/cubecl.patch"
+
+git clone https://github.com/tracel-ai/cubek.git cubek-latest
+git -C cubek-latest checkout b5c1f785facca64f4c4a89dcb64f20adbc4eac1c
+git -C cubek-latest apply "$PLIRON/docs/cubecl-burn/latest/cubek.patch"
+
+git clone https://github.com/tracel-ai/burn.git burn-latest
+git -C burn-latest checkout d81fd7b09602a6898fd386d9c1bc5e4e453785cb
+git -C burn-latest apply "$PLIRON/docs/cubecl-burn/latest/burn.patch"
+```
+
+Re-point the `LOCAL (pliron/kernel-jit-latest)` paths in the three manifests
+to your `$PLIRON` checkout:
+
+```sh
+OLD=/Users/wow/orca/workspaces/rustc_codegen_pliron/neon-arrow
+for f in cubecl-latest/Cargo.toml cubecl-latest/crates/cubecl-llvm/Cargo.toml \
+         cubek-latest/Cargo.toml burn-latest/Cargo.toml; do
+  python3 -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace(sys.argv[2], sys.argv[3]))' \
+    "$f" "$OLD" "$PLIRON"
+done
+```
+
+### Step 2A — Zero-LLVM CPU kernels (stable Rust, no env vars)
+
+Enable Burn's `cpu-pliron` feature in your application's `Cargo.toml` (with
+normal `default-features = true`):
+
+```toml
+[dependencies]
+burn = { path = "/path/to/burn-latest/crates/burn", features = ["cpu-pliron"] }
+# Optional: add "fusion", "train", "vision", "linalg", "signal" — all stay zero-LLVM.
+
+# Required in your workspace root Cargo.toml so pliron/cranelift types unify:
+[patch.crates-io]
+pliron = { path = "/path/to/rustc_codegen_pliron/vendor/pliron" }
+pliron-derive = { path = "/path/to/rustc_codegen_pliron/vendor/pliron/pliron-derive" }
+pliron-llvm = { path = "/path/to/rustc_codegen_pliron/vendor/pliron/pliron-llvm" }
+regalloc2 = { path = "/path/to/rustc_codegen_pliron/vendor/regalloc2" }
+cranelift-codegen = { path = "/path/to/rustc_codegen_pliron/vendor/cranelift-codegen" }
+cranelift-codegen-meta = { path = "/path/to/rustc_codegen_pliron/vendor/cranelift-codegen-meta" }
+cranelift-assembler-x64 = { path = "/path/to/rustc_codegen_pliron/vendor/cranelift-assembler-x64" }
+cranelift-assembler-x64-meta = { path = "/path/to/rustc_codegen_pliron/vendor/cranelift-assembler-x64-meta" }
+```
+
+In Rust code, use `burn::backend::Cpu` and `Device::cpu()` unchanged — no
+`CUBECL_PLIRON_CLIF=1` environment variable is needed because `cpu-pliron`
+omits LLVM at compile time and loads native objects via
+`pliron_clif_lower::jitload`:
+
+```sh
+cargo run --release
+```
+
+Feature matrix across the workspace:
+
+| Crate | Zero-LLVM (pure-Rust `jitload`) | Dual LLVM + CLIF (`CUBECL_PLIRON_CLIF=1` selects CLIF) |
+|---|---|---|
+| `burn` | `features = ["cpu-pliron"]` (default features ON) | `features = ["cpu"]` (or `["cpu-llvm"]`) |
+| `burn-cpu` | default features | `features = ["llvm"]` |
+| `burn-backend-tests` | `--features cpu-pliron,fusion` (or `cpu,fusion`) | `--features cpu-llvm,fusion` |
+| `cubecl` | `features = ["cpu"]` | `features = ["cpu-llvm"]` |
+| `cubecl-cpu` | `--no-default-features --features pliron` | default features |
+
+Verify zero LLVM in your build:
+
+```sh
+# 1. Dependency graph: must print nothing ("nothing to print")
+cargo tree -i llvm-sys
+cargo tree -i tracel-llvm-bundler
+
+# 2. Linked binary: must print 0, and ldd/otool -L shows system libs only
+nm -u target/release/<your-bin> | grep -iE 'LLVM|tracel_llvm' | wc -l
+
+# 3. Runtime trace: every kernel line prints path=clif
+CUBECL_PLIRON_LOG=1 target/release/<your-bin>
+```
+
+### Step 2B — Full zero-LLVM double integration (Pliron host + Pliron kernels)
+
+To also compile Burn's host Rust code without LLVM, install the pinned
+toolchain from `$PLIRON/rust-toolchain.toml` (`nightly-2026-12-19` with
+`rustc-dev`, `rust-src`, `llvm-tools-preview`) and build the release backend
+dylib once:
+
+```sh
+rustup toolchain install nightly-2026-12-19 --component rustc-dev,rust-src,llvm-tools-preview
+cd "$PLIRON"
+cargo build --release
+```
+
+Resolve a content-keyed backend path via `harness/backend_path.py` (this hashes
+the dylib contents and code-affecting `PLIRON_*` flags so Cargo recompiles
+automatically when the backend changes and cannot reuse objects across
+different backend builds; clear any external `RUSTC_WRAPPER` such as `sccache`):
+
+```sh
+DYLIB=$("$PLIRON/harness/backend_path.py")
+export RUSTUP_TOOLCHAIN=nightly-2026-12-19
+export RUSTC_WRAPPER=
+
+# Example: build & run Burn's backend test suite with zero LLVM anywhere
+cd /path/to/burn-latest
+RUSTFLAGS="-Zcodegen-backend=$DYLIB" \
+  cargo test --release -p burn-backend-tests --features cpu-pliron,fusion --test execution_mode
+```
+
+Notes for double integration:
+- On Linux x86-64, `$DYLIB` resolves to `librustc_codegen_pliron.so`; on macOS
+  AArch64, `librustc_codegen_pliron.dylib`.
+- Use `--gc <target-dir>` with `harness/backend_path.py` periodically to prune
+  old keyed backend artifacts from `target/`.
+- If your app links `cubecl-cpu` with dual `cpu` / `cpu-llvm` features enabled,
+  set `CUBECL_PLIRON_CLIF=1` at runtime to select the CLIF + `jitload` path
+  over LLVM ORC.
+
 ## Checkouts and branches
 
 | repo | path | branch | base | what the branch adds |
@@ -374,6 +508,7 @@ kernels; median 1132 vs 712 B). Not rated on the card.
 | 2026-12-27 `lower_to_jit_object` (`bac48fe1`, load 46–56; obj size `1.058x`) | 102 (0.976x) | 150 (0.487x) | 100 | 100 (0.999x) | 113 |
 | **2026-12-27 `+ LEAF_NOFP + a0e06508` (quiet box, load 8.5–19.7; obj size `1.044x`)** | **103 (0.955x)** | **150 (0.226x)** | **100** | **100 (0.996x)** | **114** |
 | 2026-12-27 latest master (`cubecl ffcd704b8`, `01e5a53a`, 36 rows, load 33.8–10.1; obj size `1.085x`) | 86 (1.211x; 0.993x on 25 steady rows) | 150 (0.277x) | 100 | 101 (0.988x) | 107 |
+| **2026-12-27 latest master (`cubecl ffcd704b8`, `6b36cf88`, `+VSELECT_MASK +jitload`, 36 rows, load 18.4–9.5; obj size `1.082x`)** | **90 (1.142x; 1.023x on 30 non-f16/bf16-tile-GEMM rows)** | **150 (0.273x, 0/405 slower)** | **100** | **102 (0.976x)** | **109** |
 
 Follow-up `96d6b98c` (`PLIRON_EDGESINK_PUSHLOAD` default-on) further improved
 the 10-row `pool` interleaved geomean from `1.043x` to **`0.990x`** (and cuts
@@ -387,17 +522,16 @@ geomean, MEM the nine-run RSS geomean. Reproduce with the commands under
 
 ## What is next
 
-- Speed verification of newly-landed upstream kernel shapes (`checked_io`
-  whole-tensor `reduce` via `PLIRON_VSELECT_MASK` and `tile-DSL` `CpuGemm`
-  f16/bf16 via `PLIRON_SLP_FPROMOTE` / `PLIRON_A64_FMLA16`) once flipped
-  default-on.
+- Close the sole remaining latest-upstream throughput gap on AArch64: the 6
+  f16/bf16 `tile-DSL` `CpuGemm` rows (`1.92×–2.05×`, not moved by
+  `PLIRON_SLP_FPROMOTE`; all 30 other rows are at `1.023×`, with all 10
+  `reduce` rows at `0.950×`).
 - x86-64 Haswell codegen follow-ups (see [`history/2026-12-26-cubecl-x86-64.md`](history/2026-12-26-cubecl-x86-64.md)):
   256-bit `i32x8` `icmp`+`select` vectorization (`max_pool2d_with_indices_backward`
   3.08x) and widening non-FMA `<32 x half>` `fadd` to 4× `f32x8` `vaddps`
   (`compute_direct_f16` 2.00x).
-- Wire `burn-cpu` / `burn-cubecl` to forward `cubecl-cpu`'s optional `llvm`
-  feature so downstream Burn apps can opt into zero-LLVM builds via a single
-  Cargo feature flag.
+- Track upstream Burn/CubeCL master drift and re-run E2E verification as
+  upstream evolves.
 - Upstream the `pliron` flat-pool / interned-attribute APIs (or provide a
   compatibility shim) so `docs/cubecl-burn/latest/cubecl.patch` shrinks to just
   the `jitload` + CLIF engine hook.

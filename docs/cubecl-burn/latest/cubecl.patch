@@ -287,27 +287,34 @@ index 82bfa9404..c5844ab1c 100644
  
          let vec_ty = {
 diff --git a/crates/cubecl-cpu/Cargo.toml b/crates/cubecl-cpu/Cargo.toml
-index a90d79017..1f1e1289b 100644
+index a90d79017..ebbc9e9d3 100644
 --- a/crates/cubecl-cpu/Cargo.toml
 +++ b/crates/cubecl-cpu/Cargo.toml
-@@ -20,12 +20,16 @@ workspace = true
- default = [
+@@ -17,15 +17,21 @@ workspace = true
+ 
+ 
+ [features]
+-default = [
++default = ["pliron", "llvm"]
++
++# Zero-LLVM CPU runtime via pliron-clif-lower + pure-Rust jitload.
++pliron = [
      "std",
      "persistence",
-+    "llvm",
      "cubecl-server/default",
      "cubecl-common/default",
      "cubecl-core/default",
-     "cubecl-llvm/default",
+-    "cubecl-llvm/default",
++    "cubecl-llvm/std",
  ]
  
 +# Enable LLVM IR + ORC JIT backend in cubecl-llvm. Disable (`--no-default-features
-+# --features std,persistence`) for a zero-LLVM CPU runtime via pliron-clif-lower.
-+llvm = ["cubecl-llvm/llvm"]
++# --features pliron`) for a zero-LLVM CPU runtime via pliron-clif-lower.
++llvm = ["cubecl-llvm/llvm", "cubecl-llvm/default"]
  jitdump = ["cubecl-llvm/jitdump"]
  pliron-dump = ["cubecl-llvm/pliron-dump"]
  persistence = ["cubecl-server/persistence"]
-@@ -45,7 +49,7 @@ cubecl-common = { workspace = true, features = [
+@@ -45,7 +51,7 @@ cubecl-common = { workspace = true, features = [
  cubecl-core = { workspace = true, features = [
      "std",
  ] }
@@ -4167,3 +4174,40 @@ index 0e49e98d8..232ff6ea6 100644
              if func.get_entrypoint_abi(ctx).is_some() {
                  func.set_arg_attr(ctx, id, &ATTR_BUILTIN, Box::new(BuiltInAttr(builtin)));
              }
+diff --git a/crates/cubecl/Cargo.toml b/crates/cubecl/Cargo.toml
+index 6585dede4..cb259b368 100644
+--- a/crates/cubecl/Cargo.toml
++++ b/crates/cubecl/Cargo.toml
+@@ -23,7 +23,6 @@ default = [
+     "stdlib",
+     "cubecl-core/default",
+     "cubecl-cuda?/default",
+-    "cubecl-cpu?/default",
+     "cubecl-hip?/default",
+     "cubecl-metal?/default",
+     "cubecl-wgpu?/default",
+@@ -68,7 +67,9 @@ tokio = ["cubecl-core/tokio"]
+ 
+ # Runtimes. A kernel library depends on this crate with none of them on and
+ # compiles against no runtime at all; a binary turns on the ones it links.
+-cpu = ["cubecl-cpu"]
++cpu = ["cubecl-cpu", "cubecl-cpu/pliron"]
++# Enable LLVM IR + ORC JIT alongside the pure-Rust pliron-clif-lower CPU runtime.
++cpu-llvm = ["cpu", "cubecl-cpu/llvm"]
+ cuda = ["cubecl-cuda"]
+ cuda-cpp = ["cubecl-cuda?/cpp"]
+ cuda-ptx-wmma = ["cubecl-cuda?/ptx-wmma"]
+diff --git a/examples/throughput/Cargo.toml b/examples/throughput/Cargo.toml
+index aed9957a1..ce56e23ad 100644
+--- a/examples/throughput/Cargo.toml
++++ b/examples/throughput/Cargo.toml
+@@ -24,7 +24,8 @@ wgpu-msl = ["wgpu", "cubecl/wgpu-msl"] # MSL (via wgpu)
+ # Native backends.
+ # `cuda` runs the LLVM backend, `cuda-cpp` the transpiler through NVRTC -- the same
+ # split as `hip`/`hip-cpp`, and the point of comparison between the two paths.
+-cpu = ["cubecl/cpu"]
++cpu = ["cubecl/cpu-llvm"]
++cpu-pliron = ["cubecl/cpu"]
+ cuda = ["cubecl/cuda"]
+ cuda-cpp = ["cuda", "cubecl/cuda-cpp"]
+ hip = ["cubecl/hip"]

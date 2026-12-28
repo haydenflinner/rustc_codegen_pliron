@@ -5,6 +5,13 @@
 **Host:** Apple M3 Max (aarch64, macOS, 36 GB RAM)  
 **Toolchain:** `nightly-2026-12-19` (`rustc_codegen_pliron` host build) / stable 1.99 (`cubecl`/`cubek` stock-host control)
 
+> **Post-report milestones landed same day (2026-12-27):** Every blocker listed in §5 below except the 6 f16/bf16 `tile-DSL` `CpuGemm` rows has since been closed and verified:
+> 1. **Pure-Rust ELF/Mach-O `jitload`** (`f2148ecd` / `c79f04c7`) removes `tracel-llvm-bundler` and `llvm-sys` from the link completely (`0` LLVM symbols, `~2.0–2.2×` smaller binaries, `20–39 µs` loads vs `~242 µs` ORC), exposed to Burn users as **`burn = { features = ["cpu-pliron"] }`** with `default-features = true` and no env vars.
+> 2. **Linux x86-64 zero-LLVM double integration** (`big-vps`, Intel i7-7700 AVX2/FMA/F16C): **4,435 passing tests** (`1,505/1,505` `cubecl-cpu` + `2,930/2,930` `burn-backend-tests`, `0` pliron-only failures, `14,272` CLIF kernels, `0` LLVM kernels) and 5 compiler bugs fixed with bidirectional regression tests ([`2026-12-27-burn-x64-and-jitload.md`](2026-12-27-burn-x64-and-jitload.md)).
+> 3. **`vendor/pliron` rebased to upstream `v0.20.0`** (`6cc0a140`), restoring `ToLLVMOptions` DWARF debug info in `cubecl.patch`.
+> 4. **Latest-master speed re-verification (`6b36cf88`):** `PLIRON_VSELECT_MASK` closed whole-tensor `reduce` (`1×16M` f32 **`3.49× → 1.024×`**, f16 **`4.92× → 0.822×`**, all 10 `reduce` rows **`0.950×`**); card jumped **`107 → 109`** (`SPD 90 / 1.142×`, `1.023×` on all 30 non-f16/bf16-tile-GEMM rows; `CMP 150 / 0.273×` with **`0/405` slower**; `MEM 102 / 0.976×`). The 6 f16/bf16 `tile-DSL` `CpuGemm` rows remain at `1.92×–2.05×` ([`2026-12-27-burn-feature-and-speed-verify.md`](2026-12-27-burn-feature-and-speed-verify.md)).
+> 5. **Try it today:** Canonical step-by-step instructions (feature flag, toolchain pin, keyed backend path, zero-LLVM verification) are in [`docs/cubecl-burn.md#how-to-use-pliron-with-burn-today`](../cubecl-burn.md#how-to-use-pliron-with-burn-today).
+
 ## Executive Summary
 
 We brought the `rustc_codegen_pliron` integration up to **latest upstream master** of Burn, CubeCL, and CubeK (zero Burn `.rs` compatibility edits required) and ran the full **zero-LLVM double integration** — compiling Burn's host Rust code with `-Zcodegen-backend=librustc_codegen_pliron.dylib` *and* JIT-compiling every CubeCL CPU kernel through `CUBECL_PLIRON_CLIF=1` in the same process.
