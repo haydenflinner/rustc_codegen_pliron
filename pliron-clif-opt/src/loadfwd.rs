@@ -5234,10 +5234,13 @@ fn edge_pre_inner(
         // every missing pred were carried, which `out` already rejects.
         return None;
     }
-    // `PLIRON_LOADPRE_MAXMISS=<N>` (opt-in): skip `edge_pre` when it would
-    // insert more than `N` compensating loads to serve one load.
+    // `PLIRON_LOADPRE_MAXMISS=<N>` (default `2` in `DEFAULT_VALUES`; `=0`
+    // disables the cap): skip `edge_pre` when it would insert more than `N`
+    // compensating loads to serve one load.
     static MAXMISS: pliron_cfg::EnvMemo<Option<usize>> = pliron_cfg::EnvMemo::new(|| {
-        pliron_cfg::env_get("PLIRON_LOADPRE_MAXMISS").and_then(|v| v.parse().ok())
+        pliron_cfg::env_get("PLIRON_LOADPRE_MAXMISS")
+            .and_then(|v| v.parse().ok())
+            .filter(|&n| n > 0)
     });
     if let Some(m) = *MAXMISS
         && real > m

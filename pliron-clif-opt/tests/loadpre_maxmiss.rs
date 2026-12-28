@@ -144,14 +144,27 @@ fn keeps_one_miss_under_cap_two() {
 }
 
 #[test]
-fn unset_keeps_three_miss() {
-    if rerun("unset_keeps_three_miss", None) {
+fn zero_disables_cap_and_keeps_three_miss() {
+    if rerun("zero_disables_cap_and_keeps_three_miss", Some("0")) {
         return;
     }
     let orig = parse(THREE_MISS);
     let mut f = orig.clone();
     let n = run_lf(&mut f);
     verify(&f);
-    assert!(n >= 1, "expected 3-miss PRE allowed when unset:\n{}", f.display());
+    assert!(n >= 1, "expected 3-miss PRE allowed when MAXMISS=0:\n{}", f.display());
+    assert!(check(&orig, &f, &Facts::default(), &Config::default()).is_ok());
+}
+
+#[test]
+fn default_skips_three_miss() {
+    if rerun("default_skips_three_miss", None) {
+        return;
+    }
+    let orig = parse(THREE_MISS);
+    let mut f = orig.clone();
+    let n = run_lf(&mut f);
+    verify(&f);
+    assert_eq!(n, 0, "expected default MAXMISS=2 to skip 3-miss PRE:\n{}", f.display());
     assert!(check(&orig, &f, &Facts::default(), &Config::default()).is_ok());
 }

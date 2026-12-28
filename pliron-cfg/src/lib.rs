@@ -3336,6 +3336,19 @@ pub const DEFAULT_ON: &[&str] = &[
 /// the same way `env_is` sees `DEFAULT_ON`. Kill switch for a cap is
 /// usually `=0` (off).
 pub const DEFAULT_VALUES: &[(&str, &str)] = &[
+    // 2026-12-28 (`docs/history/2026-12-28-loadpre-maxmiss-flip-and-wasm-optins.md`):
+    // Cap `loadfwd::edge_pre` compensating loads at 2 (`=0` disables cap).
+    // Wasm32 `ripgrep` (`PikeVM::search_imp`): `i32.load 319 -> 263`
+    // (`84: 48 -> 7`, `36: 19 -> 4`), `TF ins 6,074 -> 5,708 (-366)`,
+    // `TF mov 726 -> 610 (-116)`, `x16 36 -> 18`, `k_run(4) 0.978x -> 0.878x`,
+    // 5/5 wasm sizes shrank (`image -2,533 B`, `ripgrep -1,409 B`,
+    // `zstd -319 B`, `csv -290 B`, `httparse -77 B`). Native x86-64 Popular-9
+    // exact callgrind (`293c6353`, 9/9 checksums exact): `ripgrep -13.31M Ir
+    // (-2.1839%, -1,904 B .text)`, `csv -190k`, `blake3 -39k`, `tokio -80k`,
+    // `image -27k (-1,648 B)`, `rayon -12k`, `httparse +0`, `sha2 +60`,
+    // `zstd +1.11M (+0.34%, -720 B)`; total `.text -4,976 B` (0 regressions).
+    // Test: `loadpre_maxmiss.rs`.
+    ("PLIRON_LOADPRE_MAXMISS", "2"),
     // 2026-12-18: raw-deflate compress the embedded LTO IR payload
     // (`src/lto.rs`, `miniz_oxide` level 2, `MAGIC_Z` tag; backward
     // compatible with uncompressed `MAGIC`). Shrinks `libsyn.rlib`
