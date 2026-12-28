@@ -52,7 +52,7 @@ CLIF_ENV = {}
 
 
 def run(cmd, cwd, clif, extra_env=None):
-    """One process under /usr/bin/time -l; returns (stdout+stderr, kernels, rss_kb, seconds)."""
+    """One process with peak RSS; returns (stdout+stderr, kernels, rss_kb, seconds, rc)."""
     fd, logf = tempfile.mkstemp(prefix="cubecl-pliron-", suffix=".log")
     os.close(fd)
     env = {**os.environ, "CUBECL_PLIRON_LOG": logf, "RUST_BACKTRACE": "0", **(extra_env or {})}
@@ -61,9 +61,22 @@ def run(cmd, cwd, clif, extra_env=None):
         env["CUBECL_PLIRON_CLIF"] = "1"
         env.update(CLIF_ENV)
     t0 = time.time()
-    p = subprocess.run(["/usr/bin/time", "-l"] + cmd, cwd=cwd, env=env, capture_output=True, text=True,
-                       errors="replace")
-    dt = time.time() - t0
+    if sys.platform == "darwin":
+        p = subprocess.run(["/usr/bin/time", "-l"] + cmd, cwd=cwd, env=env, capture_output=True, text=True,
+                           errors="replace")
+        dt = time.time() - t0
+        rss = RSS.search(p.stderr)
+        rss_kb = int(rss.group(1)) // 1024 if rss else None
+        out_txt, rc = p.stdout + p.stderr, p.returncode
+    else:
+        with tempfile.TemporaryFile() as outf:
+            proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=outf, stderr=subprocess.STDOUT)
+            _, status, rusage = os.wait4(proc.pid, 0)
+            dt = time.time() - t0
+            outf.seek(0)
+            out_txt = outf.read().decode("utf-8", "replace")
+            rc = os.waitstatus_to_exitcode(status)
+            rss_kb = int(rusage.ru_maxrss) if rusage.ru_maxrss else None
     txt = open(logf).read()
     os.unlink(logf)
     path = "clif" if clif else "llvm"
@@ -72,9 +85,7 @@ def run(cmd, cwd, clif, extra_env=None):
         if m.group(1) != path:
             sys.exit(f"{cmd[0]}: kernel compiled on path {m.group(1)}, expected {path}")
         kernels.append((m.group(2), int(m.group(3)), int(m.group(4)), int(m.group(5))))
-    rss = RSS.search(p.stderr)
-    rss_kb = int(rss.group(1)) // 1024 if rss else None
-    return p.stdout + p.stderr, kernels, rss_kb, dt, p.returncode
+    return out_txt, kernels, rss_kb, dt, rc
 
 
 def med(xs):
@@ -151,8 +162,19 @@ def main():
                         if cur and m:
                             t = float(m.group(1)) * {"ns": 1e-9, "µs": 1e-6, "us": 1e-6, "ms": 1e-3, "s": 1.0}[m.group(2)]
                             spd.setdefault(f"{wname}: {cur}", {}).setdefault(path, []).append((1.0 / t, "1/s"))
-    res = {"host": subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True,
-                                  text=True).stdout.strip() or os.uname().machine,
+    if sys.platform == "darwin":
+        host = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True,
+                              text=True).stdout.strip() or os.uname().machine
+    else:
+        host = os.uname().machine
+        try:
+            for line in open("/proc/cpuinfo"):
+                if line.startswith("model name"):
+                    host = line.split(":", 1)[1].strip()
+                    break
+        except OSError:
+            pass
+    res = {"host": host,
            "load": {"start": round(load0, 1), "end": round(os.getloadavg()[0], 1)},
            "reps": a.reps, "clif_env": CLIF_ENV, "spd": {}, "cmp": {}, "cmp_codegen": {}, "cold": {}, "mem": {}, "size": {}}
     for k, v in spd.items():

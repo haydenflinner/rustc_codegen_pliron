@@ -122,6 +122,25 @@ Measured via `harness/cubecl_bench.py --cubecl ~/code/cubecl-latest --reps 3 --c
 | `pool` | `adaptive_avg_pool2d_fwd_reduce` | `1.358×` | `1.405×` | `566.3 1/s` | `402.9 1/s` |
 | `pool` | `adaptive_avg_pool2d_bwd_reduce` | `1.130×` | `1.130×` | `737.5 1/s` | `652.7 1/s` |
 
-## 3. Canonical How-To Guide
+## 3. Clean-Sweep Re-Verification at `84d0614f` (`PLIRON_ALIGN16_LOCAL_A64` Default-On)
+
+Measured on `84d0614f` with zero env flags (`harness/cubecl_bench.py --cubecl ~/code/cubecl-latest --reps 3 --cubek-samples 5 --tag align16-default`, load `31.1 → 19.4`):
+
+| Metric | `01e5a53a` | `6b36cf88` | **`84d0614f` (default-on)** |
+|---|---:|---:|---:|
+| **Overall card** | `107` | `109` | **`111`** |
+| **SPD (36 rows)** | `86` (`1.211×`) | `90` (`1.142×`) | **`97` (`1.044×`)** |
+| — `gemm_cpu` (all 9 rows) | `1.59×` | `1.594×` | **`0.981×`** (`f16`: `0.870×`/`0.923×`/`0.924×`; `bf16`: `0.994×`/`1.019×`/`1.014×`; `f32`: `1.021×–1.051×`) |
+| — `reduce` (all 10 rows) | `1.19×` | `0.950×` | **`0.989×`** (`whole tensor f16`: `0.939×`, `f32`: `1.044×`; `many short rows f16`: `0.621×`) |
+| — `memory` (3 rows) | `0.970×` | `1.013×` | **`0.993×`** |
+| — `compute_direct` (3 rows) | `1.039×` | `1.002×` | `1.048×` |
+| — `contiguous` (1 row) | `1.089×` | `1.201×` | `1.050×` |
+| — `pool` (10 rows) | `1.106×` | `1.090×` | `1.184×` (`max_pool2d` resnet `0.972×`/`0.988×`; `adaptive_avg` `1.11×–1.50×`) |
+| **CMP (405 kernels)** | `150` (`0.277×`) | `150` (`0.273×`) | **`150` (`0.280×`, 3.57× faster; `18.0 µs` `jitload` vs `64.0 µs` ORC; cold `0.537×`)** |
+| **MEM (9 runs)** | `101` (`0.988×`) | `102` (`0.976×`) | **`103` (`0.965×`, lower on 9/9 runs; `compute_direct` `0.879×`, `reduce` `0.911×`)** |
+| **Object size (405 kernels)** | `1.085×` | `1.082×` | **`1.078×`** (`364.7 vs 324.6 KB`, `169/405 = 41.7%` `<=` LLVM) |
+| **Correctness (`COR 100`)** | 4,433 pass | — | **`cubecl-cpu` 1,503/1,503 + zero-LLVM `burn-backend-tests --features cpu-pliron,fusion` 2,930/2,930** non-upstream (`0` pliron-only failures, `1` shared upstream `graph_capture`, `8` ignored, `10,163` CLIF kernels, `0` LLVM kernels, `18.2 min` wall time) |
+
+## 4. Canonical How-To Guide
 
 Added the canonical end-user guide to [`docs/cubecl-burn.md#how-to-use-pliron-with-burn-today`](../cubecl-burn.md#how-to-use-pliron-with-burn-today) covering both zero-LLVM CPU kernel JIT (stable Rust, `burn = { features = ["cpu-pliron"] }`) and full zero-LLVM double integration (`nightly-2026-12-19` + keyed `-Zcodegen-backend`), and linked the maintainer switch-case report ([`2026-12-27-burn-e2e-report.md`](2026-12-27-burn-e2e-report.md)) directly to it.

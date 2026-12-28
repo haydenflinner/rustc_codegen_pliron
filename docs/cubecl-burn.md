@@ -125,7 +125,8 @@ and [`history/2026-12-26-cubecl-x86-64.md`](history/2026-12-26-cubecl-x86-64.md)
 
 - **User-facing `cpu-pliron` feature & latest-master speed verification (`6b36cf88`, [`history/2026-12-27-burn-feature-and-speed-verify.md`](history/2026-12-27-burn-feature-and-speed-verify.md)):**
   - Wired zero-LLVM `cpu-pliron` across Burn + CubeCL (`burn = { features = ["cpu-pliron"] }`, works with `default-features = true`, zero `.rs` edits, `0` LLVM crates in `cargo tree`, `0` LLVM symbols in `nm -u`, no `CUBECL_PLIRON_CLIF=1` env var needed; `burn = { features = ["cpu"] }` stays 100% backward compatible with dual LLVM + CLIF).
-  - Latest-master CubeCL card at `6b36cf88` (load `18.4 → 9.5`, 3 interleaved reps, with `PLIRON_VSELECT_MASK` + `PLIRON_SLP_FPROMOTE` + pure-Rust `jitload`): **109 overall** (**SPD 90 / `1.142x`** across 36 rows, **`1.023x`** across the 30 non-f16/bf16-tile-GEMM rows; **CMP 150 / `0.273x`** = 3.67× faster across 405 kernels with **`0/405` slower**, median `1.53 vs 6.51 ms`, pure-Rust `jitload` **`20.0 µs`**; **COR 100**; **MEM 102 / `0.976x`** lower on 9/9 runs, `compute_direct` `0.887x`; object size **`1.082x`** with `41.2%` `<=` LLVM). `PLIRON_VSELECT_MASK` completely closed whole-tensor `reduce` (`1×16M` f32 **`3.492× → 1.024×`**, f16 **`4.924× → 0.822×`**, all 10 `reduce` rows **`0.950×`**); the 6 f16/bf16 `tile-DSL` `CpuGemm` rows remain at **`1.92×–2.05×`** (not moved by `PLIRON_SLP_FPROMOTE`).
+  - Latest-master CubeCL card at `6b36cf88` (load `18.4 → 9.5`, 3 interleaved reps, with `PLIRON_VSELECT_MASK` + `PLIRON_SLP_FPROMOTE` + pure-Rust `jitload`): **109 overall** (**SPD 90 / `1.142x`** across 36 rows, **`1.023x`** across the 30 non-f16/bf16-tile-GEMM rows; **CMP 150 / `0.273x`** = 3.67× faster across 405 kernels with **`0/405` slower**, median `1.53 vs 6.51 ms`, pure-Rust `jitload` **`20.0 µs`**; **COR 100**; **MEM 102 / `0.976x`** lower on 9/9 runs, `compute_direct` `0.887x`; object size **`1.082x`** with `41.2%` `<=` LLVM).
+  - **Clean-sweep latest-master CubeCL card at `84d0614f` (`+PLIRON_ALIGN16_LOCAL_A64` default-on, zero env flags, load `31.1 → 19.4`, 3 interleaved reps):** **111 overall** (**SPD 97 / `1.044x`** across all 36 rows: **`gemm_cpu` `0.981x`** across all 9 f32/f16/bf16 rows with f16 `0.870×–0.924×` and bf16 `0.994×–1.019×`, **`reduce` `0.989x`** across all 10 rows, **`memory` `0.993x`**, `compute_direct` `1.048x`, `contiguous` `1.050x`, `pool` `1.184x`; **CMP 150 / `0.280x`** = 3.57× faster across 405 kernels, median `1.61 vs 6.78 ms`, pure-Rust `jitload` **`18.0 µs`**, cold start `0.537x`; **COR 100** re-verified with **`cubecl-cpu` 1,503/1,503** + zero-LLVM **`burn-backend-tests --features cpu-pliron,fusion` 2,930/2,930** non-upstream in `18.2 min` with `10,163` CLIF kernels and `0` LLVM kernels; **MEM 103 / `0.965x`** lower on 9/9 runs; object size **`1.078x`** with `41.7%` `<=` LLVM).
 
 ## How to use Pliron with Burn today
 
@@ -182,8 +183,12 @@ pliron-llvm = { path = "/path/to/rustc_codegen_pliron/vendor/pliron/pliron-llvm"
 regalloc2 = { path = "/path/to/rustc_codegen_pliron/vendor/regalloc2" }
 cranelift-codegen = { path = "/path/to/rustc_codegen_pliron/vendor/cranelift-codegen" }
 cranelift-codegen-meta = { path = "/path/to/rustc_codegen_pliron/vendor/cranelift-codegen-meta" }
+cranelift-object = { path = "/path/to/rustc_codegen_pliron/vendor/cranelift-object" }
 cranelift-assembler-x64 = { path = "/path/to/rustc_codegen_pliron/vendor/cranelift-assembler-x64" }
 cranelift-assembler-x64-meta = { path = "/path/to/rustc_codegen_pliron/vendor/cranelift-assembler-x64-meta" }
+cranelift-interpreter = { path = "/path/to/rustc_codegen_pliron/vendor/cranelift-interpreter" }
+cranelift-reader = { path = "/path/to/rustc_codegen_pliron/vendor/cranelift-reader" }
+rsasm = { path = "/path/to/rustc_codegen_pliron/vendor/rsasm" }
 ```
 
 In Rust code, use `burn::backend::Cpu` and `Device::cpu()` unchanged — no
@@ -508,7 +513,8 @@ kernels; median 1132 vs 712 B). Not rated on the card.
 | 2026-12-27 `lower_to_jit_object` (`bac48fe1`, load 46–56; obj size `1.058x`) | 102 (0.976x) | 150 (0.487x) | 100 | 100 (0.999x) | 113 |
 | **2026-12-27 `+ LEAF_NOFP + a0e06508` (quiet box, load 8.5–19.7; obj size `1.044x`)** | **103 (0.955x)** | **150 (0.226x)** | **100** | **100 (0.996x)** | **114** |
 | 2026-12-27 latest master (`cubecl ffcd704b8`, `01e5a53a`, 36 rows, load 33.8–10.1; obj size `1.085x`) | 86 (1.211x; 0.993x on 25 steady rows) | 150 (0.277x) | 100 | 101 (0.988x) | 107 |
-| **2026-12-27 latest master (`cubecl ffcd704b8`, `6b36cf88`, `+VSELECT_MASK +jitload`, 36 rows, load 18.4–9.5; obj size `1.082x`)** | **90 (1.142x; 1.023x on 30 non-f16/bf16-tile-GEMM rows)** | **150 (0.273x, 0/405 slower)** | **100** | **102 (0.976x)** | **109** |
+| 2026-12-27 latest master (`cubecl ffcd704b8`, `6b36cf88`, `+VSELECT_MASK +jitload`, 36 rows, load 18.4–9.5; obj size `1.082x`) | 90 (1.142x; 1.023x on 30 non-f16/bf16-tile-GEMM rows) | 150 (0.273x, 0/405 slower) | 100 | 102 (0.976x) | 109 |
+| **2026-12-28 latest master (`cubecl ffcd704b8`, `84d0614f`, `+ALIGN16_LOCAL_A64` default-on, 36 rows, load 31.1–19.4; obj size `1.078x`)** | **97 (1.044x; `gemm_cpu` 0.981x, `reduce` 0.989x)** | **150 (0.280x, 18 µs `jitload`)** | **100** | **103 (0.965x)** | **111** |
 
 Follow-up `96d6b98c` (`PLIRON_EDGESINK_PUSHLOAD` default-on) further improved
 the 10-row `pool` interleaved geomean from `1.043x` to **`0.990x`** (and cuts
@@ -522,16 +528,13 @@ geomean, MEM the nine-run RSS geomean. Reproduce with the commands under
 
 ## What is next
 
-- Close the sole remaining latest-upstream throughput gap on AArch64: the 6
-  f16/bf16 `tile-DSL` `CpuGemm` rows (`1.92×–2.05×`, not moved by
-  `PLIRON_SLP_FPROMOTE`; all 30 other rows are at `1.023×`, with all 10
-  `reduce` rows at `0.950×`).
-- x86-64 Haswell codegen follow-ups (see [`history/2026-12-26-cubecl-x86-64.md`](history/2026-12-26-cubecl-x86-64.md)):
-  256-bit `i32x8` `icmp`+`select` vectorization (`max_pool2d_with_indices_backward`
-  3.08x) and widening non-FMA `<32 x half>` `fadd` to 4× `f32x8` `vaddps`
-  (`compute_direct_f16` 2.00x).
-- Track upstream Burn/CubeCL master drift and re-run E2E verification as
-  upstream evolves.
+- Linux x86-64 latest-master CubeCL parity card verification on `7f2d9cdc`
+  (with `PLIRON_ALIGN16_SPILLVEC_X64` default-on and the AVX2 `bf16`
+  width-contract fix).
+- Real-application Burn benchmark (`enclosure-net` MCTS inference, training,
+  wasm32, and host compile time).
+- Minor AArch64 `adaptive_avg_pool2d` (`1.24×–1.50×`) tail and x86-64 Haswell
+  codegen follow-ups (see [`history/2026-12-26-cubecl-x86-64.md`](history/2026-12-26-cubecl-x86-64.md)).
 - Upstream the `pliron` flat-pool / interned-attribute APIs (or provide a
   compatibility shim) so `docs/cubecl-burn/latest/cubecl.patch` shrinks to just
   the `jitload` + CLIF engine hook.
