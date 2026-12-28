@@ -1112,11 +1112,32 @@ pub fn run(ctx: &mut Context, func: Ptr<Operation>) {
     }
 }
 
+/// Whether `op` is a same-length `<n x f32> <-> <n x i32>` bitcast (a zero-cost
+/// register reinterpret on AVX2/AVX-512 when `PLIRON_VSELECT_WIDE_BITCAST=1`).
+fn wide_bitcast_ok(ctx: &Context, op: Ptr<Operation>) -> bool {
+    let o = op.deref(ctx);
+    if o.get_num_operands() != 1 || o.get_num_results() != 1 {
+        return false;
+    }
+    let src = o.get_operand(ctx, 0).get_type(ctx);
+    let dst = o.get_result(ctx, 0).get_type(ctx);
+    let (Some((se, sn)), Some((de, dn))) = (vec_of(ctx, src), vec_of(ctx, dst)) else {
+        return false;
+    };
+    if sn != dn {
+        return false;
+    }
+    let f32h: TypeHandle = FP32Type::get(ctx).into();
+    let i32h: TypeHandle = IntegerType::get(ctx, 32, Signedness::Signless).into();
+    (se == f32h || se == i32h) && (de == f32h || de == i32h)
+}
+
 /// Whether `op` has a ymm/zmm lowering for every wide `<n x f32>` (or
 /// `<n x i32>` when `PLIRON_VSELECT_WIDE=1`) it touches.
 fn wide_op(ctx: &Context, op: Ptr<Operation>) -> bool {
     let id = Operation::get_opid(op, ctx);
     let wide_sel = crate::env_is("PLIRON_VSELECT_WIDE", "1");
+    let wide_bc = wide_sel && crate::env_is("PLIRON_VSELECT_WIDE_BITCAST", "1");
     macro_rules! any {
         ($($t:ty),*) => { false $(|| id == <$t>::get_opid_static())* };
     }
@@ -1139,6 +1160,7 @@ fn wide_op(ctx: &Context, op: Ptr<Operation>) -> bool {
         FPExtOp,
         FPTruncOp
     ) || (wide_sel && any!(AddOp, SubOp, MulOp, AndOp, OrOp, XorOp))
+        || (wide_bc && id == BitcastOp::get_opid_static() && wide_bitcast_ok(ctx, op))
         || Operation::get_op::<CallIntrinsicOp>(op, ctx).is_some_and(|c| {
             let n = String::from(c.get_attr_llvm_intrinsic_name(ctx).unwrap().clone());
             if wide_sel
