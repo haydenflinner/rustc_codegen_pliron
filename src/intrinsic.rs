@@ -237,6 +237,18 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
         {
             return imm(self.intrinsic("pliron.a64.frinta", ret, &[a(0)]));
         }
+        // `PLIRON_WASM_ROUND=1` (opt-in, wasm32): inline C `round` (ties away)
+        // as `trunc(x + copysign(nextDown(0.5), x))` instead of calling
+        // out-of-line `compiler_builtins::roundf`/`round`.
+        if matches!(
+            (n, fty),
+            ("round", Some(rustc_abi::Float::F32 | rustc_abi::Float::F64))
+                | ("roundf32" | "roundf64", _)
+        ) && self.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
+            && pliron_cfg::env_is("PLIRON_WASM_ROUND", "1")
+        {
+            return imm(self.intrinsic("pliron.wasm.round", ret, &[a(0)]));
+        }
         if let Some(i) = float(n, fty) {
             let vs: Vec<_> = (0..args.len()).map(a).collect();
             return imm(self.intrinsic(i, ret, &vs));

@@ -13648,6 +13648,23 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 let x = self.get1(opnds[0]);
                 self.b.ins().a64_frinta(x)
             }
+            // `PLIRON_WASM_ROUND` (`src/intrinsic.rs`, wasm32 only): exact
+            // IEEE-754 ties-away-from-zero `round` as
+            // `trunc(x + copysign(nextDown(0.5), x))`.
+            "pliron.wasm.round" => {
+                let x = self.get1(opnds[0]);
+                let t = self.b.func.dfg.value_type(x);
+                let h = if t == clt::F32 {
+                    self.b.ins().f32const(Ieee32::with_bits(0x3eff_ffff))
+                } else {
+                    self.b
+                        .ins()
+                        .f64const(Ieee64::with_bits(0x3fdf_ffff_ffff_ffff))
+                };
+                let s = self.b.ins().fcopysign(h, x);
+                let a = self.b.ins().fadd(x, s);
+                self.b.ins().trunc(a)
+            }
             "llvm.umax" | "llvm.umin" | "llvm.smax" | "llvm.smin" => {
                 let (x, y) = (self.get1(opnds[0]), self.get1(opnds[1]));
                 match name {
