@@ -9539,15 +9539,23 @@ impl<'a, 'b> FnLower<'a, 'b> {
         } else if is!(AllocaOp) {
             let res = op.deref(ctx).get_result(ctx, 0);
             let (size, align) = self.st.allocas[res];
-            // `PLIRON_ALIGN16_LOCAL=1` (opt-in, x86-64 only): every vector
-            // load/store on x86-64 emits unaligned `vmovups`/`movdqu`, and
-            // `plain_mf` never sets `aligned`. A non-escaping local alloca
-            // with `align > 16` (e.g. `[__m256d; N]`) gains nothing from the
+            // `PLIRON_ALIGN16_LOCAL=1` (default on x86-64; opt-in on AArch64 via
+            // `PLIRON_ALIGN16_LOCAL_A64=1`): vector loads/stores emit unaligned
+            // `vmovups`/`movdqu` (x86-64) or `ldr`/`str`/`ldp`/`stp` (AArch64),
+            // and `plain_mf` never sets `aligned`. A non-escaping local alloca
+            // with `align > 16` (e.g. `[__m256d; N]` or CubeCL's `hold_in_f32`
+            // `<8 x f32>` scratch slot) gains nothing from the
             // `band(iadd(stack_addr, align-1), -align)` round-up in `slot`,
             // which hides it from `slotprom`, `loadfwd`, and `dse`.
-            let align = if self.st.target.is_x64()
+            let align16_on = if self.st.target.is_x64() {
+                pliron_cfg::env_is("PLIRON_ALIGN16_LOCAL", "1")
+            } else if self.st.target.is_aarch64() {
+                pliron_cfg::env_is("PLIRON_ALIGN16_LOCAL_A64", "1")
+            } else {
+                false
+            };
+            let align = if align16_on
                 && align > 16
-                && pliron_cfg::env_is("PLIRON_ALIGN16_LOCAL", "1")
                 && alloca_safe_align16(ctx, self.st, res)
             {
                 16
@@ -10975,13 +10983,29 @@ impl<'a, 'b> FnLower<'a, 'b> {
 
     fn spill_vec(&mut self, v: Value, a: &Vals) -> (ir::Value, u64) {
         let (sz, al) = size_align(self.ctx, v.get_type(self.ctx));
+        // `spill_vec` only creates an internal, non-escaping scratch slot for
+        // dynamic `extractelement`/`insertelement`/shuffle. Over-aligned
+        // (`>16 B`) slots emit `band(iadd(stack_addr, align-1), -align)` in
+        // `slot`, which hides the slot from `slotprom`, `loadfwd`, and `dse`
+        // even after `unroll` turns every index into a constant (CubeCL
+        // tile-DSL `f16`/`bf16` microkernel: 64+ dead stores, 40 vs 8 fcvtl,
+        // 116-119 vs 29 spills, 880B vs 144B frame).
+        let cap16 = al > 16
+            && self.st.target.is_aarch64()
+            && pliron_cfg::env_is("PLIRON_ALIGN16_LOCAL_A64", "1");
+        let al = if cap16 { 16 } else { al };
         let p = self.slot(sz, al);
         let es = match classify(self.ctx, v.get_type(self.ctx)) {
             TyK::Vector(e, _) => size_align(self.ctx, e).0,
             _ => sz / a.len() as u64,
         };
+        let mf = if cap16 {
+            MemFlagsData::new().with_notrap()
+        } else {
+            MemFlagsData::trusted()
+        };
         for (x, &(o, _)) in a.iter().zip(self.ty_leaves(v.get_type(self.ctx)).iter()) {
-            self.b.ins().store(MemFlagsData::trusted(), *x, p, o as i32);
+            self.b.ins().store(mf, *x, p, o as i32);
         }
         (p, es)
     }
