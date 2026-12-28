@@ -16,8 +16,40 @@
 //! whose demand `D` has `K & D == D` is `bnot x` on those bits, and with
 //! `K & D == 0` it is `x`.
 
+use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
 use cranelift_codegen::ir::{Function, Inst, InstBuilder, InstructionData, Opcode, Value};
 use rustc_hash::FxHashMap;
+
+fn tymask(bits: u32) -> u64 {
+    if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 }
+}
+
+/// Demanded bits of `v` in `icmp cc v, k` when `k` is a power-of-two bound
+/// (`ule/ugt (1<<b)-1` or `ult/uge (1<<b)`): bits below `b` cannot affect the
+/// comparison. Returns `all` otherwise.
+fn icmp_demand(cc: IntCC, k: u64, all: u64) -> u64 {
+    match cc {
+        IntCC::UnsignedLessThanOrEqual | IntCC::UnsignedGreaterThan => {
+            if k == all {
+                0
+            } else if k.wrapping_add(1).is_power_of_two() {
+                all & !k
+            } else {
+                all
+            }
+        }
+        IntCC::UnsignedLessThan | IntCC::UnsignedGreaterThanOrEqual => {
+            if k == 0 {
+                0
+            } else if k.is_power_of_two() {
+                all & !(k - 1)
+            } else {
+                all
+            }
+        }
+        _ => all,
+    }
+}
 
 fn iconst(func: &Function, v: Value) -> Option<u64> {
     let i = func.dfg.value_def(func.dfg.resolve_aliases(v)).inst()?;
@@ -31,6 +63,7 @@ struct Demand<'a> {
     func: &'a Function,
     users: &'a FxHashMap<Value, Vec<Inst>>,
     memo: FxHashMap<Value, u64>,
+    ext: bool,
 }
 
 impl Demand<'_> {
@@ -39,7 +72,7 @@ impl Demand<'_> {
             return d;
         }
         let ty = self.func.dfg.value_type(v);
-        let all = if ty.bits() >= 64 { u64::MAX } else { (1u64 << ty.bits()) - 1 };
+        let all = tymask(ty.bits());
         if depth > 8 || !ty.is_int() || ty.bits() > 64 {
             return all;
         }
@@ -54,6 +87,67 @@ impl Demand<'_> {
                     iconst(self.func, other).map_or(rd, |c| rd & c)
                 }
                 (Opcode::Bor | Opcode::Bxor, _) | (Opcode::Bnot, _) => self.of(res.unwrap(), depth + 1),
+                (Opcode::Ireduce, _) if self.ext => {
+                    let r = res.unwrap();
+                    let rm = tymask(self.func.dfg.value_type(r).bits());
+                    self.of(r, depth + 1) & rm
+                }
+                (Opcode::Icmp, InstructionData::IntCompare { cond, args, .. }) if self.ext => {
+                    let a0 = self.func.dfg.resolve_aliases(args[0]);
+                    let a1 = self.func.dfg.resolve_aliases(args[1]);
+                    if a0 == v && a1 != v {
+                        iconst(self.func, a1).map_or(all, |k| icmp_demand(*cond, k & all, all))
+                    } else if a1 == v && a0 != v {
+                        iconst(self.func, a0).map_or(all, |k| icmp_demand(cond.swap_args(), k & all, all))
+                    } else {
+                        all
+                    }
+                }
+                (Opcode::Jump, InstructionData::Jump { destination, .. }) if self.ext => {
+                    let blk = destination.block(&self.func.dfg.value_lists);
+                    let params = self.func.dfg.block_params(blk);
+                    let mut pd = 0u64;
+                    let args: Vec<_> = destination.args(&self.func.dfg.value_lists).collect();
+                    for (k, a) in args.into_iter().enumerate() {
+                        if a.as_value().is_some_and(|av| self.func.dfg.resolve_aliases(av) == v) {
+                            pd |= self.of(params[k], depth + 1);
+                            if pd == all {
+                                break;
+                            }
+                        }
+                    }
+                    pd
+                }
+                (Opcode::Brif, InstructionData::Brif { arg, blocks, .. }) if self.ext => {
+                    if self.func.dfg.resolve_aliases(*arg) == v {
+                        all
+                    } else {
+                        let mut pd = 0u64;
+                        let pairs: Vec<_> = blocks
+                            .iter()
+                            .map(|bc| {
+                                let blk = bc.block(&self.func.dfg.value_lists);
+                                let args: Vec<_> = bc.args(&self.func.dfg.value_lists).collect();
+                                (blk, args)
+                            })
+                            .collect();
+                        for (blk, args) in pairs {
+                            let params = self.func.dfg.block_params(blk);
+                            for (k, a) in args.into_iter().enumerate() {
+                                if a.as_value().is_some_and(|av| self.func.dfg.resolve_aliases(av) == v) {
+                                    pd |= self.of(params[k], depth + 1);
+                                    if pd == all {
+                                        break;
+                                    }
+                                }
+                            }
+                            if pd == all {
+                                break;
+                            }
+                        }
+                        pd
+                    }
+                }
                 _ => all,
             };
             d |= part;
@@ -67,6 +161,13 @@ impl Demand<'_> {
 }
 
 pub fn run(func: &mut Function) -> usize {
+    // `PLIRON_DEMAND_EXT=1` (opt-in): propagate demanded bits through
+    // `ireduce` and unsigned power-of-two `icmp` bounds (e.g. httparse's
+    // SWAR `offsetnz` byte-0 check `icmp eq (band (ireduce.i8 v), -128), 0`).
+    run_with_ext(func, pliron_cfg::env_is("PLIRON_DEMAND_EXT", "1"))
+}
+
+pub fn run_with_ext(func: &mut Function, ext: bool) -> usize {
     // Collect candidate `bxor(x, k)` instructions before building the
     // full-function `users` map: functions without one skip it entirely.
     let mut cands: Vec<(Inst, Value, u64, Value, u64)> = Vec::new();
@@ -103,7 +204,7 @@ pub fn run(func: &mut Function) -> usize {
     // (xor inst, x, to bnot (else alias to x))
     let mut edits: Vec<(Inst, Value, bool)> = Vec::new();
     {
-        let mut dm = Demand { func, users: &users, memo: FxHashMap::default() };
+        let mut dm = Demand { func, users: &users, memo: FxHashMap::default(), ext };
         for (i, x, k, r, all) in cands {
             let d = dm.of(r, 0);
             if d == all {
