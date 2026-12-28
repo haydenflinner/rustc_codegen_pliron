@@ -9331,7 +9331,21 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 }
                 r
             } else {
-                self.vcast_bf16(is!(FPExtOp), &xs)
+                let r = self.vcast_bf16(is!(FPExtOp), &xs);
+                assert_eq!(
+                    r.len(),
+                    rts.len(),
+                    "vcast_bf16 leaf count mismatch: got {} leaves, expected {}",
+                    r.len(),
+                    rts.len()
+                );
+                assert!(
+                    r.iter()
+                        .zip(&rts)
+                        .all(|(&v, &t)| self.b.func.dfg.value_type(v) == t),
+                    "vcast_bf16 leaf type mismatch"
+                );
+                r
             };
             self.set(op, r);
         } else if is!(FPTruncOp) || is!(FPExtOp) {

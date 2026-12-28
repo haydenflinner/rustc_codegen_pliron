@@ -114,8 +114,22 @@ fn native_leafwise(ctx: &Context, op: Ptr<Operation>) -> bool {
             || (Operation::get_op::<FPTruncOp>(op, ctx).is_some()
                 && sl.len() == dl.len() * 2
                 && matches!(dl[0].1, clt::F16X8 | clt::F16X32))
+    } else if cast && bfv == 1 {
+        let sl = crate::types::leaves(ctx, tys[0]);
+        let dl = crate::types::leaves(ctx, tys[1]);
+        (sl.len() == dl.len()
+            && (matches!(sl[0].1, clt::F16X4 | clt::F16X8 | clt::F16X16)
+                || matches!(dl[0].1, clt::F16X4 | clt::F16X8 | clt::F16X16)))
+            || (Operation::get_op::<FPExtOp>(op, ctx).is_some()
+                && sl.len() * 2 == dl.len()
+                && sl[0].1 == clt::I16X8
+                && dl[0].1 == clt::F32X4)
+            || (Operation::get_op::<FPTruncOp>(op, ctx).is_some()
+                && sl.len() == dl.len() * 2
+                && sl[0].1 == clt::F32X4
+                && dl[0].1 == clt::I16X8)
     } else {
-        (cast && bfv + hfv == 1) || (bfv == 0 && native_f16() && f16_native_arith(ctx, op))
+        bfv == 0 && native_f16() && f16_native_arith(ctx, op)
     };
     ok && tys.iter().all(|&t| simd_leaves(ctx, t))
 }
@@ -1164,11 +1178,20 @@ pub fn plan_wide(ctx: &mut Context, funcs: &[Ptr<Operation>]) {
     let f16h: TypeHandle = FP16Type::get(ctx).into();
     let bf16h: TypeHandle = BF16Type::get(ctx).into();
     let nbf = crate::types::NATIVE_BF16.load(std::sync::atomic::Ordering::Relaxed);
+    let hf_wide = native_f16() || crate::types::F16C.load(std::sync::atomic::Ordering::Relaxed);
     let ctx: &Context = ctx;
     let mut ok: std::collections::HashMap<(TypeHandle, u64), bool> = Default::default();
     // A packed `<n x half>` (half-width leaves) stands or falls with its f32 twin.
+    // Without native bf16 (or f16) wide casts, keep the f32 twin narrow (128-bit
+    // `f32x4`) so `vcast_bf16` / narrow casts never mix `f32x4` with `f32x8`.
     let mut note = |ctx: &Context, t: TypeHandle, good: bool, good16: bool| {
         if let Some((e, n)) = vec_of(ctx, t) {
+            if ((e == bf16h && !nbf) || (e == f16h && !hf_wide))
+                && wide_f32_candidate(ctx, f32h, n as u64)
+            {
+                ok.insert((f32h, n as u64), false);
+                return;
+            }
             let half = e == f16h || (nbf && e == bf16h);
             let (twin, good) = if half { (f32h, good16) } else { (e, good) };
             if wide_f32_candidate(ctx, twin, n as u64) {
