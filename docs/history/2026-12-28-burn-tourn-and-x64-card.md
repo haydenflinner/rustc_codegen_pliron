@@ -79,7 +79,7 @@ Disabling `autotune` ensures both `cpu-llvm` and `cpu-pliron` execute the exact 
 | **Training: peak RSS** | `612.2 MiB` | **`567.9 MiB`** | **`0.928×` (-44.3 MiB)** |
 | **Training: steady-state (`batch=32`, 6 timed steps)** | `0.512 steps/s` (`16.39 samp/s`) | `0.479 steps/s` (`15.32 samp/s`) | **`0.935×` steps/s** (`1.070×` step time, **`1.038×` cycles**, `1.091×` insns) |
 
-*Autotune-enabled observation:* When compiled with `--features autotune` (`CUBECL_AUTOTUNE_LEVEL=minimal`, 3 interleaved reps, isolated caches), per-shape `conv2d` autotuning added 2–4× run-to-run variance on both backends (with `cpu-pliron` winning every median: `N=1 0.878×`, `N=8 0.838×`, `N=24 0.753×`, `N=64 0.846×`, MCTS `16.08 vs 15.21 sims/s`, training `0.419 vs 0.355 steps/s`, and full double-integration `1,584B vs 1,662B` retired insns in 1-thread PMU training). The deterministic no-autotune table above isolates the true codegen delta without autotune noise.
+*Autotune-enabled observation:* See **§2.5 Appendix: Autotune-Enabled Behavior** below for the full autotune-on table, time-to-first-good-kernel JIT breakdown, and variance diagnosis. The deterministic no-autotune table above isolates the true codegen delta without autotune candidate-selection lottery noise.
 
 ### 2.4 WebAssembly Browser Inference (`enclosure-wasm`, `burn/flex`, `wasm32 +simd128`, 5 Interleaved Node.js V8 Reps)
 
@@ -92,3 +92,22 @@ Disabling `autotune` ensures both `cpu-llvm` and `cpu-pliron` execute the exact 
 | **Total MCTS (`128` sims)** | **`5,209.9 ms` (`24.57 sims/s`)** | **`5,856.1 ms` (`21.86 sims/s`)** | **`1.124×` time (`0.890×` sims/s)** |
 | `.wasm` size | `2.7 MB` | `2.9 MB` | `1.07×` |
 | Output equivalence | `[-6,0,-3,-3]`, `[6,0,3,2]`, `-0.1131993755698204` | **Bit-for-bit identical** | **Exact** |
+
+### 2.5 Appendix: Autotune-Enabled Behavior (Default Burn User Experience)
+
+With Burn's default `autotune` feature enabled (`CUBECL_AUTOTUNE_LEVEL=minimal`, 3 interleaved reps, isolated per-rep cache directories so autotune explores from scratch on every run), CubeCL compiles **`4.6×` more kernels during inference (`~204` vs `44`)** and **`2.8×` more kernels during training (`~402` vs `142`)** to benchmark candidate algorithms per tensor shape:
+
+| Metric (Autotune-Enabled, Fresh Cache) | `cpu-llvm` | `cpu-pliron` | `double` (`pliron` host + `cpu-pliron`) | `pliron / llvm` |
+|---|---:|---:|---:|---:|
+| **Infer JIT exploration (`~205` candidate kernels)** | `3,785.7 ms` (`15.85 ms` med) | **`2,489.4 ms` (`10.04 ms` med)** | `3,142.2 ms` (`12.69 ms` med) | **`0.658×` (1.52× faster, −1.30 s)** |
+| **Train JIT exploration (`~402` candidate kernels)** | `6,580.3 ms` (`15.51 ms` med) | **`4,012.3 ms` (`9.10 ms` med)** | `4,357.1 ms` (`9.69 ms` med) | **`0.610×` (1.64× faster, −2.57 s)** |
+| **Cold first forward (`N=8`, 3-rep med / quiet 1T PMU)** | `7,509 ms` / `8,798 ms` | **`7,389 ms` / `5,949 ms`** | `7,648 ms` / `7,740 ms` | **`0.984×` / `0.676×` (1.48× faster quiet)** |
+| **Cold train step 0 (`batch=32`, 3-rep med)** | `31,090 ms` | `31,590 ms` (`min 28,974`) | `31,168 ms` (`min 27,475`) | `1.016×` |
+| **Infer steady medians (`N=1 / 8 / 24 / 64`, ms/fwd)** | `906 / 1,036 / 1,463 / 1,601` | **`795 / 869 / 1,102 / 1,355`** | `783 / 901 / 1,252 / 1,594` | **`0.878× / 0.838× / 0.753× / 0.846×`** |
+| **MCTS steady median (192 sims, sims/s)** | `15.21` (best `25.90`) | **`16.08` (best `30.74`)** | `13.24` (best `16.16`) | **`1.057×` (best `1.187×`)** |
+| **Train steady median (`batch=32`, steps/s)** | `0.355` (best `0.444`) | **`0.419` (best `0.526`)** | `0.194` (best `0.340`; 1T PMU `0.375` vs `0.294`) | **`1.182×` (best `1.185×`)** |
+| **Peak RSS (1-thread PMU, infer / train)** | `792.0 / 1,103.5 MiB` | **`728.0 / 1,009.1 MiB`** | **`732.2 / 1,031.7 MiB`** | **`0.919× / 0.914×` (−64 / −94 MiB)** |
+
+**Key user-facing takeaways on autotune:**
+1. **Faster time-to-first-good-kernel:** Because autotune multiplies compiled kernel count by `2.8×–4.6×`, Pliron's `1.52×–1.64×` faster JIT directly shaves **`1.30 s`** off inference autotune exploration (`2.49 s` vs `3.79 s`, accounting for `~34–50%` of `cold_first_fwd_n8`, which dropped `8.80 s → 5.95 s` in the clean 1-thread run) and **`2.57 s`** off training autotune exploration (`4.01 s` vs `6.58 s`), while cutting autotune-bloated peak RSS by **`64–94 MiB`** (`8–9%`).
+2. **Autotune variance dominates small steady-state deltas on CPU:** Under `autotune`, `conv2d` candidate selection has a `2–4×` spread between fast (`direct`/`im2col`) and slow (`implicit_gemm`) kernels, so transient CPU load during warmup dominates run-to-run variance on both backends (explaining why `no-autotune` deterministic runs were `2–3×` faster than `autotune`-enabled runs on both LLVM and Pliron, e.g., `N=64` `511–665 ms` without autotune vs `1,355–1,601 ms` with autotune). Across all 3 interleaved autotune-enabled reps, `cpu-pliron` beat `cpu-llvm` on every steady-state median (`0.75×–0.88×` inference, `1.06×` MCTS, `1.18×` training).
