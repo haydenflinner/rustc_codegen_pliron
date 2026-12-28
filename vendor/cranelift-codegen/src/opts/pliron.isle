@@ -996,7 +996,23 @@
             (mask_v Value (splat $I32X4 mask_i32)))
         (subsume (bitcast vt flags (bitselect $I32X4 mask_v (bitcast $I32X4 flags x) (bitcast $I32X4 flags y))))))
 
-;; Collapse `bitcast` of all-zero bits and zero-arm `$I32X4` `bitselect` -> `band` (`and`/`bic`).
+;; 256-bit vectors (`$I32X8` mask, AVX2/AVX `vpand_y`/`vpandn_y`/`vpor_y`).
+(rule (simplify (select (ty_vec256 vt) c @ (value_type (fits_in_64 (ty_int _))) x y))
+      (if-let true (pliron_vselect_mask_on))
+      (let ((flags MemFlags (pliron_memflags_le))
+            (mask_i32 Value (select $I32 c (iconst_s $I32 -1) (iconst_u $I32 0)))
+            (mask_v Value (splat $I32X8 mask_i32)))
+        (subsume (bitcast vt flags (bitselect $I32X8 mask_v (bitcast $I32X8 flags x) (bitcast $I32X8 flags y))))))
+
+;; 512-bit vectors (`$I32X16` mask, AVX-512 `vpandd_z`/`vpandnd_z`/`vpord_z`).
+(rule (simplify (select (ty_vec512 vt) c @ (value_type (fits_in_64 (ty_int _))) x y))
+      (if-let true (pliron_vselect_mask_on))
+      (let ((flags MemFlags (pliron_memflags_le))
+            (mask_i32 Value (select $I32 c (iconst_s $I32 -1) (iconst_u $I32 0)))
+            (mask_v Value (splat $I32X16 mask_i32)))
+        (subsume (bitcast vt flags (bitselect $I32X16 mask_v (bitcast $I32X16 flags x) (bitcast $I32X16 flags y))))))
+
+;; Collapse `bitcast` of all-zero bits and zero-arm `bitselect` -> `band` (`and`/`bic`/`vpand`/`vpandn`).
 (rule (simplify (bitcast ty _ (all_zero _)))
       (if-let true (pliron_vselect_mask_on))
       (subsume (all_zero ty)))
@@ -1006,3 +1022,15 @@
 (rule (simplify (bitselect $I32X4 m (all_zero _) y))
       (if-let true (pliron_vselect_mask_on))
       (subsume (band $I32X4 (bnot $I32X4 m) y)))
+(rule (simplify (bitselect $I32X8 m x (all_zero _)))
+      (if-let true (pliron_vselect_mask_on))
+      (subsume (band $I32X8 m x)))
+(rule (simplify (bitselect $I32X8 m (all_zero _) y))
+      (if-let true (pliron_vselect_mask_on))
+      (subsume (band $I32X8 (bnot $I32X8 m) y)))
+(rule (simplify (bitselect $I32X16 m x (all_zero _)))
+      (if-let true (pliron_vselect_mask_on))
+      (subsume (band $I32X16 m x)))
+(rule (simplify (bitselect $I32X16 m (all_zero _) y))
+      (if-let true (pliron_vselect_mask_on))
+      (subsume (band $I32X16 (bnot $I32X16 m) y)))

@@ -314,11 +314,34 @@ pub(crate) fn elab_keep_addr_on() -> bool {
     crate::pliron_aarch64_knob(&ON, "PLIRON_ELABKEEP_ADDR")
 }
 
+/// PLIRON (`PLIRON_ELAB_CONST_HOIST=1`, opt-in): when `keep_out_of_loop`
+/// checks whether an instruction's operands lie inside loop `l`, do not let
+/// a 0-operand scalar constant (`iconst`/`f32const`/`f64const`) that
+/// elaboration placed inside `l` trap an otherwise loop-invariant pure
+/// instruction inside `l`. When hoisted, any non-dominating constant operand
+/// is cloned into `e.hoist_block` (same pattern as `PLIRON_ELABKEEP_ADDR`).
+/// Fixes `compute_direct` x86-64: `ishl(outer, 3)` and ~75 downstream
+/// `fcvt`/`fadd`/`insertlane` ops were trapped inside the 8x-unrolled inner
+/// loop header (`122` vs `370-425` GOPS/s, 3.5x slower than LLVM).
+pub(crate) fn elab_const_hoist_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_ELAB_CONST_HOIST").as_deref() == Ok("1"))
+}
+
 fn is_iconst_val(func: &Function, v: Value) -> bool {
     func.dfg
         .value_def(v)
         .inst()
         .is_some_and(|d| func.dfg.insts[d].opcode() == Opcode::Iconst)
+}
+
+fn is_hoistable_const_val(func: &Function, v: Value) -> bool {
+    func.dfg.value_def(v).inst().is_some_and(|d| {
+        matches!(
+            func.dfg.insts[d].opcode(),
+            Opcode::Iconst | Opcode::F32const | Opcode::F64const
+        )
+    })
 }
 
 pub(crate) fn keep_addr_inst(func: &Function, inst: Inst, args: &[ElaboratedValue]) -> bool {
@@ -929,8 +952,9 @@ impl<'a> Elaborator<'a> {
                     && sym_lim != 0
                     && loop_insts.get(&l).copied().unwrap_or(0) > sym_lim)
                 || args.iter().any(|a| {
-                    !(keep_addr && is_iconst_val(func, a.value))
-                        && loop_analysis.is_in_loop(a.in_block, l)
+                    let skip_const = (keep_addr && is_iconst_val(func, a.value))
+                        || (elab_const_hoist_on() && is_hoistable_const_val(func, a.value));
+                    !skip_const && loop_analysis.is_in_loop(a.in_block, l)
                 })
                 || match wide {
                     _ if keep_const || keep_sym || keep_ld || keep_vc || keep_addr => {
@@ -1720,12 +1744,18 @@ impl<'a> Elaborator<'a> {
                         Some(e) => {
                             self.stats.elaborate_licm_hoist += 1;
                             let before = self.func.layout.last_inst(e.hoist_block).unwrap();
-                            if ka {
-                                // An `iconst` operand elaborated inside the
+                            let const_hoist = elab_const_hoist_on();
+                            if ka || const_hoist {
+                                // A constant operand elaborated inside the
                                 // loop must be cloned into `e.hoist_block`
-                                // so the hoisted `iadd`/`isub` stays valid.
+                                // so the hoisted instruction stays valid.
                                 for a in arg_values.iter_mut() {
-                                    if is_iconst_val(self.func, a.value)
+                                    let is_c = if const_hoist {
+                                        is_hoistable_const_val(self.func, a.value)
+                                    } else {
+                                        is_iconst_val(self.func, a.value)
+                                    };
+                                    if is_c
                                         && !self.domtree.block_dominates(a.in_block, e.hoist_block)
                                     {
                                         let ci = self.func.dfg.value_def(a.value).inst().unwrap();
