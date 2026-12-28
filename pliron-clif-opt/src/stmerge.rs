@@ -27,7 +27,7 @@ const MAX_ADDR_PEEL: usize = 8;
 
 /// `(base, off)` for `v + offset-field k`: peel `iadd x, const` into
 /// the running offset.
-fn peel_addr(func: &Function, v: Value, off: i64) -> (Value, i64) {
+pub(crate) fn peel_addr(func: &Function, v: Value, off: i64) -> (Value, i64) {
     let mut v = func.dfg.resolve_aliases(v);
     let mut off = off;
     for _ in 0..MAX_ADDR_PEEL {

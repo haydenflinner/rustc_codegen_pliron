@@ -549,6 +549,252 @@ pub fn run_with(func: &mut Function, masks: bool) -> usize {
     n
 }
 
+/// `insload` (`PLIRON_INSLOAD=1`, opt-in): fold a contiguous chain of
+/// `insertlane` instructions building a full vector from adjacent `notrap`
+/// scalar `load`s into one wide vector `load`.
+///
+/// CubeCL's `matmul_entry_lhs_f32` emits 128 epilogue chains of the form
+///
+/// ```text
+///   v0 = load.f32 notrap p+0
+///   ...
+///   v7 = load.f32 notrap p+28
+///   r0 = insertlane.f32x8 z, v0, 0
+///   ...
+///   r7 = insertlane r6, v7, 7
+/// ```
+///
+/// which lower to 8 `vmovss` + 8 `vinsertps` + 8 `vinsertf128` where one
+/// `vmovups ymm` suffices.
+///
+/// Soundness:
+/// - All `N` lanes of `vt` must be covered (walking backward from the chain
+///   root keeps the final write to any overwritten lane).
+/// - Every lane's scalar load must be in the same block, `notrap`,
+///   non-volatile, single-use, exact `vt.lane_type()`, and share the same
+///   `peel_addr` base, `alias_region`, and `trap_code`, at contiguous
+///   offsets `off0 + lane * esz`.
+/// - No memory write, call, or side effect may sit between the earliest
+///   lane load and the chain root (where the wide load is inserted).
+/// - `merged_flags` clears `aligned` and pins `little` endian.
+pub fn merge_insertlane_loads(func: &mut Function) -> usize {
+    let blocks: Vec<_> = func.layout.blocks().collect();
+    let mut uses: Option<crate::uses::Uses> = None;
+    let mut total = 0usize;
+    let mut rewrote = false;
+
+    for b in blocks {
+        let insts: Vec<Inst> = func.layout.block_insts(b).collect();
+        let mut has_ins = false;
+        for &i in &insts {
+            if func.dfg.insts[i].opcode() == Opcode::Insertlane {
+                has_ins = true;
+                break;
+            }
+        }
+        if !has_ins {
+            continue;
+        }
+        let mut pos: FxHashMap<Inst, usize> = FxHashMap::default();
+        let mut ins_used_as_vec: FxHashSet<Inst> = FxHashSet::default();
+        for (idx, &i) in insts.iter().enumerate() {
+            pos.insert(i, idx);
+            if let InstructionData::TernaryImm8 {
+                opcode: Opcode::Insertlane,
+                args: [vec_arg, _],
+                ..
+            } = func.dfg.insts[i]
+            {
+                let v = func.dfg.resolve_aliases(vec_arg);
+                if let ValueDef::Result(di, 0) = func.dfg.value_def(v)
+                    && func.layout.inst_block(di) == Some(b)
+                {
+                    ins_used_as_vec.insert(di);
+                }
+            }
+        }
+        // Only start from chain roots (insertlanes not fed into another
+        // insertlane's vector operand in this block).
+        let mut roots: Vec<Inst> = Vec::new();
+        for &i in &insts {
+            if func.dfg.insts[i].opcode() == Opcode::Insertlane
+                && !ins_used_as_vec.contains(&i)
+            {
+                roots.push(i);
+            }
+        }
+        for root in roots {
+            let root_res = func.dfg.first_result(root);
+            let vt = func.dfg.value_type(root_res);
+            let n = vt.lane_count() as usize;
+            let esz = i64::from(vt.lane_type().bytes());
+            if !vt.is_vector()
+                || n < 2
+                || n > 32
+                || !matches!(esz, 1 | 2 | 4 | 8)
+                || !matches!(vt.bits(), 128 | 256 | 512)
+            {
+                continue;
+            }
+            let lane_ty = vt.lane_type();
+            let mut lanes: Vec<Option<Value>> = vec![None; n];
+            let mut filled = 0usize;
+            let mut cur_i = root;
+            let mut steps = 0usize;
+            let mut ok = true;
+            while steps < 64 {
+                steps += 1;
+                let InstructionData::TernaryImm8 {
+                    opcode: Opcode::Insertlane,
+                    args: [vec_arg, val_arg],
+                    imm,
+                } = func.dfg.insts[cur_i]
+                else {
+                    break;
+                };
+                let lane = imm as usize;
+                if lane >= n {
+                    ok = false;
+                    break;
+                }
+                if lanes[lane].is_none() {
+                    lanes[lane] = Some(func.dfg.resolve_aliases(val_arg));
+                    filled += 1;
+                    if filled == n {
+                        break;
+                    }
+                }
+                let prev = func.dfg.resolve_aliases(vec_arg);
+                let ValueDef::Result(pi, 0) = func.dfg.value_def(prev) else {
+                    break;
+                };
+                if func.layout.inst_block(pi) != Some(b) {
+                    break;
+                }
+                cur_i = pi;
+            }
+            if !ok || filled != n {
+                continue;
+            }
+            // Validate all N scalar loads.
+            let mut ld_insts: Vec<Inst> = Vec::with_capacity(n);
+            let mut base0: Option<Value> = None;
+            let mut off0 = 0i64;
+            let mut fl0: Option<MemFlagsData> = None;
+            let mut all_readonly = true;
+            let mut min_ld_pos = usize::MAX;
+            for (k, slot) in lanes.iter().enumerate() {
+                let Some(v) = *slot else {
+                    ok = false;
+                    break;
+                };
+                let ValueDef::Result(li, 0) = func.dfg.value_def(v) else {
+                    ok = false;
+                    break;
+                };
+                let Some(&lp) = pos.get(&li) else {
+                    ok = false;
+                    break;
+                };
+                let InstructionData::Load {
+                    opcode: Opcode::Load,
+                    arg,
+                    offset,
+                    flags,
+                } = func.dfg.insts[li]
+                else {
+                    ok = false;
+                    break;
+                };
+                if func.dfg.value_type(v) != lane_ty {
+                    ok = false;
+                    break;
+                }
+                let fl = func.dfg.mem_flags[flags];
+                if !fl.notrap()
+                    || fl.volatile()
+                    || fl.endianness(Endianness::Little) == Endianness::Big
+                {
+                    ok = false;
+                    break;
+                }
+                let (base, off) =
+                    crate::stmerge::peel_addr(func, arg, i64::from(i32::from(offset)));
+                if k == 0 {
+                    base0 = Some(base);
+                    off0 = off;
+                    fl0 = Some(fl);
+                } else {
+                    let f0 = fl0.unwrap();
+                    let expect = off0.checked_add((k as i64) * esz);
+                    if Some(base) != base0
+                        || Some(off) != expect
+                        || fl.alias_region() != f0.alias_region()
+                        || fl.trap_code() != f0.trap_code()
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                all_readonly &= fl.readonly();
+                min_ld_pos = min_ld_pos.min(lp);
+                ld_insts.push(li);
+            }
+            if !ok || i32::try_from(off0).is_err() {
+                continue;
+            }
+            let Some(&root_pos) = pos.get(&root) else {
+                continue;
+            };
+            if min_ld_pos >= root_pos || !no_writes_between(func, &insts, min_ld_pos, root_pos) {
+                continue;
+            }
+            // Lazily build use counts once a real candidate survives.
+            let u = uses.get_or_insert_with(|| crate::uses::Uses::new(func));
+            if !ld_insts
+                .iter()
+                .all(|&li| u.sites(func.dfg.first_result(li)).len() == 1)
+            {
+                continue;
+            }
+            if !pliron_cfg::bisect("insload") {
+                continue;
+            }
+            let mut nf = merged_flags(fl0.unwrap());
+            if all_readonly {
+                nf = nf.with_readonly(true);
+            }
+            let wv = {
+                let mut cur = FuncCursor::new(func).at_inst(root);
+                cur.ins().load(vt, nf, base0.unwrap(), off0 as i32)
+            };
+            func.layout.remove_inst(root);
+            func.dfg.clear_results(root);
+            func.dfg.change_to_alias(root_res, wv);
+            total += 1;
+            rewrote = true;
+        }
+    }
+    if rewrote {
+        crate::uses::worklist_dce(func, |f, i| {
+            let op = f.dfg.insts[i].opcode();
+            !op.is_terminator()
+                && (matches!(op, Opcode::Insertlane | Opcode::Splat | Opcode::Vconst)
+                    || crate::jumpthread::pure_op(f, i)
+                    || matches!(
+                        &f.dfg.insts[i],
+                        InstructionData::Load {
+                            opcode: Opcode::Load,
+                            flags: lf,
+                            ..
+                        } if f.dfg.mem_flags[*lf].notrap()
+                            && !f.dfg.mem_flags[*lf].volatile()
+                    ))
+        });
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

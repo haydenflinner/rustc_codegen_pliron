@@ -6532,6 +6532,15 @@ fn s_ldmerge(p: &mut Pipe, _an: &mut Analysis) -> usize {
     k
 }
 
+fn s_insload(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    if p.target.is_wasm() || !p.simd {
+        return 0;
+    }
+    let k = ldmerge::merge_insertlane_loads(&mut p.clctx.func);
+    p.stats.merged += k;
+    k
+}
+
 fn s_stmerge(p: &mut Pipe, _an: &mut Analysis) -> usize {
     let k = stmerge::run(&mut p.clctx.func);
     p.stats.merged += k;
@@ -8538,6 +8547,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // normalize loads after the first ldmerge (Min4's stack-copy
         // compare loop is built there).
         step("ldmerge2", "ldmerge", Gate::OptIn("PLIRON_LDMERGE"), s_ldmerge),
+        // Fold contiguous `insertlane` chains fed by adjacent `notrap` scalar
+        // `load`s into one wide vector `load` (CubeCL `matmul_entry_lhs_f32`
+        // epilogue). Opt-in: `PLIRON_INSLOAD=1`.
+        step("insload", "insload", Gate::OptIn("PLIRON_INSLOAD"), s_insload),
         // Adjacent `store.i8` pairs fed by adjacent `load.i8`s (scalarized
         // 2-byte aggregate copies in sort swaps) widen to `i16`. After
         // ldmerge2: its rewrites create new byte-pair sources.
