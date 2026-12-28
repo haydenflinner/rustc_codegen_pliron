@@ -260,9 +260,7 @@ fn run_round(
             if prof.get(&h) == Some(&0) {
                 continue;
             }
-            let Some((pred, pinst, body, entry, used_out)) =
-                candidate(func, cfg, dt, &mut u, h, pure_only)
-            else {
+            let Some((pred, pinst, body, entry)) = candidate(func, cfg, dt, h, pure_only) else {
                 continue;
             };
             if pliron_cfg::tracing_on()
@@ -274,25 +272,44 @@ fn run_round(
             }
             let nn = nn.get_or_insert_with(|| NonNull::new(func, cfg, loads, derived));
             let mut kept: Vec<(Inst, Block, FxHashMap<Value, Value>)> = Vec::new();
-            let mut last_map = FxHashMap::default();
-            match trip(func, nn, &body, h, entry.clone(), None, symon, &mut kept) {
-                Some((_, _, map, _)) if used_out.iter().all(|v| map.contains_key(v)) => {
-                    if !kept.is_empty() {
-                        last_map = map;
-                    }
+            let Some((_, _, map, _)) =
+                trip(func, nn, &body, h, entry.clone(), None, symon, &mut kept)
+            else {
+                if pliron_cfg::tracing_on()
+                    && tracing::enabled!(target: "pliron::unroll", tracing::Level::TRACE)
+                {
+                    let ub = bound_ub(func, cfg, dt, h, &body, pred, pinst);
+                    if pliron_cfg::tracing_on() {
+                        tracing::debug!(target: "pliron::unroll", "unroll: candidate {h} undecidable, bound_ub={ub:?}")
+                    };
                 }
-                _ => {
-                    if pliron_cfg::tracing_on()
-                        && tracing::enabled!(target: "pliron::unroll", tracing::Level::TRACE)
-                    {
-                        let ub = bound_ub(func, cfg, dt, h, &body, pred, pinst);
-                        if pliron_cfg::tracing_on() {
-                            tracing::debug!(target: "pliron::unroll", "unroll: candidate {h} undecidable, bound_ub={ub:?}")
-                        };
-                    }
-                    continue;
+                continue;
+            };
+            // Compute `defs`/`uses`/`used_out` only after `trip` succeeds —
+            // most single-entry loops are rejected by `trip`, skipping
+            // `Uses::new(func)` and the body-def scan entirely.
+            let mut defs: FxHashSet<Value> = FxHashSet::default();
+            for &b in &body {
+                defs.extend(func.dfg.block_params(b).iter().copied());
+                for i in func.layout.block_insts(b) {
+                    defs.extend(func.dfg.inst_results(i).iter().copied());
                 }
             }
+            let uses = u.get_or_insert_with(|| std::rc::Rc::new(crate::uses::Uses::new(func)));
+            let mut used_out = FxHashSet::default();
+            for &v in &defs {
+                if uses.sites(v).iter().any(|&(b, _)| !body.contains(&b)) {
+                    used_out.insert(v);
+                }
+            }
+            if !used_out.iter().all(|v| map.contains_key(v)) {
+                continue;
+            }
+            let last_map = if !kept.is_empty() {
+                map
+            } else {
+                FxHashMap::default()
+            };
             if let Some(vp) = probe {
                 let exact = crate::loopvec::wants_loop(func, cfg, dt, h, vp);
                 let defer = !exact && vp.defer_pre_egraph && crate::loopvec::may_vectorize(func, dt, h, &body);
@@ -382,16 +399,14 @@ fn run_round(
 }
 
 /// Natural loop at `h` with exactly one entry edge (a `jump`/`brif` from
-/// outside): (pred, its branch, loop blocks, entry arguments, loop values used
-/// outside the loop).
+/// outside): (pred, its branch, loop blocks, entry arguments).
 fn candidate(
     func: &Function,
     cfg: &ControlFlowGraph,
     dt: &DominatorTree,
-    uses: &mut Option<std::rc::Rc<crate::uses::Uses>>,
     h: Block,
     pure_only: bool,
-) -> Option<(Block, Inst, FxHashSet<Block>, Vec<Value>, FxHashSet<Value>)> {
+) -> Option<(Block, Inst, FxHashSet<Block>, Vec<Value>)> {
     if !dt.is_reachable(h) {
         return None;
     }
@@ -459,24 +474,7 @@ fn candidate(
         };
         entry.push(func.dfg.resolve_aliases(v));
     }
-    let mut defs: FxHashSet<Value> = FxHashSet::default();
-    for &b in &body {
-        defs.extend(func.dfg.block_params(b).iter().copied());
-        for i in func.layout.block_insts(b) {
-            defs.extend(func.dfg.inst_results(i).iter().copied());
-        }
-    }
-    // A def "used outside" is any site whose block is not in the body —
-    // `uses.sites` already resolves aliases, so this is O(defs x uses)
-    // instead of a whole-function scan per header.
-    let uses = uses.get_or_insert_with(|| std::rc::Rc::new(crate::uses::Uses::new(func)));
-    let mut used_out = FxHashSet::default();
-    for &v in &defs {
-        if uses.sites(v).iter().any(|&(b, _)| !body.contains(&b)) {
-            used_out.insert(v);
-        }
-    }
-    Some((e.block, e.inst, body, entry, used_out))
+    Some((e.block, e.inst, body, entry))
 }
 
 /// Taken successor of terminator `t` and its arguments, if `env` decides it.

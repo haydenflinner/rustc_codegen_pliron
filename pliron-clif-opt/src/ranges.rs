@@ -566,7 +566,9 @@ impl Ranges {
         cfg: &ControlFlowGraph,
         dt: &DominatorTree,
     ) -> Ranges {
-        if pliron_cfg::env_is("PLIRON_VRP_COUPLED_IV", "1") {
+        static ON: pliron_cfg::EnvMemo<bool> =
+            pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VRP_COUPLED_IV", "1"));
+        if *ON {
             compute_coupled_iv_bounds(
                 func,
                 cfg,
