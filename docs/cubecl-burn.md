@@ -515,6 +515,7 @@ kernels; median 1132 vs 712 B). Not rated on the card.
 | 2026-12-27 latest master (`cubecl ffcd704b8`, `01e5a53a`, 36 rows, load 33.8–10.1; obj size `1.085x`) | 86 (1.211x; 0.993x on 25 steady rows) | 150 (0.277x) | 100 | 101 (0.988x) | 107 |
 | 2026-12-27 latest master (`cubecl ffcd704b8`, `6b36cf88`, `+VSELECT_MASK +jitload`, 36 rows, load 18.4–9.5; obj size `1.082x`) | 90 (1.142x; 1.023x on 30 non-f16/bf16-tile-GEMM rows) | 150 (0.273x, 0/405 slower) | 100 | 102 (0.976x) | 109 |
 | **2026-12-28 latest master (`cubecl ffcd704b8`, `84d0614f`, `+ALIGN16_LOCAL_A64` default-on, 36 rows, load 31.1–19.4; obj size `1.078x`)** | **97 (1.044x; `gemm_cpu` 0.981x, `reduce` 0.989x)** | **150 (0.280x, 18 µs `jitload`)** | **100** | **103 (0.965x)** | **111** |
+| **2026-12-28 Linux x86-64 (`big-vps` i7-7700, `7f2d9cdc`, 36 rows, load 16.5–15.8; obj size `0.795x`)** | **91 (1.136x; `bf16` gemm `0.059x–0.069x`, 33 non-bf16 `1.472x`)** | **150 (0.244x, 31 µs ELF `jitload`)** | **100** | **102 (0.976x)** | **109** |
 
 Follow-up `96d6b98c` (`PLIRON_EDGESINK_PUSHLOAD` default-on) further improved
 the 10-row `pool` interleaved geomean from `1.043x` to **`0.990x`** (and cuts
@@ -528,13 +529,12 @@ geomean, MEM the nine-run RSS geomean. Reproduce with the commands under
 
 ## What is next
 
-- Linux x86-64 latest-master CubeCL parity card verification on `7f2d9cdc`
-  (with `PLIRON_ALIGN16_SPILLVEC_X64` default-on and the AVX2 `bf16`
-  width-contract fix).
-- Real-application Burn benchmark (`enclosure-net` MCTS inference, training,
-  wasm32, and host compile time).
-- Minor AArch64 `adaptive_avg_pool2d` (`1.24×–1.50×`) tail and x86-64 Haswell
-  codegen follow-ups (see [`history/2026-12-26-cubecl-x86-64.md`](history/2026-12-26-cubecl-x86-64.md)).
+- Re-verify Linux x86-64 CubeCL card once the three remaining AVX2 gaps
+  documented in [`history/2026-12-28-burn-tourn-and-x64-card.md`](history/2026-12-28-burn-tourn-and-x64-card.md)
+  close (`compute_direct` `3.13×`, x86 `PLIRON_VSELECT_MASK` whole-tensor
+  `reduce` `3.17×`/`7.01×`, 256-bit `i32x8` `max_pool2d_bwd` `2.20×–3.28×`).
+- Profile `N=64` `conv2d` (`1.30×`) from the real-application `enclosure-net`
+  benchmark and track upstream Burn/CubeCL master drift.
 - Upstream the `pliron` flat-pool / interned-attribute APIs (or provide a
   compatibility shim) so `docs/cubecl-burn/latest/cubecl.patch` shrinks to just
   the `jitload` + CLIF engine hook.
