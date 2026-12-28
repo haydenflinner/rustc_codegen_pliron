@@ -2925,6 +2925,14 @@ pub const DEFAULT_ON: &[&str] = &[
     // -0.51G; `kernels -0.19G`, `kernels-wasm -0.06G`, `syn -0.11G`,
     // `regex-syntax -0.08G`). `=0` off.
     "PLIRON_LOADFWD3_GATE",
+    // 2026-12-28: exact fixed-point gate skipping `licm2` (preserving
+    // `licm2_idle` for `licm3`), `webmerge2`, and `memcmpk2` when their
+    // preceding round returned 0 with unchanged `(num_insts, num_values,
+    // num_blocks)` and no mutating step fired in between. Qualified on
+    // `ctime-v3` `sc0`: 14/14 byte-identical, 12/14 crates improved,
+    // -0.873G (-0.16%; `docs/history/2026-12-27-residual-idle-audit.md`).
+    // `gate.py --jobs 4 --record` 208/208 green on 293c6353. `=0` off.
+    "PLIRON_REPEAT_GATE",
     // 2026-12-25: the whole-pipeline cache keys a `-g` function's source
     // locations by rank in its own sorted list, not by CGU location id
     // (an edit early in a CGU renumbered every later function's). Cache
