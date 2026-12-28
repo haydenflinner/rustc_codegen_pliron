@@ -9752,12 +9752,11 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         && !ct.is_vector()
                         && (self.st.target.is_wasm()
                             || (vt.bits() < 128 && !self.st.target.is_aarch64())
-                            || (!self.st.target.is_aarch64()
-                                && !crate::env_is("PLIRON_VSELECT_MASK", "1")))
+                            || crate::env_is("PLIRON_VSELECT_MASK", "0"))
                     {
                         // Safe fallback when `opts/pliron.isle`'s vector-select mask
                         // rewrite does not cover this target/width (`$I32X2` on x64,
-                        // or wasm/x64 where `PLIRON_VSELECT_MASK` is off).
+                        // wasm, or when `PLIRON_VSELECT_MASK=0`).
                         let lt = vt.lane_type();
                         let mut acc = self.b.ins().iconst(lt.as_int(), 0);
                         if lt.is_float() {

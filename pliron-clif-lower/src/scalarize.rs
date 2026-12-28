@@ -63,11 +63,7 @@ fn elementwise(ctx: &Context, op: Ptr<Operation>) -> bool {
 /// is all 128-bit SIMD leaves (`types::leaves`); splitting those would only
 /// lose SIMD. 64-bit vectors (`f32x2`) stay split: x64 mis-lowers some of them.
 fn vselect_mask_on() -> bool {
-    match std::env::var("PLIRON_VSELECT_MASK").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => cfg!(target_arch = "aarch64"),
-    }
+    std::env::var("PLIRON_VSELECT_MASK").as_deref() != Ok("0")
 }
 
 fn native_leafwise(ctx: &Context, op: Ptr<Operation>) -> bool {
