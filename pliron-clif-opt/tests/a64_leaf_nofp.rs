@@ -6,6 +6,7 @@
 //! while non-leaves and `preserve_frame_pointers = true` keep the linkage
 //! frame.
 // r[verify clif.vendor.abi]
+#![cfg(target_arch = "aarch64")]
 
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
