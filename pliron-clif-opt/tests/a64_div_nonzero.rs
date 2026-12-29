@@ -1,3 +1,5 @@
+#![cfg(target_arch = "aarch64")]
+
 //! aarch64 `PLIRON_A64_DIV_NONZERO=1`: skip redundant `cbz; udf`
 //! `trap_if_zero_divisor` on `udiv`/`urem`/`sdiv`/`srem` when a dominating
 //! single-predecessor `brif` already proved the divisor nonzero.
