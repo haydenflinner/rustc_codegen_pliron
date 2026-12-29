@@ -42,6 +42,16 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-28: fold a full-width `insertlane` chain of
+    // `fma(shared_a, w_k, extractlane(prev, k))` into a single vector
+    // `fma(splat(shared_a), wvec, acc)` (`pliron-clif-opt/src/ldmerge.rs`).
+    // Verified on `tourn` `enclosure-net` `N=64` (`enclosure-champion.mpk`,
+    // `max|d| = 0.00e+00` vs LLVM): `direct_conv2d_..._nin_1_nout_16`
+    // (`conv27`) `297 -> 271` insns, `47 -> 46` spills, `0 -> 4` `fmla.4s`,
+    // `16 -> 0` scalar `fmadd`, `1584 -> 1480 B`, runtime `30.85 -> 14.62 ms`
+    // (`2.29x -> 1.08x`, 2.11x faster; med `46.49 -> 19.37 ms`). Only 1/28
+    // kernels changed. Off switch: `PLIRON_INSFMA=0`.
+    "PLIRON_INSFMA",
     // 2026-12-28: peel `icmp ne/eq (zext <N x i1> inner to <N x iK>), zero`
     // inside `vselect_fuse` (`pliron-clif-lower/src/scalarize.rs`), matching
     // LLVM InstCombine so `<16 x f32>` `relu` / `add+relu` lower to NEON
