@@ -1218,6 +1218,7 @@ impl Context {
         for b in blocks {
             let mut epoch = 0usize;
             let mut epoch_loads: Vec<u32> = vec![0];
+            let mut epoch_vec_loads: Vec<u32> = vec![0];
             let mut load_at: FxHashMap<Value, (Inst, usize, usize)> = FxHashMap::default();
             let mut first_use: FxHashMap<Value, (Inst, usize, usize)> = FxHashMap::default();
             let mut use_cnt: FxHashMap<Value, u32> = FxHashMap::default();
@@ -1236,6 +1237,15 @@ impl Context {
                 let op = self.func.dfg.insts[inst].opcode();
                 if op.can_load() {
                     epoch_loads[epoch] += 1;
+                    if self
+                        .func
+                        .dfg
+                        .inst_results(inst)
+                        .first()
+                        .is_some_and(|&r| self.func.dfg.value_type(r).bytes() == 16)
+                    {
+                        epoch_vec_loads[epoch] += 1;
+                    }
                 }
                 if is_sinkable_load(&self.func, inst) {
                     let res = self.func.dfg.first_result(inst);
@@ -1273,6 +1283,7 @@ impl Context {
                 if barrier {
                     epoch += 1;
                     epoch_loads.push(0);
+                    epoch_vec_loads.push(0);
                 }
             }
             if order.is_empty() {
@@ -1282,7 +1293,7 @@ impl Context {
             // pair so adjacent 16 B loads stay together for `ldp q, q`.
             let mut cands: Vec<(Inst, Option<Inst>, Inst, usize)> = Vec::new();
             let mut idx_of: FxHashMap<Value, usize> = FxHashMap::default();
-            for res in order {
+            for &res in &order {
                 let (l_inst, l_pos, l_ep) = load_at[&res];
                 if let Some(&(s_inst, s_res, s_ep)) = splat_of.get(&res)
                     && use_cnt.get(&res).copied().unwrap_or(0) == 1
@@ -1300,28 +1311,43 @@ impl Context {
                 let Some(&(u_inst, u_pos, u_ep)) = first_use.get(&res) else {
                     continue;
                 };
+                // Only sink plain loads in epochs with high vector register
+                // pressure (`>= 8` 128-bit vector loads, e.g. `conv96`'s 20
+                // `load.f32x4` cluster) so low-pressure scalar kernels such as
+                // `conv27` are not perturbed.
                 if u_inst != l_inst
                     && l_ep == u_ep
                     && u_pos >= l_pos + 8
-                    && epoch_loads[l_ep] >= 4
+                    && epoch_vec_loads[l_ep] >= 8
                 {
                     idx_of.insert(res, cands.len());
                     cands.push((l_inst, None, u_inst, u_pos));
                 }
             }
-            // Pair adjacent 16 B loads `(base, off)` & `(base, off + 16)` in the
-            // same block epoch so they sink together to the earlier consumer.
+            // Pair adjacent 16 B loads `(base, off)` & `(base, off + 16)` in
+            // deterministic program order so they sink together for `ldp q, q`.
             let mut by_addr: FxHashMap<(Value, i32, usize), (usize, Value)> = FxHashMap::default();
-            for (&res, &ci) in &idx_of {
+            let mut paired = vec![false; cands.len()];
+            for &res in &order {
+                let Some(&ci) = idx_of.get(&res) else {
+                    continue;
+                };
                 if let Some(&(base, off, 16)) = load_addr.get(&res) {
                     let ep = load_at[&res].2;
                     by_addr.insert((base, off, ep), (ci, res));
                 }
             }
-            for (&res, &ci) in &idx_of {
+            for &res in &order {
+                let Some(&ci) = idx_of.get(&res) else {
+                    continue;
+                };
+                if paired[ci] {
+                    continue;
+                }
                 if let Some(&(base, off, 16)) = load_addr.get(&res)
                     && let Some(off16) = off.checked_add(16)
                     && let Some(&(cj, res_j)) = by_addr.get(&(base, off16, load_at[&res].2))
+                    && !paired[cj]
                     && cands[ci].1.is_none()
                     && cands[cj].1.is_none()
                 {
@@ -1332,12 +1358,16 @@ impl Context {
                     {
                         cands[cj].2 = cands[ci].2;
                         cands[cj].3 = cands[ci].3;
+                        paired[ci] = true;
+                        paired[cj] = true;
                     } else if cands[cj].3 < cands[ci].3
                         && cands[cj].3 > min_pos
                         && cands[cj].2 != cands[ci].0
                     {
                         cands[ci].2 = cands[cj].2;
                         cands[ci].3 = cands[cj].3;
+                        paired[ci] = true;
+                        paired[cj] = true;
                     }
                 }
             }
