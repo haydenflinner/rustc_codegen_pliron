@@ -44,7 +44,7 @@ one compile: rerun the pliron side with PLIRON_TIMING=1 (per-step wall,
 sorted) or `samply record`; for the CLIF pipeline alone,
 `clif-check bench target/corpus/std` (no rustc). See docs/PARITY.md.
 """
-import argparse, glob, hashlib, json, math, os, re, shutil, statistics, subprocess, sys, tempfile, time
+import argparse, glob, hashlib, json, math, os, re, shutil, statistics, subprocess, sys, tarfile, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -161,10 +161,42 @@ def _ensure_src(name, ver):
         dst = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(crate))), "src",
                            os.path.basename(os.path.dirname(crate)))
         os.makedirs(dst, exist_ok=True)
-        subprocess.run(["tar", "xzf", crate, "-C", dst], check=True)
+        with tarfile.open(crate, "r:gz") as tf:
+            tf.extractall(dst)
         return find_ver(name, ver)
-    print(f"ctime: pinned {name}-{ver} is not in ~/.cargo/registry (cargo fetch it)", file=sys.stderr)
+    print(f"ctime: pinned {name}-{ver} is not in ~/.cargo/registry (run with --fetch)", file=sys.stderr)
     return None
+
+
+def fetch_pinned():
+    """Ensure every pinned ctime-v3 crate + dependency exists in ~/.cargo/registry."""
+    want = [("serde_derive", "1.0.228")]
+    for k, v in _pins().items():
+        want.append(("regex-syntax" if k == "REGEX_SYNTAX_SA" else k, v))
+    missing = [
+        (name, ver) for name, ver in want
+        if not find_ver(name, ver)
+        and not glob.glob(os.path.expanduser(f"~/.cargo/registry/cache/*/{name}-{ver}.crate"))
+    ]
+    if not missing:
+        print(f"ctime --fetch: all {len(want)} pinned crates already in ~/.cargo/registry", flush=True)
+        return
+    print(f"ctime --fetch: fetching {len(missing)}/{len(want)} missing pinned crates...", flush=True)
+    env = dict(os.environ, RUSTUP_TOOLCHAIN=TOOLCHAIN, CARGO_TERM_COLOR="never")
+    for name, ver in missing:
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "src"), exist_ok=True)
+            open(os.path.join(td, "src/lib.rs"), "w").write("")
+            open(os.path.join(td, "Cargo.toml"), "w").write(
+                f'[package]\nname = "ctime-fetch"\nversion = "0.0.0"\nedition = "2021"\n\n'
+                f'[dependencies]\n{name} = {{ version = "={ver}", default-features = false }}\n'
+            )
+            r = subprocess.run(["cargo", "fetch"], cwd=td, env=env, capture_output=True, text=True)
+            if r.returncode != 0:
+                print(f"ctime --fetch: failed {name}={ver}:\n{r.stderr[-400:]}", file=sys.stderr)
+            else:
+                _ensure_src(name, ver)
+    print("ctime --fetch: done", flush=True)
 
 
 def latest(name, major="[0-9]"):
@@ -633,7 +665,10 @@ def main():
     ap.add_argument("--json", default=os.path.join(ROOT, "target/parity/ctime.json"))
     ap.add_argument("--llvm-cache", default="", help="save/reuse keyed stock-LLVM baselines (bytes exact; timing/RSS from saved session)")
     ap.add_argument("--refresh-llvm", action="store_true", help="ignore existing --llvm-cache entries and overwrite them")
+    ap.add_argument("--fetch", action="store_true", help="populate ~/.cargo/registry with any missing pinned ctime-v3 crates first")
     a = ap.parse_args()
+    if a.fetch:
+        fetch_pinned()
     prof = "custom" if a.dylib else ("debug" if a.debug_dylib else "release")
     backend = None
     if not a.llvm_only:

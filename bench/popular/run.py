@@ -28,7 +28,7 @@ Cycles and the timed wall clock follow placement and load and are
 secondary. Every side's checksum
 must equal llvm's at the same ITERS, or the run fails.
 """
-import argparse, json, math, os, re, statistics, subprocess, sys, time
+import argparse, json, math, os, re, shutil, statistics, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -73,11 +73,12 @@ def side_env(side, dylib):
         k, _, v = kv.partition("=")
         env[k] = v
     keyed = backend_path.backend_path(dylib, env=env)
-    env["RUSTFLAGS"] = f"-Zcodegen-backend={keyed}"
+    # Cargo parses RUSTFLAGS across platforms; forward slashes avoid backslash escapes on Windows.
+    env["RUSTFLAGS"] = f"-Zcodegen-backend={keyed.replace(os.sep, '/')}"
     return name, env
 
 
-def build(crate, side, dylib):
+def build(crate, side, dylib, keep_going=False):
     name, env = side_env(side, dylib)
     tdir = os.path.join(OUT, crate, name)
     t0 = time.time()
@@ -91,21 +92,61 @@ def build(crate, side, dylib):
     os.makedirs(os.path.dirname(log), exist_ok=True)
     open(log, "w").write(r.stdout + r.stderr)
     if r.returncode != 0:
-        sys.exit(f"{crate}: {side} build failed (see {log}):\n{r.stderr[-800:]}")
+        msg = f"{crate}: {side} build failed (see {log}):\n{r.stderr[-800:]}"
+        if keep_going:
+            print(f"  FAILED {msg}", file=sys.stderr, flush=True)
+            return None
+        sys.exit(msg)
     binary = CRATES[crate][0]
     print(f"  built {crate}/{name} in {time.time() - t0:.0f}s", flush=True)
     return os.path.join(tdir, "release", binary + (".exe" if sys.platform == "win32" else ""))
 
 
+_LINUX_PERF = None
+
+
+def _has_linux_perf():
+    global _LINUX_PERF
+    if _LINUX_PERF is None:
+        if not sys.platform.startswith("linux") or not shutil.which("perf"):
+            _LINUX_PERF = False
+        else:
+            r = subprocess.run(
+                ["perf", "stat", "-x,", "-e", "instructions:u,cycles:u", "--", "true"],
+                capture_output=True, text=True,
+            )
+            ok_ins = any("instructions:u" in l and l.split(",")[0].isdigit() for l in r.stderr.splitlines())
+            _LINUX_PERF = r.returncode == 0 and ok_ins
+    return _LINUX_PERF
+
+
 def once(exe, iters, renv):
-    p = subprocess.run(["/usr/bin/time", "-l", exe, str(iters)], capture_output=True, text=True,
-                       env=dict(os.environ, **renv))
+    env = dict(os.environ, **renv)
+    if sys.platform == "darwin":
+        cmd = ["/usr/bin/time", "-l", exe, str(iters)]
+    elif _has_linux_perf():
+        cmd = ["perf", "stat", "-x,", "-e", "instructions:u,cycles:u", "--", exe, str(iters)]
+    else:
+        cmd = [exe, str(iters)]
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     m = re.search(r"chk (\S+) ns (\d+)", p.stdout)
     if p.returncode != 0 or not m:
         sys.exit(f"{exe} {iters} failed (rc {p.returncode}):\n{p.stdout[-400:]}{p.stderr[-400:]}")
-    ins = re.search(r"(\d+)\s+instructions retired", p.stderr)
-    cyc = re.search(r"(\d+)\s+cycles elapsed", p.stderr)
-    return m.group(1), int(m.group(2)), int(ins.group(1)) if ins else 0, int(cyc.group(1)) if cyc else 0
+    ins_val, cyc_val = 0, 0
+    if sys.platform == "darwin":
+        ins = re.search(r"(\d+)\s+instructions retired", p.stderr)
+        cyc = re.search(r"(\d+)\s+cycles elapsed", p.stderr)
+        ins_val = int(ins.group(1)) if ins else 0
+        cyc_val = int(cyc.group(1)) if cyc else 0
+    elif _has_linux_perf():
+        for line in p.stderr.splitlines():
+            parts = line.split(",")
+            if len(parts) >= 3 and parts[0].isdigit():
+                if "instructions" in parts[2]:
+                    ins_val = int(parts[0])
+                elif "cycles" in parts[2]:
+                    cyc_val = int(parts[0])
+    return m.group(1), int(m.group(2)), ins_val, cyc_val
 
 
 def measure(crate, exes, rounds):
@@ -135,16 +176,30 @@ def main():
     ap.add_argument("--side", action="append", default=[])
     ap.add_argument("--dylib", default=os.path.join(ROOT, "target", "release", f"{LIB}rustc_codegen_pliron.{SO}"))
     ap.add_argument("--json", default="")
+    ap.add_argument("--keep-going", action="store_true", help="continue past build/run failures and record them in JSON")
     a = ap.parse_args()
     crates = a.crates or list(CRATES)
     for c in crates:
         if c not in CRATES:
             sys.exit(f"unknown crate {c}; known: {', '.join(CRATES)}")
     sides = ["llvm", "pliron"] + a.side
-    out = {"when": int(time.time()), "rounds": a.rounds, "crates": {}}
+    out = {"when": int(time.time()), "platform": sys.platform, "rounds": a.rounds, "crates": {}}
     rows = []
+    any_failed = False
     for c in crates:
-        exes = {s.partition(":")[0]: build(c, s, a.dylib) for s in sides}
+        exes = {}
+        failed_sides = []
+        for s in sides:
+            sname = s.partition(":")[0]
+            exe = build(c, s, a.dylib, keep_going=a.keep_going)
+            if exe is None:
+                failed_sides.append(sname)
+            else:
+                exes[sname] = exe
+        if failed_sides:
+            any_failed = True
+            out["crates"][c] = {"build_failed": failed_sides}
+            continue
         data, bad = measure(c, exes, a.rounds)
         names = list(exes)
         n = CRATES[c][1]
@@ -153,30 +208,58 @@ def main():
             r = data[s]["raw"]
             med[s]["ins_min"] = (min(x[1] for x in r) - min(x[0] for x in r)) / n
             med[s]["cyc_min"] = (min(x[3] for x in r) - min(x[2] for x in r)) / n
-        spread = {s: (max(data[s]["ins"]) - min(data[s]["ins"])) / med[s]["ins"] if med[s]["ins"] else 0
+        spread = {s: (max(data[s]["ins"]) - min(data[s]["ins"])) / med[s]["ins"] if med[s]["ins"] else
+                     (max(data[s]["ns"]) - min(data[s]["ns"])) / med[s]["ns"] if med[s]["ns"] else 0
                   for s in names}
-        print(f"\n{c}: {a.rounds} rounds, per iteration (ITERS={n}); ratios to llvm")
-        print(f"  {'side':<12} {'instr M':>9} {'x':>7} {'med x':>7} {'spread':>7}  {'cycles M':>9} {'x':>7}  {'ms':>8} {'x':>7}")
         b = med["llvm"]
-        for s in names:
-            m = med[s]
-            print(f"  {s:<12} {m['ins_min'] / 1e6:9.2f} {m['ins_min'] / b['ins_min']:7.4f} {m['ins'] / b['ins']:7.4f} "
-                  f"{spread[s] * 100:6.2f}%  {m['cyc_min'] / 1e6:9.2f} {m['cyc_min'] / b['cyc_min']:7.4f}  "
-                  f"{m['ns'] / 1e6:8.3f} {m['ns'] / b['ns']:7.4f}")
+        has_pmu = b["ins_min"] > 0 and med["pliron"]["ins_min"] > 0
+        has_cyc = b["cyc_min"] > 0 and med["pliron"]["cyc_min"] > 0
+        print(f"\n{c}: {a.rounds} rounds, per iteration (ITERS={n}); ratios to llvm")
+        if has_pmu:
+            print(f"  {'side':<12} {'instr M':>9} {'x':>7} {'med x':>7} {'spread':>7}  {'cycles M':>9} {'x':>7}  {'ms':>8} {'x':>7}")
+            for s in names:
+                m = med[s]
+                cx = f"{m['cyc_min'] / b['cyc_min']:7.4f}" if has_cyc else "      -"
+                cm = f"{m['cyc_min'] / 1e6:9.2f}" if has_cyc else "        -"
+                print(f"  {s:<12} {m['ins_min'] / 1e6:9.2f} {m['ins_min'] / b['ins_min']:7.4f} {m['ins'] / b['ins']:7.4f} "
+                      f"{spread[s] * 100:6.2f}%  {cm} {cx}  "
+                      f"{m['ns'] / 1e6:8.3f} {m['ns'] / b['ns']:7.4f}")
+        else:
+            print(f"  {'side':<12} {'ms':>10} {'x':>8} {'spread':>8}  (wall-only: PMU unavailable)")
+            for s in names:
+                m = med[s]
+                print(f"  {s:<12} {m['ns'] / 1e6:10.3f} {m['ns'] / b['ns']:8.4f} {spread[s] * 100:7.2f}%")
         if bad:
+            any_failed = True
             print(f"  CHECKSUM MISMATCH: {', '.join(bad)} differ from llvm: "
                   + "; ".join(f"{s} {data[s]['chk']}" for s in names))
-        out["crates"][c] = {"median": med, "spread": spread, "mismatch": bad,
+        out["crates"][c] = {"pmu": has_pmu, "median": med, "spread": spread, "mismatch": bad,
                             "raw": {s: {k: data[s][k] for k in ("ins", "cyc", "ns", "raw")} for s in names}}
-        rows.append((c, med["pliron"]["ins_min"] / b["ins_min"], med["pliron"]["cyc_min"] / b["cyc_min"], bool(bad)))
+        rows.append((
+            c,
+            med["pliron"]["ins_min"] / b["ins_min"] if has_pmu else None,
+            med["pliron"]["cyc_min"] / b["cyc_min"] if has_cyc else None,
+            med["pliron"]["ns"] / b["ns"],
+            bool(bad),
+        ))
+    g = lambda xs: math.exp(sum(map(math.log, xs)) / len(xs)) if xs else None
+    ins_gm = g([r[1] for r in rows if r[1]])
+    cyc_gm = g([r[2] for r in rows if r[2]])
+    wall_gm = g([r[3] for r in rows if r[3]])
+    out["geomean"] = {"ins": ins_gm, "cyc": cyc_gm, "wall": wall_gm, "count": len(rows)}
     if len(rows) > 1:
-        g = lambda xs: math.exp(sum(map(math.log, xs)) / len(xs))
-        print(f"\ngeomean pliron/llvm over {len(rows)}: instructions {g([r[1] for r in rows]):.4f}x, "
-              f"cycles {g([r[2] for r in rows]):.4f}x")
+        parts = []
+        if ins_gm:
+            parts.append(f"instructions {ins_gm:.4f}x")
+        if cyc_gm:
+            parts.append(f"cycles {cyc_gm:.4f}x")
+        if wall_gm:
+            parts.append(f"wall {wall_gm:.4f}x")
+        print(f"\ngeomean pliron/llvm over {len(rows)}: " + ", ".join(parts))
     path = a.json or os.path.join(OUT, "results.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     json.dump(out, open(path, "w"), indent=1)
-    sys.exit(1 if any(r[3] for r in rows) else 0)
+    sys.exit(1 if (any_failed and not a.keep_going) else 0)
 
 
 if __name__ == "__main__":

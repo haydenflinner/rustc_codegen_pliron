@@ -1,0 +1,311 @@
+name: Parity Benchmarks
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+  workflow_dispatch:
+    inputs:
+      popular_rounds:
+        description: 'Interleaved rounds per popular crate'
+        required: false
+        default: '3'
+      ctime_runs:
+        description: 'Interleaved rounds per ctime-v3 input'
+        required: false
+        default: '3'
+      run_macos:
+        description: 'Also run macOS aarch64 job (macos-15)'
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: parity-bench-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  RUSTC_WRAPPER: ""
+
+jobs:
+  linux-x86_64:
+    name: Linux x86-64 (ctime-v3 + popular-10)
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain + wasm32 target
+        shell: bash
+        run: |
+          set -euo pipefail
+          # rust-toolchain.toml pins channel + rust-src + rustc-dev + llvm-tools-preview
+          rustup show active-toolchain
+          rustup target add wasm32-unknown-unknown
+          rustc -vV
+
+      - name: Cache cargo registry & release target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target/release
+            target/ctime-deps
+          key: linux-x64-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'vendor/**/Cargo.toml', 'bench/popular/**/Cargo.lock') }}
+          restore-keys: |
+            linux-x64-v1-
+
+      - name: Build release backend dylib
+        run: cargo build --release
+
+      - name: Run ctime-v3 (14 inputs vs stock LLVM)
+        run: |
+          mkdir -p target/ci
+          python3 -u harness/ctime.py --fetch --v3 \
+            --runs "${{ inputs.ctime_runs || '3' }}" \
+            --dylib "$PWD/target/release/librustc_codegen_pliron.so" \
+            --json target/ci/ctime-linux.json
+
+      - name: Run popular-10 runtime vs stock LLVM
+        run: |
+          python3 -u bench/popular/run.py \
+            --rounds "${{ inputs.popular_rounds || '3' }}" \
+            --dylib "$PWD/target/release/librustc_codegen_pliron.so" \
+            --json target/ci/popular-linux.json
+
+      - name: Publish summary
+        if: always()
+        run: |
+          python3 harness/ci_summary.py \
+            --title "Linux x86-64 (ubuntu-latest)" \
+            --ctime target/ci/ctime-linux.json \
+            --popular target/ci/popular-linux.json \
+            --out target/ci/summary-linux.md
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-linux-x86_64
+          path: |
+            target/ci/ctime-linux.json
+            target/ci/popular-linux.json
+            target/ci/summary-linux.md
+          if-no-files-found: ignore
+
+  windows-x86_64:
+    name: Windows x86-64 (build + smoke + CRT-free + benchmarks)
+    runs-on: windows-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain + wasm32 target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustup target add wasm32-unknown-unknown
+          rustc -vV
+
+      - name: Cache cargo registry & Windows target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target/release
+            target/ctime-deps
+          key: windows-x64-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'vendor/**/Cargo.toml', 'bench/popular/**/Cargo.lock') }}
+          restore-keys: |
+            windows-x64-v1-
+
+      - name: Build backend, run smoke/unit/CRT-free & portable benchmarks
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p target/ci
+          python -u - <<'PY'
+          import json, os, subprocess, sys, time
+
+          ROOT = os.getcwd()
+          checks = []
+
+          def run_check(name, cmd, env_extra=None, timeout=1200):
+              env = dict(os.environ, **(env_extra or {}))
+              t0 = time.time()
+              print(f"\n=== CHECK: {name} ===", flush=True)
+              try:
+                  r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+                  dt = time.time() - t0
+                  out = (r.stdout + "\n" + r.stderr).strip()
+                  tail = "\n".join(out.splitlines()[-12:])
+                  print(tail, flush=True)
+                  ok = (r.returncode == 0)
+                  note = f"exit {r.returncode}" if not ok else (out.splitlines()[-1][:100] if out else "ok")
+                  if not ok and out:
+                      note = f"exit {r.returncode}: " + out.splitlines()[-1][:90]
+                  checks.append({"name": name, "ok": ok, "seconds": round(dt, 1), "note": note})
+                  return ok
+              except subprocess.TimeoutExpired:
+                  dt = time.time() - t0
+                  checks.append({"name": name, "ok": False, "seconds": round(dt, 1), "note": f"timeout after {timeout}s"})
+                  return False
+
+          built_rel = run_check("cargo build --release", ["cargo", "build", "--release"])
+
+          # Unit tests (core crates without rustc_private)
+          run_check("unit: pliron-cfg", ["cargo", "test", "-p", "pliron-cfg"])
+          run_check("unit: pliron-clif-opt --lib", ["cargo", "test", "-p", "pliron-clif-opt", "--lib"])
+
+          if built_rel:
+              dll_rel = os.path.join(ROOT, "target", "release", "rustc_codegen_pliron.dll")
+              # Smoke stanzas via Git Bash test.sh (honest per-stanza reporting)
+              for stanza in ("nostd", "std", "unwind", "asm", "ehomit", "wasm_smoke"):
+                  run_check(
+                      f"test.sh:{stanza}",
+                      ["bash", "test.sh", f"--only={stanza}"],
+                      env_extra={"PLIRON_PROFILE": "release", "TEST_NOBUILD": "1"},
+                      timeout=300,
+                  )
+
+              # MSVC-free / CRT-free path (docs/platforms.md)
+              winlibs = os.path.join(ROOT, "target", "ci", "winlibs")
+              mk_ok = run_check("mkwinlibs", [sys.executable, "tools/mkwinlibs/mkwinlibs.py", winlibs], timeout=180)
+              if mk_ok:
+                  dll_fwd = dll_rel.replace("\\", "/")
+                  exe_out = os.path.join(ROOT, "target", "ci", "crtfree_std.exe")
+                  crt_build = run_check(
+                      "PLIRON_CRTFREE compile",
+                      [
+                          "rustc", "-O", "--edition=2024", "--cfg", "pliron_stock_seh",
+                          f"-Zcodegen-backend={dll_fwd}",
+                          "-Clinker=rust-lld", f"-Lnative={winlibs}",
+                          "tests/std/main.rs", "-o", exe_out,
+                      ],
+                      env_extra={"PLIRON_CRTFREE": "1"},
+                      timeout=180,
+                  )
+                  if crt_build:
+                      run_check("PLIRON_CRTFREE run", [exe_out], timeout=60)
+
+              run_check(
+                  "ctime-v1 (Windows)",
+                  [sys.executable, "-u", "harness/ctime.py", "--fetch", "--v1",
+                   "--runs", "2", "--dylib", dll_rel, "--json", "target/ci/ctime-windows.json"],
+                  timeout=600,
+              )
+              # Portable popular subset (keep-going reports honestly what builds & passes on Windows)
+              run_check(
+                  "popular-subset (Windows)",
+                  [sys.executable, "-u", "bench/popular/run.py",
+                   "sha2", "httparse", "blake3", "csv", "zstd", "ripgrep", "rayon", "image",
+                   "--rounds", "3", "--keep-going", "--dylib", dll_rel,
+                   "--json", "target/ci/popular-windows.json"],
+                  timeout=1200,
+              )
+
+          json.dump({"checks": checks}, open("target/ci/checks-windows.json", "w"), indent=1)
+          # Fail the job only if the backend itself failed to build; individual
+          # smoke/benchmark failures are reported honestly in the summary.
+          sys.exit(0 if built_rel else 1)
+          PY
+
+      - name: Publish summary
+        if: always()
+        shell: bash
+        run: |
+          python harness/ci_summary.py \
+            --title "Windows x86-64 (windows-latest)" \
+            --checks target/ci/checks-windows.json \
+            --ctime target/ci/ctime-windows.json \
+            --popular target/ci/popular-windows.json \
+            --out target/ci/summary-windows.md
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-windows-x86_64
+          path: |
+            target/ci/checks-windows.json
+            target/ci/ctime-windows.json
+            target/ci/popular-windows.json
+            target/ci/summary-windows.md
+          if-no-files-found: ignore
+
+  macos-aarch64:
+    name: macOS aarch64 (macos-15, on-demand)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos
+    runs-on: macos-15
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain + wasm32 target
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustup target add wasm32-unknown-unknown
+          rustc -vV
+
+      - name: Cache cargo registry & release target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target/release
+            target/ctime-deps
+          key: macos-arm64-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'vendor/**/Cargo.toml', 'bench/popular/**/Cargo.lock') }}
+          restore-keys: |
+            macos-arm64-v1-
+
+      - name: Build release backend dylib
+        run: cargo build --release
+
+      - name: Run ctime-v3 (14 inputs vs stock LLVM)
+        run: |
+          mkdir -p target/ci
+          python3 -u harness/ctime.py --fetch --v3 \
+            --runs "${{ inputs.ctime_runs || '3' }}" \
+            --dylib "$PWD/target/release/librustc_codegen_pliron.dylib" \
+            --json target/ci/ctime-macos.json
+
+      - name: Run popular-10 runtime vs stock LLVM
+        run: |
+          python3 -u bench/popular/run.py \
+            --rounds "${{ inputs.popular_rounds || '3' }}" \
+            --dylib "$PWD/target/release/librustc_codegen_pliron.dylib" \
+            --json target/ci/popular-macos.json
+
+      - name: Publish summary
+        if: always()
+        run: |
+          python3 harness/ci_summary.py \
+            --title "macOS aarch64 (macos-15)" \
+            --ctime target/ci/ctime-macos.json \
+            --popular target/ci/popular-macos.json \
+            --out target/ci/summary-macos.md
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-macos-aarch64
+          path: |
+            target/ci/ctime-macos.json
+            target/ci/popular-macos.json
+            target/ci/summary-macos.md
+          if-no-files-found: ignore
