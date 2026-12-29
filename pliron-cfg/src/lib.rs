@@ -555,6 +555,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // Smoke corpus 4,790 fns 0 bad (`PLIRON_VERIFY=full`); regression tests
     // `x64_cubecl_tail.rs` + `ir_peeps.rs`. Off switches: `=0` each.
     "PLIRON_VSELECT_WIDE",
+    // 2026-12-28 (`docs/history/2026-12-28-x64-defaults-pool-bwd-and-insload.md`):
+    // Allow same-length `<n x f32> <-> <n x i32>` `BitcastOp` in `wide_op`
+    // (`pliron-clif-lower/src/scalarize.rs`). CubeCL x86-64 `max_pool2d_backward`:
+    // `resnet_init` 341.287 -> 86.862 ms (3.93x, 0.71x LLVM), `deep` 41.666 ->
+    // 16.656 ms (2.50x, 0.98x LLVM). `popular-10` x86-64 exact sweep:
+    // `+0 B` `.text` on 10/10 crates, 10/10 exact checksums (`ripgrep -44`,
+    // `rayon -156`, `blake3 +1`, `tokio +1`, 6 others exact `0`). Test:
+    // `wide_bitcast_x64.rs` (bidirectional). Off switch:
+    // `PLIRON_VSELECT_WIDE_BITCAST=0`.
+    "PLIRON_VSELECT_WIDE_BITCAST",
     "PLIRON_F16SPLAT",
     "PLIRON_F16_EXACT_DEEP",
     "PLIRON_FMULADD_SPLIT",
