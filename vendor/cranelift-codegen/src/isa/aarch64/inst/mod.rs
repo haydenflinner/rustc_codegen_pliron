@@ -113,10 +113,10 @@ pub struct ReturnCallInfo<T> {
 }
 
 // PLIRON: whether a spilled GOT-load vreg is re-materialized
-// (`adrp`+GOT-`ldr`) at its reloads. Default on (upstream behavior);
-// `PLIRON_REMATGOT=0` excludes the form from `rematerialize` — the
-// reload is then a single spill `ldr`, strictly cheaper than the
-// two-instruction memory-loading remat it replaces.
+// (`adrp`+GOT-`ldr`) at its reloads. Default off (exclusion flipped
+// default-on in 8d1d4a80 — the reload is then a single spill `ldr`,
+// strictly cheaper than the two-instruction memory-loading remat it
+// replaces); `PLIRON_REMATGOT=1` restores upstream remat.
 fn remat_got() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PLIRON_REMATGOT").as_deref() == Ok("1"))

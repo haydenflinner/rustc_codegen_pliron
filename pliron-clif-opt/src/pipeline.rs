@@ -6762,6 +6762,14 @@ fn s_mintrip(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_mintrip_step(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = crate::mintrip::run_step_vec(&mut p.clctx.func, an);
+    if k > 0 {
+        p.dump("mintrip_step");
+    }
+    k
+}
+
 fn s_stkorder(p: &mut Pipe, _an: &mut Analysis) -> usize {
     if !p.target.is_wasm() {
         return 0;
@@ -8670,7 +8678,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // Late constant-stride counted pre-loop for multi-slice `chunks_exact`
         // loops whose vector bodies exist only after `slp`/`loopvec`
         // (`png::filter_internal` Avg/Sub/Up/Paeth). Opt-in: `PLIRON_MINTRIP_STEP=1`.
-        step("mintrip_step", "mintrip", Gate::OptIn("PLIRON_MINTRIP_STEP"), s_mintrip)
+        step("mintrip_step", "mintrip", Gate::OptIn("PLIRON_MINTRIP_STEP"), s_mintrip_step)
             .needs(shape::LOOPS),
         // `ivmerge` can collapse a two-param Range loop (`for i in 0..4`)
         // into a single-param latch-bounded counter after the earlier `vrp`

@@ -118,9 +118,29 @@ macro_rules! bail {
     }};
 }
 
-fn plan(func: &Function, cfg: &cranelift_codegen::flowgraph::ControlFlowGraph, dt: &cranelift_codegen::dominator_tree::DominatorTree, la: &cranelift_codegen::loop_analysis::LoopAnalysis, lp: cranelift_codegen::loop_analysis::Loop) -> Option<Plan> {
+fn plan(
+    func: &Function,
+    cfg: &cranelift_codegen::flowgraph::ControlFlowGraph,
+    dt: &cranelift_codegen::dominator_tree::DominatorTree,
+    la: &cranelift_codegen::loop_analysis::LoopAnalysis,
+    lp: cranelift_codegen::loop_analysis::Loop,
+    step_vec_only: bool,
+) -> Option<Plan> {
     let h = la.loop_header(lp);
     let region: FxHashSet<Block> = func.layout.blocks().filter(|&b| la.is_in_loop(b, lp)).collect();
+    if step_vec_only {
+        let has_vec = region.iter().any(|&b| {
+            func.layout.block_insts(b).any(|i| {
+                func.dfg
+                    .inst_results(i)
+                    .iter()
+                    .any(|&r| func.dfg.value_type(r).is_vector())
+            })
+        });
+        if !has_vec {
+            bail!("{h}: step_vec_only requires vector op in region");
+        }
+    }
     // One entry edge, one back edge.
     let (mut entry, mut back) = (None, None);
     for p in cfg.pred_iter(h) {
@@ -189,7 +209,7 @@ fn plan(func: &Function, cfg: &cranelift_codegen::flowgraph::ControlFlowGraph, d
                 bail!("{h}: test {a} reads {v}, neither a stepping param nor invariant");
             }
         }
-        let step_gen = step_on() && d != 0 && d != i64::MIN;
+        let step_gen = step_vec_only && step_on() && d != 0 && d != i64::MIN;
         let ok = matches!(
             (d, cc),
             (
@@ -230,6 +250,9 @@ fn plan(func: &Function, cfg: &cranelift_codegen::flowgraph::ControlFlowGraph, d
     if exits.len() < 2 {
         bail!("{h}: fewer than two exits");
     }
+    if step_vec_only && !exits.iter().any(|e| e.d.unsigned_abs() > 1) {
+        bail!("{h}: step_vec_only requires |d| > 1");
+    }
     let steps: Option<Vec<i64>> = params.iter().map(|p| step.get(p).copied()).collect();
     let steps = steps.filter(|_| params.iter().all(|&p| func.dfg.value_type(p) == cranelift_codegen::ir::types::I64));
     let unit = params.iter().position(|p| step.get(p) == Some(&1) && func.dfg.value_type(*p) == cranelift_codegen::ir::types::I64);
@@ -255,13 +278,25 @@ fn emit_lin(pos: &mut FuncCursor, f: &Lin, sub: &FxHashMap<Value, Value>, ty: Ty
 }
 
 pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
+    run_inner(func, an, false)
+}
+
+/// Late pass (`PLIRON_MINTRIP_STEP=1`): only clones multi-exit loops that
+/// already contain a vector op and have at least one exit with `|d| > 1`
+/// (e.g. `png::filter_internal`'s vectorized `chunks_exact(32)` zip loops),
+/// avoiding late re-cloning of short scalar loops such as `fdeflate`.
+pub fn run_step_vec(func: &mut Function, an: &mut Analysis) -> usize {
+    run_inner(func, an, true)
+}
+
+fn run_inner(func: &mut Function, an: &mut Analysis, step_vec_only: bool) -> usize {
     let plans: Vec<Plan> = {
         let CfgDtLa { cfg, dt, la } = an.cfg_dt_la(func);
         // Innermost loops only: a clone of an outer loop would copy its
         // inner loops too.
         la.loops()
             .filter(|&lp| la.loops().all(|c| la.loop_parent(c) != Some(lp)))
-            .filter_map(|lp| plan(func, cfg, dt, la, lp))
+            .filter_map(|lp| plan(func, cfg, dt, la, lp, step_vec_only))
             .filter(|_| pliron_cfg::bisect("mintrip"))
             .collect()
     };
