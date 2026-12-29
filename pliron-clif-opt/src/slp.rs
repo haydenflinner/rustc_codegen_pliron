@@ -145,6 +145,16 @@ fn slp_fpromote_on() -> bool {
     *ON
 }
 
+/// `PLIRON_SLP_W256` (opt-in): allow store-seeded SLP to emit native 256-bit
+/// `f32x8` trees (`load`/`splat`/`vconst`/`fadd`/`fsub`/`fmul`/`fdiv`/`fma`/
+/// `store`) on x86-64 targets with `X64_WIDE_VECTOR_BITS >= 256` (AVX2).
+/// Targets `matmul_entry_lhs_f32` (`4× fma.f32x4` -> `2× fma.f32x8`).
+fn slp_w256_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SLP_W256", "1"));
+    *ON
+}
+
 /// Shift opcodes whose vector form takes `(vec, scalar_shift_amt)`.
 fn is_shift(op: Opcode) -> bool {
     matches!(op, Opcode::Ishl | Opcode::Ushr | Opcode::Sshr)
@@ -469,6 +479,8 @@ struct Ctx<'a> {
     cmp64: bool,
     /// True when `fpromote.f32(load.f16)` vectorization (`fvpromote_f16`) is allowed.
     allow_fpromote_f16: bool,
+    /// `PLIRON_SLP_W256`: true when building a native 256-bit `f32x8` tree on AVX2 x86-64.
+    w256_f32: bool,
     /// Set when `Pack::AccParam` matched at least once while packing.
     used_acc_param: bool,
     /// Linear DAG memo `(column_vals, vt, id)` for `acc_sel` so shared loads /
@@ -546,7 +558,7 @@ impl Ctx<'_> {
         }
         // All lanes compile-time constants → single `vconst` (handles separate
         // `iconst` defs per lane, non-dominating consts, and per-lane tables).
-        if let Some(bytes) = pack_vconst(self.func, &vals) {
+        if let Some(bytes) = pack_vconst_with(self.func, &vals, self.w256_f32) {
             return Some(Pack::VConst(bytes));
         }
         let vt_opt = {
@@ -580,40 +592,46 @@ impl Ctx<'_> {
                 m.truncate(snap.4);
             }
         };
-        let r = self
-            .pack_loads(&vals)
-            .or_else(|| {
-                reset(self);
-                self.pack_stride4_u8_to_u16(&vals)
-            })
-            .or_else(|| {
-                reset(self);
-                self.pack_u32byte_to_u16x8(&vals)
-            })
-            .or_else(|| {
-                reset(self);
-                self.pack_fcvt_u32x4_to_u16x8(&vals)
-            })
-            .or_else(|| {
-                reset(self);
-                self.pack_word_bytes_f32(&vals)
-            })
-            .or_else(|| {
-                reset(self);
-                self.pack_fpromote_f16(&vals)
-            })
-            .or_else(|| {
-                reset(self);
-                self.pack_bitcast(&vals, depth)
-            })
-            .or_else(|| {
-                reset(self);
-                self.pack_select(&vals, depth)
-            })
-            .or_else(|| {
+        let r = if self.w256_f32 {
+            self.pack_loads(&vals).or_else(|| {
                 reset(self);
                 self.pack_ops(&vals, depth)
-            });
+            })
+        } else {
+            self.pack_loads(&vals)
+                .or_else(|| {
+                    reset(self);
+                    self.pack_stride4_u8_to_u16(&vals)
+                })
+                .or_else(|| {
+                    reset(self);
+                    self.pack_u32byte_to_u16x8(&vals)
+                })
+                .or_else(|| {
+                    reset(self);
+                    self.pack_fcvt_u32x4_to_u16x8(&vals)
+                })
+                .or_else(|| {
+                    reset(self);
+                    self.pack_word_bytes_f32(&vals)
+                })
+                .or_else(|| {
+                    reset(self);
+                    self.pack_fpromote_f16(&vals)
+                })
+                .or_else(|| {
+                    reset(self);
+                    self.pack_bitcast(&vals, depth)
+                })
+                .or_else(|| {
+                    reset(self);
+                    self.pack_select(&vals, depth)
+                })
+                .or_else(|| {
+                    reset(self);
+                    self.pack_ops(&vals, depth)
+                })
+        };
         if let Some(pk) = r {
             if let (Some(memo), Some(vt)) = (&mut self.memo, vt_opt)
                 && memo.len() < 64
@@ -884,8 +902,9 @@ impl Ctx<'_> {
             self.tree.extend(extra);
             self.min_load = self.min_load.min(ipos);
         }
-        // The merged vector access must be 8 or 16 bytes.
-        if esz * n as i64 != 8 && esz * n as i64 != 16 {
+        // The merged vector access must be 8 or 16 bytes (or 32 bytes for `f32x8` under `PLIRON_SLP_W256`).
+        let bytes = esz * n as i64;
+        if bytes != 8 && bytes != 16 && !(self.w256_f32 && bytes == 32 && esz == 4) {
             return None;
         }
         let (arg, imm, _, _) = first?;
@@ -1696,6 +1715,23 @@ impl Ctx<'_> {
             let o = self.func.dfg.insts[inst].opcode();
             let t = self.func.dfg.value_type(v);
             match (op, ty) {
+                (None, None) if self.w256_f32 => {
+                    if t != cranelift_codegen::ir::types::F32
+                        || vals.len() != 8
+                        || !matches!(
+                            o,
+                            Opcode::Fadd
+                                | Opcode::Fsub
+                                | Opcode::Fmul
+                                | Opcode::Fdiv
+                                | Opcode::Fma
+                        )
+                    {
+                        return None;
+                    }
+                    op = Some(o);
+                    ty = Some(t);
+                }
                 (None, None)
                     if vecable(o)
                         || is_shift(o)
@@ -2574,9 +2610,18 @@ fn const_int(func: &Function, v: Value, depth: usize) -> Option<u64> {
 /// `f32const`, `f64const`, or constant bit-extract expression), pack their
 /// little-endian bytes for `vconst`.
 fn pack_vconst(func: &Function, vals: &[Value]) -> Option<Vec<u8>> {
+    pack_vconst_with(func, vals, false)
+}
+
+fn pack_vconst_with(func: &Function, vals: &[Value], w256_f32: bool) -> Option<Vec<u8>> {
     let ty = func.dfg.value_type(vals[0]);
     let esz = ty.bytes() as usize;
-    if !matches!(esz, 1 | 2 | 4 | 8) || (esz * vals.len() != 8 && esz * vals.len() != 16) {
+    let total = esz * vals.len();
+    if !matches!(esz, 1 | 2 | 4 | 8)
+        || (total != 8
+            && total != 16
+            && !(w256_f32 && total == 32 && ty == cranelift_codegen::ir::types::F32))
+    {
         return None;
     }
     let mut bytes = Vec::with_capacity(esz * vals.len());
@@ -3180,6 +3225,7 @@ fn try_block<'d>(
                                     acc_params: None,
                                     cmp64: false,
                                     allow_fpromote_f16: false,
+                                    w256_f32: false,
                                     used_acc_param: false,
                                     memo: None,
                                 }
@@ -3213,13 +3259,25 @@ fn try_block<'d>(
                     }
                 }
             }
-            for &lanes in &[16 / esz, 8 / esz] {
+            let try_w256 = slp_w256_on()
+                && x64
+                && crate::pipeline::x64_wide_bits() >= 256
+                && esz == 4
+                && g[0].ty == cranelift_codegen::ir::types::F32;
+            let lane_list: &[i64] = if try_w256 {
+                &[8, 4]
+            } else {
+                &[16 / esz, 8 / esz]
+            };
+            for &lanes in lane_list {
                 if lanes < 2 || lanes > 16 {
                     continue;
                 }
-                // x64 ISLE only lowers 128-bit vectors — 8-byte packs
-                // (i32x2, f32x2, i8x8, ...) reach emit as `unimplemented`.
-                if x64 && lanes * esz != 16 {
+                let is_w256 = try_w256 && lanes == 8;
+                // x64 ISLE only lowers 128-bit vectors (plus 256-bit `f32x8`
+                // under `PLIRON_SLP_W256`) — 8-byte packs reach emit as
+                // `unimplemented`.
+                if x64 && lanes * esz != 16 && !is_w256 {
                     continue;
                 }
                 let mut run: Vec<&StoreInfo> = Vec::new();
@@ -3271,6 +3329,7 @@ fn try_block<'d>(
                                 acc_params: None,
                                 cmp64: false,
                                 allow_fpromote_f16,
+                                w256_f32: is_w256,
                                 used_acc_param: false,
                                 memo: None,
                             }
@@ -7512,6 +7571,7 @@ fn acc_plan(
                 acc_params: is_sel.then_some(ps.as_slice()),
                 cmp64: cmp64 || (is_sel && acc_sel_cmp64_on()),
                 allow_fpromote_f16: false,
+                w256_f32: false,
                 used_acc_param: false,
                 memo: is_sel.then(Vec::new),
             };
@@ -8991,6 +9051,7 @@ fn run_acc_partial_loop(
             acc_params: None,
             cmp64: false,
             allow_fpromote_f16: false,
+            w256_f32: false,
             used_acc_param: false,
             memo: None,
         };
