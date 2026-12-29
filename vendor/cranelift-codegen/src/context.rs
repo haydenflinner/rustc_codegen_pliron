@@ -280,6 +280,17 @@ impl Context {
                 self.fold_const_brif(isa)?;
             }
         }
+        // PLIRON (`PLIRON_A64_LOADSINK_POST=1`, opt-in, aarch64 only): sink
+        // non-volatile `notrap` loads (and single-use `splat(load)` pairs) to
+        // right before their first same-block use inside load-heavy effect-free
+        // epochs *after* compile-path `egraph_pass()` so egraph elaboration
+        // does not undo the sink (CubeCL `direct_conv2d` `nin_16_nout_16`:
+        // 46 -> 14 inner spills, `conv96` -24.3%).
+        if opt_level != OptLevel::None
+            && matches!(isa.triple().architecture, target_lexicon::Architecture::Aarch64(_))
+        {
+            self.a64_sink_loads_post();
+        }
 
         // PLIRON: cursor-bump hoisting (see below). Runs after the
         // egraph because its elaborator sinks pure insts toward their
@@ -1172,6 +1183,178 @@ impl Context {
     /// them, so `p` is live until the last of those, not until the
     /// multiply. A parameter read outside the block, or passed on an
     /// edge, is never moved past. One pass over each block; linear.
+    /// PLIRON (`PLIRON_A64_LOADSINK_POST=1`, opt-in, aarch64 only): post-egraph
+    /// load-to-first-use sinking inside load-heavy effect-free epochs, mirroring
+    /// `pliron_clif_opt::clifpeep::a64_sink_loads_to_first_use`. Also keeps a
+    /// contiguous pair of `load.f32x4`s (`+0`, `+16`) anchored together ahead of
+    /// the earlier first-use so AArch64 `ldp q, q` pairing survives. Linear O(N).
+    fn a64_sink_loads_post(&mut self) {
+        use crate::ir::{Block, Inst, InstructionData, Opcode, Value};
+        use crate::FxHashMap;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_A64_LOADSINK_POST").as_deref() == Ok("1")) {
+            return;
+        }
+        let is_sinkable_load = |func: &crate::ir::Function, inst: Inst| -> bool {
+            let fd = match func.dfg.insts[inst] {
+                InstructionData::Load {
+                    opcode:
+                        Opcode::Load
+                        | Opcode::Uload8
+                        | Opcode::Sload8
+                        | Opcode::Uload16
+                        | Opcode::Sload16
+                        | Opcode::Uload32
+                        | Opcode::Sload32,
+                    flags,
+                    ..
+                } => func.dfg.mem_flags[flags],
+                _ => return false,
+            };
+            fd.notrap() && !fd.volatile() && func.dfg.inst_results(inst).len() == 1
+        };
+        let blocks: Vec<Block> = self.func.layout.blocks().collect();
+        for b in blocks {
+            let mut epoch = 0usize;
+            let mut epoch_loads: Vec<u32> = vec![0];
+            let mut load_at: FxHashMap<Value, (Inst, usize, usize)> = FxHashMap::default();
+            let mut first_use: FxHashMap<Value, (Inst, usize, usize)> = FxHashMap::default();
+            let mut use_cnt: FxHashMap<Value, u32> = FxHashMap::default();
+            let mut splat_of: FxHashMap<Value, (Inst, Value, usize)> = FxHashMap::default();
+            let mut order: Vec<Value> = Vec::new();
+            let mut load_addr: FxHashMap<Value, (Value, i32, u32)> = FxHashMap::default();
+
+            for (pos, inst) in self.func.layout.block_insts(b).enumerate() {
+                for v in self.func.dfg.inst_values(inst) {
+                    let rv = self.func.dfg.resolve_aliases(v);
+                    if load_at.contains_key(&rv) {
+                        first_use.entry(rv).or_insert((inst, pos, epoch));
+                        *use_cnt.entry(rv).or_default() += 1;
+                    }
+                }
+                let op = self.func.dfg.insts[inst].opcode();
+                if op.can_load() {
+                    epoch_loads[epoch] += 1;
+                }
+                if is_sinkable_load(&self.func, inst) {
+                    let res = self.func.dfg.first_result(inst);
+                    load_at.insert(res, (inst, pos, epoch));
+                    order.push(res);
+                    if let InstructionData::Load { arg, offset, .. } = self.func.dfg.insts[inst] {
+                        let ty = self.func.dfg.value_type(res);
+                        if ty.bytes() == 16 {
+                            load_addr.insert(
+                                res,
+                                (self.func.dfg.resolve_aliases(arg), offset.into(), ty.bytes()),
+                            );
+                        }
+                    }
+                } else if op == Opcode::Splat
+                    && self.func.dfg.inst_results(inst).len() == 1
+                    && let [arg] = self.func.dfg.inst_args(inst)
+                {
+                    let ra = self.func.dfg.resolve_aliases(*arg);
+                    if load_at.contains_key(&ra) {
+                        let sres = self.func.dfg.first_result(inst);
+                        load_at.insert(sres, (inst, pos, epoch));
+                        splat_of.insert(ra, (inst, sres, epoch));
+                    }
+                }
+                let barrier = op.can_store()
+                    || op.is_call()
+                    || op.other_side_effects()
+                    || (op.can_trap()
+                        && !matches!(
+                            self.func.dfg.insts[inst],
+                            InstructionData::Load { flags, .. }
+                                if self.func.dfg.mem_flags[flags].notrap()
+                        ));
+                if barrier {
+                    epoch += 1;
+                    epoch_loads.push(0);
+                }
+            }
+            if order.is_empty() {
+                continue;
+            }
+            // Precompute earliest target `(u_inst, u_pos)` per `(base, off_bytes/16, epoch)`
+            // pair so adjacent 16 B loads stay together for `ldp q, q`.
+            let mut cands: Vec<(Inst, Option<Inst>, Inst, usize)> = Vec::new();
+            let mut idx_of: FxHashMap<Value, usize> = FxHashMap::default();
+            for res in order {
+                let (l_inst, l_pos, l_ep) = load_at[&res];
+                if let Some(&(s_inst, s_res, s_ep)) = splat_of.get(&res)
+                    && use_cnt.get(&res).copied().unwrap_or(0) == 1
+                    && l_ep == s_ep
+                    && let Some(&(u_inst, u_pos, u_ep)) = first_use.get(&s_res)
+                    && u_inst != s_inst
+                    && u_ep == l_ep
+                    && u_pos >= l_pos + 4
+                    && epoch_loads[l_ep] >= 3
+                {
+                    idx_of.insert(res, cands.len());
+                    cands.push((l_inst, Some(s_inst), u_inst, u_pos));
+                    continue;
+                }
+                let Some(&(u_inst, u_pos, u_ep)) = first_use.get(&res) else {
+                    continue;
+                };
+                if u_inst != l_inst
+                    && l_ep == u_ep
+                    && u_pos >= l_pos + 8
+                    && epoch_loads[l_ep] >= 4
+                {
+                    idx_of.insert(res, cands.len());
+                    cands.push((l_inst, None, u_inst, u_pos));
+                }
+            }
+            // Pair adjacent 16 B loads `(base, off)` & `(base, off + 16)` in the
+            // same block epoch so they sink together to the earlier consumer.
+            let mut by_addr: FxHashMap<(Value, i32, usize), (usize, Value)> = FxHashMap::default();
+            for (&res, &ci) in &idx_of {
+                if let Some(&(base, off, 16)) = load_addr.get(&res) {
+                    let ep = load_at[&res].2;
+                    by_addr.insert((base, off, ep), (ci, res));
+                }
+            }
+            for (&res, &ci) in &idx_of {
+                if let Some(&(base, off, 16)) = load_addr.get(&res)
+                    && let Some(off16) = off.checked_add(16)
+                    && let Some(&(cj, res_j)) = by_addr.get(&(base, off16, load_at[&res].2))
+                    && cands[ci].1.is_none()
+                    && cands[cj].1.is_none()
+                {
+                    let min_pos = load_at[&res].1.max(load_at[&res_j].1);
+                    if cands[ci].3 <= cands[cj].3
+                        && cands[ci].3 > min_pos
+                        && cands[ci].2 != cands[cj].0
+                    {
+                        cands[cj].2 = cands[ci].2;
+                        cands[cj].3 = cands[ci].3;
+                    } else if cands[cj].3 < cands[ci].3
+                        && cands[cj].3 > min_pos
+                        && cands[cj].2 != cands[ci].0
+                    {
+                        cands[ci].2 = cands[cj].2;
+                        cands[ci].3 = cands[cj].3;
+                    }
+                }
+            }
+            for (l_inst, s_inst, u_inst, _) in cands.into_iter().rev() {
+                if let Some(si) = s_inst {
+                    self.func.layout.remove_inst(si);
+                    self.func.layout.insert_inst(si, u_inst);
+                    self.func.layout.remove_inst(l_inst);
+                    self.func.layout.insert_inst(l_inst, si);
+                } else {
+                    self.func.layout.remove_inst(l_inst);
+                    self.func.layout.insert_inst(l_inst, u_inst);
+                }
+            }
+        }
+    }
+
     fn step_sink(&mut self) {
         use crate::ir::{Block, BlockArg, Inst, InstructionData, Opcode, Value, ValueDef};
         use crate::FxHashMap;
