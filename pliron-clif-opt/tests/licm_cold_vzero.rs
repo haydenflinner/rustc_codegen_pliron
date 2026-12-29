@@ -15,6 +15,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 const COLD_VZERO_CLIF: &str = "
 function %f(i64, i64) system_v {
 block0(v0: i64, v1: i64):
+    v2 = iconst.i64 16
     jump block1(v0)
 
 block1(v10: i64):
@@ -24,7 +25,7 @@ block1(v10: i64):
 block2:
     v12 = vconst.i32x4 0x00000000000000000000000000000000
     store notrap v12, v10
-    v13 = iadd_imm v10, 16
+    v13 = iadd v10, v2
     jump block1(v13)
 
 block3:
