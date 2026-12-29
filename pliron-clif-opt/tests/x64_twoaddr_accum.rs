@@ -78,21 +78,29 @@ fn x64_twoaddr_accum_eliminates_backedge_movdqa() {
         let copies = count_loop_movdqa(&vcode);
         match mode.as_str() {
             "off" => assert!(copies >= 1, "expected backedge movdqa when off:\n{vcode}"),
-            "on" => assert_eq!(copies, 0, "expected zero backedge movdqa when on:\n{vcode}"),
+            "on" | "default" => {
+                assert_eq!(copies, 0, "expected zero backedge movdqa when {mode}:\n{vcode}")
+            }
             _ => unreachable!(),
         }
         return;
     }
 
     let exe = std::env::current_exe().unwrap();
-    for (mode, val) in [("off", "0"), ("on", "1")] {
-        let out = Command::new(&exe)
-            .arg("--exact")
+    for (mode, val) in [("off", Some("0")), ("on", Some("1")), ("default", None)] {
+        let mut cmd = Command::new(&exe);
+        cmd.arg("--exact")
             .arg("x64_twoaddr_accum_eliminates_backedge_movdqa")
-            .env("PLIRON_TEST_CHILD_MODE", mode)
-            .env("PLIRON_X64_TWOADDR_ACCUM", val)
-            .output()
-            .unwrap();
+            .env("PLIRON_TEST_CHILD_MODE", mode);
+        match val {
+            Some(v) => {
+                cmd.env("PLIRON_X64_TWOADDR_ACCUM", v);
+            }
+            None => {
+                cmd.env_remove("PLIRON_X64_TWOADDR_ACCUM");
+            }
+        }
+        let out = cmd.output().unwrap();
         assert!(
             out.status.success(),
             "child mode={mode} failed:\nstdout:\n{}\nstderr:\n{}",

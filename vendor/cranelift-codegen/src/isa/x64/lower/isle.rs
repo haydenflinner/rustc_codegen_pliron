@@ -1075,7 +1075,7 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
 
     fn pliron_tie_accum_rhs(&mut self, cur_inst: Inst, x: Value, y: Value) -> bool {
         static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("PLIRON_X64_TWOADDR_ACCUM").as_deref() == Ok("1")
+            std::env::var("PLIRON_X64_TWOADDR_ACCUM").as_deref() != Ok("0")
         });
         if !*ON || self.backend.x64_flags.has_avx() {
             return false;
