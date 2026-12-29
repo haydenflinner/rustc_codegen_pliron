@@ -6542,7 +6542,7 @@ fn s_insload(p: &mut Pipe, _an: &mut Analysis) -> usize {
 }
 
 fn s_insfma(p: &mut Pipe, _an: &mut Analysis) -> usize {
-    if p.target.is_wasm() || !p.simd || (!p.target.is_aarch64() && !p.fma) {
+    if p.target.is_wasm() || !p.simd || (!p.target.is_aarch64() && !loopvec_wc(p).fma) {
         return 0;
     }
     let k = ldmerge::merge_insertlane_fma(&mut p.clctx.func);

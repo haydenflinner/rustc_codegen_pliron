@@ -1021,7 +1021,7 @@ pub fn merge_insertlane_fma(func: &mut Function) -> usize {
                 dead.insert(ext_inst);
             }
             if uses.is_none() || rewrote {
-                uses = Some(crate::uses::Uses::build(func));
+                uses = Some(crate::uses::Uses::new(func));
                 rewrote = false;
             }
             let u = uses.as_ref().unwrap();
@@ -1031,7 +1031,7 @@ pub fn merge_insertlane_fma(func: &mut Function) -> usize {
                     continue;
                 }
                 let r = func.dfg.first_result(di);
-                if u.of(r).iter().any(|&ui| !dead.contains(&ui)) {
+                if u.sites(r).iter().any(|&(_, ui)| !dead.contains(&ui)) {
                     ext_use = true;
                     break;
                 }
@@ -1047,16 +1047,21 @@ pub fn merge_insertlane_fma(func: &mut Function) -> usize {
             }
             let va = cur.ins().splat(vt, shared_a);
             let res = cur.ins().fma(va, wv, acc);
+            cur.func.layout.remove_inst(root);
+            cur.func.dfg.clear_results(root);
             cur.func.dfg.change_to_alias(root_res, res);
             for &(ins_inst, _, fma_inst, _, _, ext_inst, _) in chain.iter().rev() {
-                if cur.func.layout.inst_block(ins_inst).is_some() {
+                if ins_inst != root && cur.func.layout.inst_block(ins_inst).is_some() {
                     cur.func.layout.remove_inst(ins_inst);
+                    cur.func.dfg.clear_results(ins_inst);
                 }
                 if cur.func.layout.inst_block(fma_inst).is_some() {
                     cur.func.layout.remove_inst(fma_inst);
+                    cur.func.dfg.clear_results(fma_inst);
                 }
                 if cur.func.layout.inst_block(ext_inst).is_some() {
                     cur.func.layout.remove_inst(ext_inst);
+                    cur.func.dfg.clear_results(ext_inst);
                 }
             }
             rewrote = true;
