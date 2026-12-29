@@ -8,10 +8,8 @@
 use cranelift_codegen::ir::Function;
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_codegen::settings;
-use cranelift_interpreter::environment::FunctionStore;
-use cranelift_interpreter::interpreter::{Interpreter, InterpreterState};
-use cranelift_interpreter::step::ControlFlow;
 use cranelift_reader::parse_functions;
+use pliron_clif_opt::diffcheck::{Config, Facts, check};
 use pliron_clif_opt::loopvec::{self, WideCaps};
 use pliron_clif_opt::pipeline::Analysis;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -26,8 +24,9 @@ fn tcfg() -> TargetFrontendConfig {
 }
 
 const DOT_CLIF: &str = "
-function %dot(i64, i64, i64) -> f32 system_v {
-block0(v0: i64, v1: i64, v2: i64):
+function %dot(i64, i64) -> f32 system_v {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 19
     v3 = iconst.i64 0
     v4 = f32const 0.0
     v5 = iconst.i64 2
@@ -54,27 +53,6 @@ fn verify(f: &Function) {
     cranelift_codegen::verify_function(f, &flags).unwrap_or_else(|e| {
         panic!("verifier failed: {e}\n{f}");
     });
-}
-
-fn eval_dot(f: &Function, a: &[f32], b: &[f32]) -> f32 {
-    use cranelift_codegen::data_value::DataValue;
-    let mut store = FunctionStore::default();
-    let name = f.name.to_string();
-    store.add(name.clone(), f);
-    let state = InterpreterState::default().with_function_store(store);
-    let mut interp = Interpreter::new(state);
-    let args = [
-        DataValue::I64(a.as_ptr() as i64),
-        DataValue::I64(b.as_ptr() as i64),
-        DataValue::I64(a.len() as i64),
-    ];
-    match interp.call_by_name(&name, &args).unwrap() {
-        ControlFlow::Return(vs) => match vs[0] {
-            DataValue::F32(x) => f32::from_bits(x.bits()),
-            ref other => panic!("unexpected return {other:?}"),
-        },
-        other => panic!("unexpected control flow {other:?}"),
-    }
 }
 
 #[test]
@@ -108,15 +86,14 @@ fn loopvec_fma_ordered_dot_product() {
             "expected vectorized load.f32x4:\n{text}"
         );
         assert!(text.contains("fma"), "expected exact fma:\n{text}");
-        // Exact bit-for-bit equality with scalar FMA loop.
-        let a: Vec<f32> = (0..19).map(|i| (i as f32) * 0.125 - 1.0).collect();
-        let b: Vec<f32> = (0..19).map(|i| (i as f32) * 0.375 + 0.25).collect();
-        let got = eval_dot(&f, &a, &b);
-        let exp = a
-            .iter()
-            .zip(&b)
-            .fold(0.0f32, |acc, (&x, &y)| x.mul_add(y, acc));
-        assert_eq!(got.to_bits(), exp.to_bits(), "got={got} exp={exp}");
+        // Exact bit-for-bit equality with scalar FMA loop via diffcheck.
+        let cfg = Config {
+            trials: 16,
+            ..Config::default()
+        };
+        if let Err(m) = check(&orig, &f, &Facts::default(), &cfg) {
+            panic!("diffcheck mismatch: {m}\n---- after\n{text}");
+        }
     } else {
         assert!(
             !text.contains("load.f32x4"),
