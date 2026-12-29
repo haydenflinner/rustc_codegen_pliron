@@ -2,15 +2,18 @@
 
 ## Summary
 
-The `windows-latest` CI `ripgrep` result (**`1.6882x`** on run `52425071404` / `40607225`, **`1.6884x`** on run `52419352564` / `1f4e2ca3`) is **not** a Windows ABI, calling-convention, CRT-free, or SEH/EH bug, and **not** timer noise. It is a **CPU-microarchitecture-specific `~1.70x` cliff** that reproduced identically on **Linux** on CI run `52430323272` (`86786433`), which had **zero** default-on x86-64 codegen changes from `40607225`:
+The `windows-latest` CI `ripgrep` result (**`1.6882x`** on run `52425071404` / `40607225`, **`1.6884x`** on run `52419352564` / `1f4e2ca3`, **`1.6787x`** on run `52437646806` / `325bb80d`) is **not** a Windows ABI, calling-convention, CRT-free, or SEH/EH bug, and **not** timer noise. It is a **CPU-microarchitecture-specific `~1.68–1.70x` cliff** that reproduced identically on **Linux** on CI run `52430323272` (`86786433`), which had **zero** default-on x86-64 codegen changes from `40607225`, while Windows itself dropped to **`1.0398x`** on that same run:
 
 | CI Run | Commit | OS / Runner | LLVM ms | pliron ms | Ratio | Spread |
 |---|---|---|---:|---:|---:|---:|
 | `52419352564` | `1f4e2ca3` | Linux (`ubuntu-26.04`) | `49.98` | `46.02` | **`0.9208x`** | `0.3%` |
 | `52425071404` | `40607225` | Linux (`ubuntu-26.04`) | `50.30` | `47.41` | **`0.9425x`** | `8.9%` |
 | **`52430323272`** | **`86786433`** | **Linux (`ubuntu-26.04`)** | **`41.94`** | **`71.46`** | **`1.7041x`** | **`3.6%`** |
+| `52437646806` | `325bb80d` | Linux (`ubuntu-26.04`) | `34.99` | `32.00` | **`0.9146x`** | `6.4%` |
 | `52419352564` | `1f4e2ca3` | Windows (`windows-2025-vs2026`) | `57.12` | `96.45` | **`1.6884x`** | `2.0%` |
 | `52425071404` | `40607225` | Windows (`windows-2025-vs2026`) | `56.90` | `96.05` | **`1.6882x`** | `0.7%` |
+| **`52430323272`** | **`86786433`** | **Windows (`windows-2025-vs2026`)** | **`38.19`** | **`39.71`** | **`1.0398x`** | **`5.9%`** |
+| `52437646806` | `325bb80d` | Windows (`windows-2025-vs2026`) | `56.68` | `95.16` | **`1.6787x`** | `1.3%` |
 | Local (`big-vps`) | `293c6353` | Linux (Intel i7-7700) | `101.11` | `97.26` | **`0.9620x`** | — |
 
 Between Linux runs `52425071404` (`40607225`) and `52430323272` (`86786433`), `git log 40607225..86786433` contains only opt-in `PLIRON_*=1` flags, docs, and CI workflow changes (all 14/14 `ctime-v3` `SIZ` ratios are identical to 2 decimal places), yet LLVM's wall times shifted sharply across crates — indicating a different Azure runner CPU SKU:
