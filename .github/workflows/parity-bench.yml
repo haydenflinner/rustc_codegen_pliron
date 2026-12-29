@@ -163,9 +163,9 @@ jobs:
 
           built_rel = run_check("cargo build --release", ["cargo", "build", "--release"])
 
-          # Unit tests (core crates without rustc_private)
-          run_check("unit: pliron-cfg", ["cargo", "test", "-p", "pliron-cfg"])
-          run_check("unit: pliron-clif-opt --lib", ["cargo", "test", "-p", "pliron-clif-opt", "--lib"])
+          # Unit tests (reuse --release deps to avoid a second 9-min debug cranelift compile)
+          run_check("unit: pliron-cfg", ["cargo", "test", "--release", "-p", "pliron-cfg"])
+          run_check("unit: pliron-clif-opt --lib", ["cargo", "test", "--release", "-p", "pliron-clif-opt", "--lib"])
 
           if built_rel:
               dll_rel = os.path.join(ROOT, "target", "release", "rustc_codegen_pliron.dll")
