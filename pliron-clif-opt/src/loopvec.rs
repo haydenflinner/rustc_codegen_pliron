@@ -415,10 +415,13 @@ struct Reduc {
     /// Vector width in bits the accumulator lanes live at (set to the
     /// plan's final `vb` once wide-vector caps are decided).
     vb: u32,
-    /// `op` can't reorder lanes (float `fadd`/`fmul` — no `reassoc`):
+    /// `op` can't reorder lanes (float `fadd`/`fmul`/`fma` — no `reassoc`):
     /// loads and the delta are still vectorized, but lanes fold into a
     /// scalar `acc` in iteration order via `extractlane`.
     ordered: bool,
+    /// `Some(rhs)` for `PLIRON_LOOPVEC_FMA=1`: `acc = fma(delta, rhs, acc)`
+    /// (exact ordered lane-wise `fma` reduction).
+    fma_rhs: Option<Value>,
     /// `Some(k)` for `band(band(acc, k), d)` (`PLIRON_LOOPVEC_BAND1=1`): the
     /// constant mask commutes to the final scalar reduction fold.
     post_mask: Option<i64>,
@@ -1565,6 +1568,20 @@ fn upd_decomp(
             return None;
         }
         InstructionData::Ternary {
+            opcode: Opcode::Fma,
+            args,
+        } if pliron_cfg::env_is("PLIRON_LOOPVEC_FMA", "1") => {
+            let (a, b, c) = (
+                func.dfg.resolve_aliases(args[0]),
+                func.dfg.resolve_aliases(args[1]),
+                func.dfg.resolve_aliases(args[2]),
+            );
+            if cx.is_acc(c) && !cx.is_acc(a) && !cx.is_acc(b) {
+                return Some((Opcode::Fma, a, vec![], vec![]));
+            }
+            return None;
+        }
+        InstructionData::Ternary {
             opcode: Opcode::Select,
             args,
         } => {
@@ -1790,6 +1807,7 @@ fn plan(
                 upd: xi,
                 aux: Vec::new(),
                 ordered: true,
+                fma_rhs: None,
                 post_mask: None,
                 last: true,
                 bitpack: None,
@@ -2108,7 +2126,20 @@ fn plan(
             other_ok = false;
             continue;
         }
-        let ordered = matches!(op, Opcode::Fadd | Opcode::Fmul);
+        let ordered = matches!(op, Opcode::Fadd | Opcode::Fmul | Opcode::Fma);
+        let fma_rhs = if op == Opcode::Fma {
+            let InstructionData::Ternary {
+                opcode: Opcode::Fma,
+                args,
+            } = func.dfg.insts[ui]
+            else {
+                other_ok = false;
+                continue;
+            };
+            Some(func.dfg.resolve_aliases(args[1]))
+        } else {
+            None
+        };
         if ordered && !cnd.is_empty() {
             // A conditional ordered update can't be masked lane-wise —
             // `select` per lane would still serialize correctly but the
@@ -2198,6 +2229,7 @@ fn plan(
             upd: ui,
             aux,
             ordered,
+            fma_rhs,
             post_mask,
             last: false,
             bitpack: None,
@@ -3036,6 +3068,11 @@ fn plan(
                 && masks.contains(&d))
         {
             why!(fname; "reduction delta {:?}", info.h);
+        }
+        if let Some(d2) = r.fma_rhs
+            && !can_vec.contains(&func.dfg.resolve_aliases(d2))
+        {
+            why!(fname; "reduction fma rhs {:?}", info.h);
         }
     }
     // Early exits are only safe for pure search loops: a store would write
@@ -6746,6 +6783,26 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
                 if r.last {
                     // The group's last element is the newest value.
                     ord_accs[k] = pos.ins().extractlane(vd, (p.vf - 1) as u8);
+                    continue;
+                }
+                if let Some(rhs) = r.fma_rhs {
+                    let vb = emit_val(
+                        &mut pos,
+                        p,
+                        &mut vmap,
+                        &mut splats,
+                        &mut smemo,
+                        &addrs,
+                        rhs,
+                        0,
+                    );
+                    let mut acc = ord_accs[k];
+                    for l in 0..p.vf {
+                        let la = pos.ins().extractlane(vd, l as u8);
+                        let lb = pos.ins().extractlane(vb, l as u8);
+                        acc = pos.ins().fma(la, lb, acc);
+                    }
+                    ord_accs[k] = acc;
                     continue;
                 }
                 let mut acc = ord_accs[k];
