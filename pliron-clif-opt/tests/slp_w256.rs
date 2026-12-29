@@ -23,10 +23,7 @@ fn verify(f: &Function) {
 
 #[test]
 fn packs_8_f32_fma_lanes_into_f32x8_when_enabled() {
-    if std::env::var_os("PLIRON_SLP_W256").is_none() {
-        unsafe { std::env::set_var("PLIRON_SLP_W256", "1") };
-    }
-    let want_w256 = std::env::var("PLIRON_SLP_W256").as_deref() == Ok("1");
+    let want_w256 = std::env::var("PLIRON_SLP_W256").as_deref() != Ok("0");
     X64_WIDE_VECTOR_BITS.store(256, Relaxed);
 
     let clif = "

@@ -42,6 +42,17 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-28: allow store-seeded SLP to emit native 256-bit `f32x8`
+    // trees (`load`/`splat`/`vconst`/`fadd`/`fsub`/`fmul`/`fdiv`/`fma`/
+    // `store`) on x86-64 AVX2 (`X64_WIDE_VECTOR_BITS >= 256`). Verified on
+    // Linux x86-64 AVX2/FMA/F16C `cubek` `gemm_cpu`: `matmul_entry_lhs_f32`
+    // `77,392 -> 73,288 B` (`16,383 -> 15,495` insns, `4,645 -> 4,219`
+    // spills), `bf16` `46,480 -> 43,040 B` (`-761i`, `-395` spills), `f16`
+    // `82,368 -> 79,440 B` (`-497i`, `-382` spills); `Simple Unit f32`:
+    // `Rect 512³` `5.5 -> 4.1 ms` (`0.75x`), `Square 1536³` `143.4 -> 111.8 ms`
+    // (`0.78x`), `Square 1024³` `85.6 -> 64.7 ms` (`0.76x`). `image`/`rayon`/
+    // `ripgrep`: 0 changed fns, exact checksums. Off switch: `PLIRON_SLP_W256=0`.
+    "PLIRON_SLP_W256",
     // 2026-12-28: fold a full-width `insertlane` chain of
     // `fma(shared_a, w_k, extractlane(prev, k))` into a single vector
     // `fma(splat(shared_a), wvec, acc)` (`pliron-clif-opt/src/ldmerge.rs`).
