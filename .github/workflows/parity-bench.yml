@@ -219,9 +219,9 @@ jobs:
               )
 
           json.dump({"checks": checks}, open("target/ci/checks-windows.json", "w"), indent=1)
-          # Fail the job only if the backend itself failed to build; individual
-          # smoke/benchmark failures are reported honestly in the summary.
-          sys.exit(0 if built_rel else 1)
+          # Windows is a supported, passing platform (14/14 green); fail the
+          # job on any regression so it is caught immediately.
+          sys.exit(0 if (built_rel and all(c["ok"] for c in checks)) else 1)
           PY
 
       - name: Publish summary
