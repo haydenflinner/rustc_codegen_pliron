@@ -627,10 +627,72 @@ fn is32(ctx: &Context, e: TypeHandle) -> bool {
 /// compare and the select are split into N scalar `fcmp` + `select` pairs
 /// (CubeCL's max-pool running max/argmax: 4x slower than LLVM). The scalar
 /// compare stays for any other user and is erased when this was the only one.
+fn is_zero_int_vec(ctx: &Context, v: pliron::value::Value) -> bool {
+    let Some(d) = v.defining_op() else {
+        return false;
+    };
+    if Operation::get_op::<ZeroOp>(d, ctx).is_some() {
+        return true;
+    }
+    if let Some(sh) = Operation::get_op::<ShuffleVectorOp>(d, ctx)
+        && let Some(mask) = sh.get_attr_llvm_shuffle_vector_mask(ctx)
+        && !mask.0.is_empty()
+        && mask.0.iter().all(|&m| m == 0)
+        && let Some(ins_op) = d.deref(ctx).get_operand(ctx, 0).defining_op()
+        && Operation::get_op::<InsertElementOp>(ins_op, ctx).is_some()
+        && const_index(ctx, ins_op.deref(ctx).get_operand(ctx, 2)) == Some(0)
+    {
+        return const_index(ctx, ins_op.deref(ctx).get_operand(ctx, 1)) == Some(0);
+    }
+    false
+}
+
+/// `PLIRON_VSELECT_ZEXT_PEEL=1`: peel `icmp ne/eq (zext <N x i1> inner to <N x iK>), zero`
+/// back to `(inner_op, swap_arms)` so `vselect_fuse` sees the underlying `<N x f32>` /
+/// `<N x i32>` compare instead of bailing on `!is32(i8)` (CubeCL `relu` / `add+relu`).
+fn peel_zext_icmp(
+    ctx: &Context,
+    cmp: Ptr<Operation>,
+) -> Option<(Ptr<Operation>, bool, Ptr<Operation>)> {
+    let ic = Operation::get_op::<ICmpOp>(cmp, ctx)?;
+    let swap = match ic.predicate(ctx) {
+        ICmpPredicateAttr::NE => false,
+        ICmpPredicateAttr::EQ => true,
+        _ => return None,
+    };
+    let co: Vec<_> = cmp.deref(ctx).operands(ctx).collect();
+    let other = if is_zero_int_vec(ctx, co[1]) {
+        co[0]
+    } else if is_zero_int_vec(ctx, co[0]) {
+        co[1]
+    } else {
+        return None;
+    };
+    let zext_op = other.defining_op()?;
+    Operation::get_op::<ZExtOp>(zext_op, ctx)?;
+    let inner_v = zext_op.deref(ctx).get_operand(ctx, 0);
+    let (elem, _) = vec_of(ctx, inner_v.get_type(ctx))?;
+    if elem
+        .deref(ctx)
+        .downcast_ref::<IntegerType>()
+        .is_none_or(|i| i.width() != 1)
+    {
+        return None;
+    }
+    let inner_cmp = inner_v.defining_op()?;
+    if Operation::get_op::<FCmpOp>(inner_cmp, ctx).is_none()
+        && Operation::get_op::<ICmpOp>(inner_cmp, ctx).is_none()
+    {
+        return None;
+    }
+    Some((inner_cmp, swap, zext_op))
+}
+
 pub fn vselect_fuse(ctx: &mut Context, func: Ptr<Operation>) {
     if !crate::env_is("PLIRON_VSELECT", "1") {
         return;
     }
+    let peel_zext = crate::env_is("PLIRON_VSELECT_ZEXT_PEEL", "1");
     let mut sels = Vec::new();
     let regions: Vec<_> = func.deref(ctx).regions(ctx).collect();
     for r in regions {
@@ -646,8 +708,20 @@ pub fn vselect_fuse(ctx: &mut Context, func: Ptr<Operation>) {
     }
     for sel in sels {
         let o: Vec<_> = sel.deref(ctx).operands(ctx).collect();
-        let (c, x, y) = (o[0], o[1], o[2]);
-        let Some(cmp) = c.defining_op() else { continue };
+        let (c, mut x, mut y) = (o[0], o[1], o[2]);
+        let Some(orig_cmp) = c.defining_op() else {
+            continue;
+        };
+        let (cmp, peeled_zext) = if peel_zext
+            && let Some((inner_cmp, swap, zext_op)) = peel_zext_icmp(ctx, orig_cmp)
+        {
+            if swap {
+                std::mem::swap(&mut x, &mut y);
+            }
+            (inner_cmp, Some(zext_op))
+        } else {
+            (orig_cmp, None)
+        };
         let (a, b, name, int_elem) = if let Some(f) = Operation::get_op::<FCmpOp>(cmp, ctx) {
             use FCmpPredicateAttr as P;
             let p = match f.predicate(ctx) {
@@ -721,7 +795,15 @@ pub fn vselect_fuse(ctx: &mut Context, func: Ptr<Operation>) {
         let new = s.deref(ctx).get_result(ctx, 0);
         old.replace_all_uses_with(ctx, &new);
         Operation::erase(sel, ctx);
-        if cmp.deref(ctx).get_result(ctx, 0).num_uses(ctx) == 0 {
+        if orig_cmp.deref(ctx).get_result(ctx, 0).num_uses(ctx) == 0 {
+            Operation::erase(orig_cmp, ctx);
+        }
+        if let Some(zext_op) = peeled_zext
+            && zext_op.deref(ctx).get_result(ctx, 0).num_uses(ctx) == 0
+        {
+            Operation::erase(zext_op, ctx);
+        }
+        if peeled_zext.is_some() && cmp.deref(ctx).get_result(ctx, 0).num_uses(ctx) == 0 {
             Operation::erase(cmp, ctx);
         }
     }
