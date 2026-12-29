@@ -104,6 +104,11 @@ fn canon_on() -> bool {
     *ON
 }
 
+fn step_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_MINTRIP_STEP", "1"));
+    *ON
+}
+
 macro_rules! bail {
     ($($t:tt)*) => {{
         if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::mintrip", tracing::Level::DEBUG) {
@@ -184,7 +189,23 @@ fn plan(func: &Function, cfg: &cranelift_codegen::flowgraph::ControlFlowGraph, d
                 bail!("{h}: test {a} reads {v}, neither a stepping param nor invariant");
             }
         }
-        let ok = matches!((d, cc), (1, IntCC::UnsignedLessThan | IntCC::UnsignedLessThanOrEqual | IntCC::NotEqual) | (-1, IntCC::UnsignedGreaterThan | IntCC::UnsignedGreaterThanOrEqual | IntCC::NotEqual));
+        let step_gen = step_on() && d != 0 && d != i64::MIN;
+        let ok = matches!(
+            (d, cc),
+            (
+                1,
+                IntCC::UnsignedLessThan | IntCC::UnsignedLessThanOrEqual | IntCC::NotEqual
+            ) | (
+                -1,
+                IntCC::UnsignedGreaterThan | IntCC::UnsignedGreaterThanOrEqual | IntCC::NotEqual
+            )
+        ) || (step_gen
+            && ((d > 1 && matches!(cc, IntCC::UnsignedLessThan | IntCC::UnsignedLessThanOrEqual))
+                || (d < -1
+                    && matches!(
+                        cc,
+                        IntCC::UnsignedGreaterThan | IntCC::UnsignedGreaterThanOrEqual
+                    ))));
         if !ok {
             bail!("{h}: step {d} with {cc:?}");
         }
@@ -257,10 +278,32 @@ pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
         for e in &p.exits {
             let a0 = emit_lin(&mut pos, &e.a, &sub, p.ty);
             let n = emit_lin(&mut pos, &e.n, &sub, p.ty);
-            let (hi, lo) = if e.d == 1 { (n, a0) } else { (a0, n) };
+            let (hi, lo) = if e.d > 0 { (n, a0) } else { (a0, n) };
             let diff = pos.ins().isub(hi, lo);
             let te = if e.cc == IntCC::NotEqual {
                 diff
+            } else if e.d.unsigned_abs() > 1 {
+                let s = e.d.unsigned_abs();
+                let z = pos.ins().iconst(p.ty, 0);
+                let one = pos.ins().iconst(p.ty, 1);
+                let strict = matches!(e.cc, IntCC::UnsignedLessThan | IntCC::UnsignedGreaterThan);
+                let (cond, num) = if strict {
+                    let cond = pos.ins().icmp(IntCC::UnsignedGreaterThan, hi, lo);
+                    let num = pos.ins().iadd_imm_s(diff, -1);
+                    (cond, num)
+                } else {
+                    let cond = pos.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, hi, lo);
+                    (cond, diff)
+                };
+                let q = if s.is_power_of_two() {
+                    let sh = pos.ins().iconst(p.ty, s.trailing_zeros() as i64);
+                    pos.ins().ushr(num, sh)
+                } else {
+                    let sv = pos.ins().iconst(p.ty, s as i64);
+                    pos.ins().udiv(num, sv)
+                };
+                let trips = pos.ins().iadd(q, one);
+                pos.ins().select(cond, trips, z)
             } else {
                 let gt = pos.ins().icmp(IntCC::UnsignedGreaterThan, hi, lo);
                 let z = pos.ins().iconst(p.ty, 0);
