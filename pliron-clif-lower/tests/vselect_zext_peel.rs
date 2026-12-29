@@ -17,6 +17,7 @@ use pliron::operation::Operation;
 use pliron::r#type::TypeHandle;
 use pliron_clif_lower::scalarize;
 use pliron_llvm::attributes::{FCmpPredicateAttr, ICmpPredicateAttr};
+use pliron_llvm::op_interfaces::CastOpInterface;
 use pliron_llvm::ops::{
     CallIntrinsicOp, FCmpOp, FuncOp, ICmpOp, ReturnOp, SelectOp, ZExtOp, ZeroOp,
 };
@@ -54,11 +55,12 @@ fn run_case(pred: ICmpPredicateAttr) -> (usize, usize, usize) {
     iz.insert_at_back(blk, &ctx);
     let izv = iz.deref(&ctx).get_result(&ctx, 0);
 
+    let is_ne = pred == ICmpPredicateAttr::NE;
     let icmp = ICmpOp::new(&mut ctx, pred, zv, izv).get_operation();
     icmp.insert_at_back(blk, &ctx);
     let mv = icmp.deref(&ctx).get_result(&ctx, 0);
 
-    let sel = if pred == ICmpPredicateAttr::NE {
+    let sel = if is_ne {
         SelectOp::new(&mut ctx, mv, fzv, x).get_operation()
     } else {
         SelectOp::new(&mut ctx, mv, x, fzv).get_operation()
@@ -82,7 +84,7 @@ fn run_case(pred: ICmpPredicateAttr) -> (usize, usize, usize) {
                 vcmp += 1;
             } else if n == "pliron.vbitselect" {
                 vbsel += 1;
-                if pred == ICmpPredicateAttr::EQ {
+                if !is_ne {
                     let o = op.deref(&ctx);
                     assert_eq!(o.get_operand(&ctx, 1), fzv, "EQ must swap arms");
                     assert_eq!(o.get_operand(&ctx, 2), x, "EQ must swap arms");
@@ -110,7 +112,7 @@ fn vselect_zext_peel_ne_and_eq() {
     }
     let want_on = std::env::var("PLIRON_VSELECT_ZEXT_PEEL").as_deref() == Ok("1");
     for pred in [ICmpPredicateAttr::NE, ICmpPredicateAttr::EQ] {
-        let (vcmp, vbsel, zexts) = run_case(pred);
+        let (vcmp, vbsel, zexts) = run_case(pred.clone());
         if want_on {
             assert_eq!((vcmp, vbsel, zexts), (1, 1, 0), "pred={pred:?}");
         } else {
