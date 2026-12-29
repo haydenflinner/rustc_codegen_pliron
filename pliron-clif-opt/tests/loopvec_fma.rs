@@ -6,15 +6,24 @@
 //! test binary and checks both `=1` and `=0`.
 
 use cranelift_codegen::ir::Function;
+use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_codegen::settings;
 use cranelift_interpreter::environment::FunctionStore;
 use cranelift_interpreter::interpreter::{Interpreter, InterpreterState};
 use cranelift_interpreter::step::ControlFlow;
 use cranelift_reader::parse_functions;
-use pliron_cfg::target::Target;
-use pliron_clif_opt::loopvec;
+use pliron_clif_opt::loopvec::{self, WideCaps};
 use pliron_clif_opt::pipeline::Analysis;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
+use target_lexicon::PointerWidth;
+
+fn tcfg() -> TargetFrontendConfig {
+    TargetFrontendConfig {
+        default_call_conv: CallConv::SystemV,
+        pointer_width: PointerWidth::U64,
+        page_size_align_log2: 12,
+    }
+}
 
 const DOT_CLIF: &str = "
 function %dot(i64, i64, i64) -> f32 system_v {
@@ -52,8 +61,8 @@ fn eval_dot(f: &Function, a: &[f32], b: &[f32]) -> f32 {
     let mut store = FunctionStore::default();
     let name = f.name.to_string();
     store.add(name.clone(), f);
-    let mut state = InterpreterState::default().with_function_store(store);
-    let mut interp = Interpreter::new(&mut state);
+    let state = InterpreterState::default().with_function_store(store);
+    let mut interp = Interpreter::new(state);
     let args = [
         DataValue::I64(a.as_ptr() as i64),
         DataValue::I64(b.as_ptr() as i64),
@@ -78,7 +87,18 @@ fn loopvec_fma_ordered_dot_product() {
     let mut f = orig.clone();
     let mut an = Analysis::default();
     let na = FxHashSet::default();
-    let n = loopvec::run(&mut f, &mut an, &na, &Target::host());
+    let n = loopvec::run(
+        &mut f,
+        &mut an,
+        "dot",
+        &na,
+        tcfg(),
+        true,
+        false,
+        true,
+        &FxHashMap::default(),
+        WideCaps::BASE,
+    );
     verify(&f);
     let text = format!("{f}");
     if want_on {
