@@ -8667,6 +8667,11 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         step("ivscale", "ivscale", Gate::OptIn("PLIRON_IVSCALE"), s_ivscale).needs(shape::LOOPS),
         step("ivstep_derived", "ivscale", Gate::OptIn("PLIRON_IVSTEP_DERIVED"), s_ivstep_derived)
             .needs(shape::LOOPS),
+        // Late constant-stride counted pre-loop for multi-slice `chunks_exact`
+        // loops whose vector bodies exist only after `slp`/`loopvec`
+        // (`png::filter_internal` Avg/Sub/Up/Paeth). Opt-in: `PLIRON_MINTRIP_STEP=1`.
+        step("mintrip_step", "mintrip", Gate::OptIn("PLIRON_MINTRIP_STEP"), s_mintrip)
+            .needs(shape::LOOPS),
         // `ivmerge` can collapse a two-param Range loop (`for i in 0..4`)
         // into a single-param latch-bounded counter after the earlier `vrp`
         // steps have already run. Fold checks unlocked by the latch bound.
