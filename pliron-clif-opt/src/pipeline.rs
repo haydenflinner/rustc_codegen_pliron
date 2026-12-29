@@ -6541,6 +6541,15 @@ fn s_insload(p: &mut Pipe, _an: &mut Analysis) -> usize {
     k
 }
 
+fn s_insfma(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    if p.target.is_wasm() || !p.simd || (!p.target.is_aarch64() && !p.fma) {
+        return 0;
+    }
+    let k = ldmerge::merge_insertlane_fma(&mut p.clctx.func);
+    p.stats.merged += k;
+    k
+}
+
 fn s_stmerge(p: &mut Pipe, _an: &mut Analysis) -> usize {
     let k = stmerge::run(&mut p.clctx.func);
     p.stats.merged += k;
@@ -8551,6 +8560,12 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // `load`s into one wide vector `load` (CubeCL `matmul_entry_lhs_f32`
         // epilogue). Opt-in: `PLIRON_INSLOAD=1`.
         step("insload", "insload", Gate::OptIn("PLIRON_INSLOAD"), s_insload),
+        // Fold full-width `insertlane` chains updating every lane of a float
+        // vector with `fma(shared_a, w_k, extractlane(prev, k))` into one
+        // `fma(splat(shared_a), wvec, acc)` (CubeCL `direct_conv2d`
+        // `nin_1_nout_16`: `81 -> ~30` insns/iter, `0 -> 4 fmla.4s`).
+        // Opt-in: `PLIRON_INSFMA=1`.
+        step("insfma", "insfma", Gate::OptIn("PLIRON_INSFMA"), s_insfma),
         // Adjacent `store.i8` pairs fed by adjacent `load.i8`s (scalarized
         // 2-byte aggregate copies in sort swaps) widen to `i16`. After
         // ldmerge2: its rewrites create new byte-pair sources.

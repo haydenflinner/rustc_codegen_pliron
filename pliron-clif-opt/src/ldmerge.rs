@@ -795,6 +795,277 @@ pub fn merge_insertlane_loads(func: &mut Function) -> usize {
     total
 }
 
+/// `insfma` (`PLIRON_INSFMA=1`, opt-in): fold a full-width `insertlane` chain
+/// updating every lane `0..N` of a float vector `acc` with scalar
+/// `fma(shared_a, w_k, extractlane(prev, k))` into one vector `fma`:
+///
+/// ```text
+///   r0 = insertlane acc, fma(a, w0, extractlane(acc, 0)), 0
+///   r1 = insertlane r0,  fma(a, w1, extractlane(r0, 1)),  1
+///   r2 = insertlane r1,  fma(a, w2, extractlane(r1, 2)),  2
+///   r3 = insertlane r2,  fma(a, w3, extractlane(r2, 3)),  3
+/// ```
+///
+/// becomes
+///
+/// ```text
+///   w = insertlane(...insertlane(scalar_to_vector(w0), w1, 1)..., w3, 3)
+///   res = fma(splat(a), w, acc)
+/// ```
+///
+/// On AArch64 NEON, ISLE lowers `fma(splat(a), w, acc)` to indexed
+/// `fmla.4s acc, w, v[0]` (CubeCL `direct_conv2d` `nin_1_nout_16`:
+/// `81 -> ~30` insns/iter, `0 -> 4 fmla.4s`).
+pub fn merge_insertlane_fma(func: &mut Function) -> usize {
+    let blocks: Vec<_> = func.layout.blocks().collect();
+    let mut uses: Option<crate::uses::Uses> = None;
+    let mut total = 0usize;
+    let mut rewrote = false;
+
+    for b in blocks {
+        let insts: Vec<Inst> = func.layout.block_insts(b).collect();
+        let mut ins_used_as_vec: FxHashSet<Inst> = FxHashSet::default();
+        let mut has_ins = false;
+        for &i in &insts {
+            if let InstructionData::TernaryImm8 {
+                opcode: Opcode::Insertlane,
+                args: [vec_arg, _],
+                ..
+            } = func.dfg.insts[i]
+            {
+                has_ins = true;
+                let v = func.dfg.resolve_aliases(vec_arg);
+                if let ValueDef::Result(di, 0) = func.dfg.value_def(v)
+                    && func.layout.inst_block(di) == Some(b)
+                {
+                    ins_used_as_vec.insert(di);
+                }
+            }
+        }
+        if !has_ins {
+            continue;
+        }
+        let mut pos: FxHashMap<Inst, usize> = FxHashMap::default();
+        for (idx, &i) in insts.iter().enumerate() {
+            pos.insert(i, idx);
+        }
+        let mut roots: Vec<Inst> = Vec::new();
+        for &i in &insts {
+            if func.dfg.insts[i].opcode() == Opcode::Insertlane
+                && !ins_used_as_vec.contains(&i)
+            {
+                roots.push(i);
+            }
+        }
+        for root in roots {
+            let root_res = func.dfg.first_result(root);
+            let vt = func.dfg.value_type(root_res);
+            let n = vt.lane_count() as usize;
+            let elem = vt.lane_type();
+            if !(2..=8).contains(&n)
+                || !matches!(
+                    elem,
+                    cranelift_codegen::ir::types::F32 | cranelift_codegen::ir::types::F64
+                )
+            {
+                continue;
+            }
+            // Walk backward collecting `(ins_inst, lane, fma_inst, a, b, ext_inst, evec)`.
+            let mut chain: Vec<(Inst, usize, Inst, Value, Value, Inst, Value)> =
+                Vec::with_capacity(n);
+            let mut seen_lanes = 0u16;
+            let mut cur_inst = root;
+            let mut base_vec: Option<Value> = None;
+            loop {
+                let InstructionData::TernaryImm8 {
+                    opcode: Opcode::Insertlane,
+                    args: [prev_v, val_v],
+                    imm: lane_u8,
+                } = func.dfg.insts[cur_inst]
+                else {
+                    break;
+                };
+                let lane = lane_u8 as usize;
+                if lane >= n || (seen_lanes & (1 << lane)) != 0 {
+                    break;
+                }
+                let rv = func.dfg.resolve_aliases(val_v);
+                let ValueDef::Result(fma_inst, 0) = func.dfg.value_def(rv) else {
+                    break;
+                };
+                if func.layout.inst_block(fma_inst) != Some(b) {
+                    break;
+                }
+                let InstructionData::Ternary {
+                    opcode: Opcode::Fma,
+                    args: [fa, fb, fc],
+                } = func.dfg.insts[fma_inst]
+                else {
+                    break;
+                };
+                let rc = func.dfg.resolve_aliases(fc);
+                let ValueDef::Result(ext_inst, 0) = func.dfg.value_def(rc) else {
+                    break;
+                };
+                if func.layout.inst_block(ext_inst) != Some(b) {
+                    break;
+                }
+                let InstructionData::BinaryImm8 {
+                    opcode: Opcode::Extractlane,
+                    arg: evec,
+                    imm: elane,
+                } = func.dfg.insts[ext_inst]
+                else {
+                    break;
+                };
+                if elane as usize != lane {
+                    break;
+                }
+                let evec = func.dfg.resolve_aliases(evec);
+                let fa = func.dfg.resolve_aliases(fa);
+                let fb = func.dfg.resolve_aliases(fb);
+                chain.push((cur_inst, lane, fma_inst, fa, fb, ext_inst, evec));
+                seen_lanes |= 1 << lane;
+                let prev = func.dfg.resolve_aliases(prev_v);
+                if chain.len() == n {
+                    base_vec = Some(prev);
+                    break;
+                }
+                if let ValueDef::Result(pi, 0) = func.dfg.value_def(prev)
+                    && func.layout.inst_block(pi) == Some(b)
+                    && func.dfg.insts[pi].opcode() == Opcode::Insertlane
+                {
+                    cur_inst = pi;
+                } else {
+                    break;
+                }
+            }
+            let Some(acc) = base_vec else {
+                continue;
+            };
+            if seen_lanes != (1u16 << n) - 1 || chain.len() != n {
+                continue;
+            }
+            // Reverse to execution order (first insertlane -> root) and verify
+            // every `extractlane(evec, lane)` reads the original `acc` lane
+            // (not an already-overwritten lane from the same chain).
+            chain.reverse();
+            let mut lane_owner: Vec<Value> = vec![acc; n];
+            let mut chain_ok = true;
+            for &(ins_inst, lane, _, _, _, _, evec) in &chain {
+                if lane_owner[lane] != acc {
+                    chain_ok = false;
+                    break;
+                }
+                let mut valid_src = evec == acc;
+                if !valid_src {
+                    // Check if `evec` is an earlier chain `insertlane` whose
+                    // `lane` has not yet been overwritten.
+                    for &(prev_ins, prev_lane, _, _, _, _, _) in &chain {
+                        if prev_ins == ins_inst {
+                            break;
+                        }
+                        if prev_lane == lane {
+                            valid_src = false;
+                            break;
+                        }
+                        if func.dfg.resolve_aliases(func.dfg.first_result(prev_ins)) == evec {
+                            valid_src = true;
+                        }
+                    }
+                }
+                if !valid_src {
+                    chain_ok = false;
+                    break;
+                }
+                lane_owner[lane] = func.dfg.resolve_aliases(func.dfg.first_result(ins_inst));
+            }
+            if !chain_ok {
+                continue;
+            }
+            // Find a single scalar value `shared_a` shared by every FMA's
+            // multiplicand pair `(fa, fb)`.
+            let (a0, b0) = (chain[0].3, chain[0].4);
+            let shared_a = [a0, b0].into_iter().find(|&cand| {
+                chain.iter().all(|c| c.3 == cand || c.4 == cand)
+            });
+            let Some(shared_a) = shared_a else {
+                continue;
+            };
+            // Gather the other operand per lane.
+            let mut w_vals: Vec<Value> = vec![shared_a; n];
+            for c in &chain {
+                w_vals[c.1] = if c.3 == shared_a { c.4 } else { c.3 };
+            }
+            // Reject if any operand def sits after `root` in this block.
+            let root_pos = pos[&root];
+            let before_root = |v: Value| -> bool {
+                match func.dfg.value_def(v) {
+                    ValueDef::Result(di, _) if func.layout.inst_block(di) == Some(b) => {
+                        pos[&di] < root_pos
+                    }
+                    _ => true,
+                }
+            };
+            if !before_root(shared_a)
+                || !before_root(acc)
+                || w_vals.iter().any(|&w| !before_root(w))
+            {
+                continue;
+            }
+            // Build dead set and verify no outside uses survive.
+            let mut dead: FxHashSet<Inst> = FxHashSet::default();
+            for &(ins_inst, _, fma_inst, _, _, ext_inst, _) in &chain {
+                dead.insert(ins_inst);
+                dead.insert(fma_inst);
+                dead.insert(ext_inst);
+            }
+            if uses.is_none() || rewrote {
+                uses = Some(crate::uses::Uses::build(func));
+                rewrote = false;
+            }
+            let u = uses.as_ref().unwrap();
+            let mut ext_use = false;
+            for &di in &dead {
+                if di == root {
+                    continue;
+                }
+                let r = func.dfg.first_result(di);
+                if u.of(r).iter().any(|&ui| !dead.contains(&ui)) {
+                    ext_use = true;
+                    break;
+                }
+            }
+            if ext_use {
+                continue;
+            }
+            // Emit `w = gather(w_0..w_{n-1}); res = fma(splat(shared_a), w, acc)`.
+            let mut cur = FuncCursor::new(func).at_inst(root);
+            let mut wv = cur.ins().scalar_to_vector(vt, w_vals[0]);
+            for (k, &wk) in w_vals.iter().enumerate().skip(1) {
+                wv = cur.ins().insertlane(wv, wk, k as u8);
+            }
+            let va = cur.ins().splat(vt, shared_a);
+            let res = cur.ins().fma(va, wv, acc);
+            cur.func.dfg.change_to_alias(root_res, res);
+            for &(ins_inst, _, fma_inst, _, _, ext_inst, _) in chain.iter().rev() {
+                if cur.func.layout.inst_block(ins_inst).is_some() {
+                    cur.func.layout.remove_inst(ins_inst);
+                }
+                if cur.func.layout.inst_block(fma_inst).is_some() {
+                    cur.func.layout.remove_inst(fma_inst);
+                }
+                if cur.func.layout.inst_block(ext_inst).is_some() {
+                    cur.func.layout.remove_inst(ext_inst);
+                }
+            }
+            rewrote = true;
+            total += 1;
+        }
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
