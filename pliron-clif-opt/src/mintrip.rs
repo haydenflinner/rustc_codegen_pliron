@@ -200,11 +200,17 @@ fn plan(func: &Function, cfg: &cranelift_codegen::flowgraph::ControlFlowGraph, d
                 IntCC::UnsignedGreaterThan | IntCC::UnsignedGreaterThanOrEqual | IntCC::NotEqual
             )
         ) || (step_gen
-            && ((d > 1 && matches!(cc, IntCC::UnsignedLessThan | IntCC::UnsignedLessThanOrEqual))
+            && ((d > 1
+                && matches!(
+                    cc,
+                    IntCC::UnsignedLessThan | IntCC::UnsignedLessThanOrEqual | IntCC::NotEqual
+                ))
                 || (d < -1
                     && matches!(
                         cc,
-                        IntCC::UnsignedGreaterThan | IntCC::UnsignedGreaterThanOrEqual
+                        IntCC::UnsignedGreaterThan
+                            | IntCC::UnsignedGreaterThanOrEqual
+                            | IntCC::NotEqual
                     ))));
         if !ok {
             bail!("{h}: step {d} with {cc:?}");
@@ -280,30 +286,46 @@ pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
             let n = emit_lin(&mut pos, &e.n, &sub, p.ty);
             let (hi, lo) = if e.d > 0 { (n, a0) } else { (a0, n) };
             let diff = pos.ins().isub(hi, lo);
-            let te = if e.cc == IntCC::NotEqual {
-                diff
-            } else if e.d.unsigned_abs() > 1 {
+            let te = if e.d.unsigned_abs() > 1 {
                 let s = e.d.unsigned_abs();
                 let z = pos.ins().iconst(p.ty, 0);
-                let one = pos.ins().iconst(p.ty, 1);
-                let strict = matches!(e.cc, IntCC::UnsignedLessThan | IntCC::UnsignedGreaterThan);
-                let (cond, num) = if strict {
-                    let cond = pos.ins().icmp(IntCC::UnsignedGreaterThan, hi, lo);
-                    let num = pos.ins().iadd_imm_s(diff, -1);
-                    (cond, num)
+                if e.cc == IntCC::NotEqual {
+                    // Exact multiple check so a non-divisible `hi - lo` falls
+                    // back cleanly to the original loop.
+                    let (q, r) = if s.is_power_of_two() {
+                        let sh = pos.ins().iconst(p.ty, s.trailing_zeros() as i64);
+                        let mk = pos.ins().iconst(p.ty, (s - 1) as i64);
+                        (pos.ins().ushr(diff, sh), pos.ins().band(diff, mk))
+                    } else {
+                        let sv = pos.ins().iconst(p.ty, s as i64);
+                        (pos.ins().udiv(diff, sv), pos.ins().urem(diff, sv))
+                    };
+                    let ok = pos.ins().icmp_imm(IntCC::Equal, r, 0);
+                    pos.ins().select(ok, q, z)
                 } else {
-                    let cond = pos.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, hi, lo);
-                    (cond, diff)
-                };
-                let q = if s.is_power_of_two() {
-                    let sh = pos.ins().iconst(p.ty, s.trailing_zeros() as i64);
-                    pos.ins().ushr(num, sh)
-                } else {
-                    let sv = pos.ins().iconst(p.ty, s as i64);
-                    pos.ins().udiv(num, sv)
-                };
-                let trips = pos.ins().iadd(q, one);
-                pos.ins().select(cond, trips, z)
+                    let one = pos.ins().iconst(p.ty, 1);
+                    let strict =
+                        matches!(e.cc, IntCC::UnsignedLessThan | IntCC::UnsignedGreaterThan);
+                    let (cond, num) = if strict {
+                        let cond = pos.ins().icmp(IntCC::UnsignedGreaterThan, hi, lo);
+                        let num = pos.ins().iadd_imm_s(diff, -1);
+                        (cond, num)
+                    } else {
+                        let cond = pos.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, hi, lo);
+                        (cond, diff)
+                    };
+                    let q = if s.is_power_of_two() {
+                        let sh = pos.ins().iconst(p.ty, s.trailing_zeros() as i64);
+                        pos.ins().ushr(num, sh)
+                    } else {
+                        let sv = pos.ins().iconst(p.ty, s as i64);
+                        pos.ins().udiv(num, sv)
+                    };
+                    let trips = pos.ins().iadd(q, one);
+                    pos.ins().select(cond, trips, z)
+                }
+            } else if e.cc == IntCC::NotEqual {
+                diff
             } else {
                 let gt = pos.ins().icmp(IntCC::UnsignedGreaterThan, hi, lo);
                 let z = pos.ins().iconst(p.ty, 0);
