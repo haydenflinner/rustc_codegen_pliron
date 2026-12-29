@@ -32,8 +32,8 @@ def render(title, ctime_path, popular_path, checks_path):
         n = len(ct.get("rows", []))
         lines.append(
             f"- Compile (`{ct.get('schema', 'ctime')}`, {n} inputs, {ct.get('profile', 'release')}, "
-            f"med/{ct.get('runs', '?')}): **CMP {fmt_x(gm.get('cmp'))}** | "
-            f"**MEM {fmt_x(gm.get('mem'))}** | **SIZ {fmt_x(gm.get('siz'))}**"
+            f"med/{ct.get('runs', '?')}): CMP {fmt_x(gm.get('cmp'))} | "
+            f"MEM {fmt_x(gm.get('mem'))} | SIZ {fmt_x(gm.get('siz'))}"
         )
     if pop:
         gm = pop.get("geomean", {})

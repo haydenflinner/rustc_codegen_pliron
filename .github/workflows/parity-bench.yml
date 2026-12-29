@@ -169,11 +169,16 @@ jobs:
 
           if built_rel:
               dll_rel = os.path.join(ROOT, "target", "release", "rustc_codegen_pliron.dll")
+              git_bash = next(
+                  (p for p in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files (x86)\Git\bin\bash.exe")
+                   if os.path.isfile(p)),
+                  "bash",
+              )
               # Smoke stanzas via Git Bash test.sh (honest per-stanza reporting)
               for stanza in ("nostd", "std", "unwind", "asm", "ehomit", "wasm_smoke"):
                   run_check(
                       f"test.sh:{stanza}",
-                      ["bash", "test.sh", f"--only={stanza}"],
+                      [git_bash, "test.sh", f"--only={stanza}"],
                       env_extra={"PLIRON_PROFILE": "release", "TEST_NOBUILD": "1"},
                       timeout=300,
                   )
@@ -199,16 +204,15 @@ jobs:
                       run_check("PLIRON_CRTFREE run", [exe_out], timeout=60)
 
               run_check(
-                  "ctime-v1 (Windows)",
-                  [sys.executable, "-u", "harness/ctime.py", "--fetch", "--v1",
+                  "ctime-v3 (Windows)",
+                  [sys.executable, "-u", "harness/ctime.py", "--fetch", "--v3",
                    "--runs", "2", "--dylib", dll_rel, "--json", "target/ci/ctime-windows.json"],
-                  timeout=600,
+                  timeout=900,
               )
-              # Portable popular subset (keep-going reports honestly what builds & passes on Windows)
+              # All 10 popular crates (keep-going reports honestly what builds & passes on Windows)
               run_check(
-                  "popular-subset (Windows)",
+                  "popular-10 (Windows)",
                   [sys.executable, "-u", "bench/popular/run.py",
-                   "sha2", "httparse", "blake3", "csv", "zstd", "ripgrep", "rayon", "image",
                    "--rounds", "3", "--keep-going", "--dylib", dll_rel,
                    "--json", "target/ci/popular-windows.json"],
                   timeout=1200,
