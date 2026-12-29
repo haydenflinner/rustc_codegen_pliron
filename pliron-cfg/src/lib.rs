@@ -42,6 +42,17 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-28: peel `icmp ne/eq (zext <N x i1> inner to <N x iK>), zero`
+    // inside `vselect_fuse` (`pliron-clif-lower/src/scalarize.rs`), matching
+    // LLVM InstCombine so `<16 x f32>` `relu` / `add+relu` lower to NEON
+    // `fcmge.4s + bit.16b` instead of scalarizing all 16 lanes. Verified on
+    // `tourn` `enclosure-net` `N=64` (exact `enclosure-champion.mpk` weights,
+    // `max|d| = 0.00e+00` vs LLVM): `relu` `elemwise_fuse_39fd86e1` `1440 ->
+    // 672 B` (`269 -> 78` insns, `48 -> 7` spills, `24 -> 0` `umov.b`, `0 ->
+    // 4` `fcmge.4s`), `add+relu` `elemwise_fuse_a3c47959` `1592 -> 864 B`
+    // (`308 -> 125` insns, beating LLVM's `128`; `54 -> 11` spills, `24 -> 0`
+    // `umov.b`). Off switch: `PLIRON_VSELECT_ZEXT_PEEL=0`.
+    "PLIRON_VSELECT_ZEXT_PEEL",
     // 2026-12-28 (`docs/history/2026-12-28-align16-spillvec-x64.md`):
     // Cap internal `spill_vec` and `shuffle256_memory` scratch slots at 16 B
     // on x86-64 (`with_notrap()` clearing `aligned`; `isa/x64/lower.isle`

@@ -107,10 +107,7 @@ fn vselect_zext_peel_ne_and_eq() {
     if std::env::var_os("PLIRON_VSELECT").is_none() {
         unsafe { std::env::set_var("PLIRON_VSELECT", "1") };
     }
-    if std::env::var_os("PLIRON_VSELECT_ZEXT_PEEL").is_none() {
-        unsafe { std::env::set_var("PLIRON_VSELECT_ZEXT_PEEL", "1") };
-    }
-    let want_on = std::env::var("PLIRON_VSELECT_ZEXT_PEEL").as_deref() == Ok("1");
+    let want_on = std::env::var("PLIRON_VSELECT_ZEXT_PEEL").as_deref() != Ok("0");
     for pred in [ICmpPredicateAttr::NE, ICmpPredicateAttr::EQ] {
         let (vcmp, vbsel, zexts) = run_case(pred.clone());
         if want_on {
