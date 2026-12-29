@@ -42,6 +42,16 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-28: fold contiguous chains of `insertlane(load.T)` into wide
+    // vector loads (`pliron-clif-opt/src/ldmerge.rs::merge_insertlane_loads`).
+    // Verified on Linux x86-64 AVX2/FMA/F16C `cubek` `gemm_cpu`:
+    // `matmul_entry_lhs_f32` `77,392 -> 65,648 B` (`-11,744 B`, `-15.2%`;
+    // `16,383 -> 14,206` insns, `4,645 -> 4,184` spills); combined with
+    // `PLIRON_SLP_W256`: `77,392 -> 61,384 B` (`-20.7%`, `-3,098i`, `-877`
+    // spills), `Simple Unit f32` `Square 1536³` `143.4 -> 103.7 ms` (`0.72x`),
+    // `Square 1024³` `85.6 -> 61.9 ms` (`0.72x`). `image`/`rayon`/`ripgrep`:
+    // 0 changed fns, exact checksums. Off switch: `PLIRON_INSLOAD=0`.
+    "PLIRON_INSLOAD",
     // 2026-12-28: allow store-seeded SLP to emit native 256-bit `f32x8`
     // trees (`load`/`splat`/`vconst`/`fadd`/`fsub`/`fmul`/`fdiv`/`fma`/
     // `store`) on x86-64 AVX2 (`X64_WIDE_VECTOR_BITS >= 256`). Verified on
