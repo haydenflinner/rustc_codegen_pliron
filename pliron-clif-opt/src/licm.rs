@@ -1185,15 +1185,40 @@ fn run_loop(
     // unconditionally (no `MAX_MOVES` share): an order-dependent cap left a
     // loop's real constants (e.g. SipHash's four magics) unhoisted behind
     // 96 junk iconsts.
+    // `PLIRON_LICM_KEEP_COLD_VZERO=1` (opt-in): do not hoist an all-zero
+    // `vconst` out of a non-header (guarded/cold) loop block onto the loop
+    // preheader (`tokio::mpsc::list::Rx::pop` paid `pxor xmm0, xmm0` on all
+    // 300k fast-path calls when `vconst 0` came from the cold free-block loop).
+    let keep_cold_vzero = crate::env_is("PLIRON_LICM_KEEP_COLD_VZERO", "1");
+    let is_zero_vconst = |i: Inst| -> bool {
+        if let InstructionData::UnaryConst {
+            opcode: Opcode::Vconst,
+            constant_handle,
+        } = func.dfg.insts[i]
+        {
+            func.dfg
+                .constants
+                .get(constant_handle)
+                .as_slice()
+                .iter()
+                .all(|&byte| byte == 0)
+        } else {
+            false
+        }
+    };
     let consts: Vec<Inst> = body
         .iter()
-        .flat_map(|&b| func.layout.block_insts(b))
-        .filter(|&i| {
+        .flat_map(|&b| func.layout.block_insts(b).map(move |i| (b, i)))
+        .filter(|&(b, i)| {
+            if keep_cold_vzero && b != h && is_zero_vconst(i) {
+                return false;
+            }
             matches!(
                 func.dfg.insts[i].opcode(),
                 Opcode::Iconst | Opcode::F32const | Opcode::F64const | Opcode::Vconst
             )
         })
+        .map(|(_, i)| i)
         .collect();
     let mut cn = 0;
     for i in consts {
